@@ -116,7 +116,7 @@ The local and remote checkouts are separate and are not synchronized.
 
 ## Runtime architecture
 
-The Go binary has four modes:
+The binary, written in [Blood](https://github.com/anomalyco/blood), has four modes:
 
 1. **Launcher** (default) — connects Codespaces, prepares the extension session, and replaces itself with Copilot.
 2. **Exec agent** (`gh-copilot-codespace exec`) — deployed to a Codespace for structured remote process execution.
@@ -136,6 +136,7 @@ Daemon-backed remote tools probe the connection on demand. If a connected Codesp
 - `gh` CLI authenticated with `codespace` scope
 - Permission to list, create, and connect GitHub Codespaces
 - [Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) installed, or available through `gh copilot`
+- macOS 15 or later on macOS hosts; Linux release binaries are static and run on any x86-64 or arm64 distribution
 
 ## Installation
 
@@ -146,8 +147,9 @@ gh extension install ekroon/gh-copilot-codespace
 # With mise
 mise use -g github:ekroon/gh-copilot-codespace
 
-# Or build from source
-go build -o gh-copilot-codespace ./cmd/gh-copilot-codespace
+# Or build from source with Blood (https://github.com/anomalyco/blood)
+blood pkg fetch
+blood build gh_copilot_codespace.main --release -o gh-copilot-codespace
 ```
 
 ## Quick start
@@ -288,15 +290,19 @@ Provisioners without `match` run on every Codespace. Errors are logged but do no
 
 ## Development
 
-For a remotely built development version on a non-Linux host, build both the host binary and the matching Linux helper in the Codespace. Export those two artifacts deliberately and set `COPILOT_CODESPACE_LINUX_HELPER` to the absolute local helper artifact path when launching the host binary. The override validates the Linux ELF/Go target architecture and fails rather than substituting another binary when invalid. It does not delete the supplied artifact or copy local source into the Codespace.
-
-Native deployment never implicitly cross-compiles the local checkout, including lifecycle connections made after launch. Without an explicit helper, it can reuse the running binary on matching Linux or download an exact-release helper; otherwise deployment fails with guidance to provide the remotely built artifact. Default-mode development cross-compilation is unchanged.
+The project is written in [Blood](https://github.com/anomalyco/blood); CI pins the compiler version in `.github/actions/setup-blood/action.yml`. Fetch the locked package dependencies once per checkout:
 
 ```bash
-go build ./cmd/gh-copilot-codespace
-go vet ./...
-go test -race ./...
+blood pkg fetch
+blood check
+blood lint
+blood test
+blood build gh_copilot_codespace.main --release -o gh-copilot-codespace
 ```
+
+Tests live next to the code in `*_tests.blood` files; `blood test -k <substring>` runs a subset.
+
+Helper deployment never cross-compiles the local checkout. A Linux host reuses the running binary when its architecture matches the Codespace; otherwise the launcher downloads the helper from the exact GitHub release of its own build, and a local `devel` build has no such release. For a development build on another host, build the matching static Linux helper on a Linux machine (`blood build gh_copilot_codespace.main --release --target x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl`) and set `COPILOT_CODESPACE_LINUX_HELPER` to its absolute local path. The override checks that the file is a Linux ELF executable for the Codespace architecture and fails rather than substituting another binary when invalid. It does not delete the supplied artifact or copy local source into the Codespace.
 
 Integration tests require a real Codespace and `gh` authentication:
 
@@ -308,7 +314,7 @@ gh signoff integration
 
 ## Release flow
 
-Every push to `main` runs vet, tests, and cross-platform builds. A successful build creates a `dev-{sha}` pre-release.
+Every push to `main` runs `blood check`, `blood lint`, and `blood test` on Linux and macOS, then builds macOS (arm64, amd64) and static Linux (amd64, arm64) binaries. A successful build creates a `dev-{sha}` pre-release; each binary reports `dev-<commit>` as its version so it can download its exact Linux helper.
 
 Pushing a semantic-version tag triggers a release for `gh extension` users. To promote a development release to `latest` for mise users, run the **Promote to Latest** workflow after integration signoff.
 

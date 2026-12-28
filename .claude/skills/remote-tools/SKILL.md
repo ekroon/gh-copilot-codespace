@@ -50,7 +50,7 @@ Replace exactly one occurrence of a string in a file on the codespace.
 - `old_str` (required) — Exact string to find (must match exactly once)
 - `new_str` (required) — Replacement string
 
-**How it works:** Reads the file via base64-encoded SSH transfer, performs the replacement in Go, writes it back. The `old_str` must be unique in the file.
+**How it works:** The Codespace daemon (or, without it, the deployed helper) reads the file, performs the replacement on the Codespace, and writes it back. The `old_str` must be unique in the file.
 
 ### `remote_create`
 
