@@ -23,7 +23,9 @@ BINARY="${INTEGRATION_TEST_BINARY:-}"
 if [[ -z "$BINARY" ]]; then
   BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/copilot-integration.XXXXXX")
   BINARY="$BUILD_DIR/gh-copilot-codespace"
-  go build -o "$BINARY" ./cmd/gh-copilot-codespace
+  BLOOD="${BLOOD:-blood}"
+  "$BLOOD" pkg fetch
+  "$BLOOD" build gh_copilot_codespace.main --release -o "$BINARY"
 fi
 if [[ ! -x "$BINARY" ]]; then
   echo "Integration binary is not executable: $BINARY" >&2

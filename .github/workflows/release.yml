@@ -14,67 +14,78 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+      - run: blood test
 
-  # Tag push: create gh-extension-compatible release via precompile action
-  extension-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  build:
     needs: [check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: cli/gh-extension-precompile@v2
-        with:
-          go_version_file: go.mod
-          go_build_options: "./cmd/gh-copilot-codespace"
-
-  # Main branch push: create dev pre-release for mise
-  release:
-    if: github.ref == 'refs/heads/main'
-    needs: [check]
-    runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
+          - { goos: darwin, goarch: arm64, runner: macos-15, target: macos-arm64 }
+          - { goos: darwin, goarch: amd64, runner: macos-15, target: macos-x64 }
+          - { goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ASSET: gh-copilot-codespace-${{ matrix.goos }}-${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - uses: ./.github/actions/setup-blood
+
+      - name: Install musl toolchain
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld musl-dev musl-tools
+
+      # Tags embed the tag; main embeds dev-<sha12>, which maps to the dev-<sha7> release.
+      - name: Stamp version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION="dev-${GITHUB_SHA::12}"
+          fi
+          file=internal/helperinfo/version.blood
+          sed -i.bak -E "s/^pub const version: str = \".*\"$/pub const version: str = \"${VERSION}\"/" "$file"
+          rm "$file.bak"
+          grep -qF "pub const version: str = \"${VERSION}\"" "$file"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
         run: |
-          go build -ldflags="-s -w" -o gh-copilot-codespace-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/gh-copilot-codespace
+          blood build gh_copilot_codespace.main --release --target "${{ matrix.target }}" -o "$ASSET"
+          chmod 755 "$ASSET"
+          file "$ASSET"
+
+      - name: Verify static linking
+        if: matrix.goos == 'linux'
+        run: |
+          if ldd "$ASSET" >/dev/null 2>&1; then
+            echo "::error::$ASSET is dynamically linked"
+            exit 1
+          fi
+
+      - name: Smoke test
+        if: matrix.target != 'macos-x64'
+        run: |
+          ./"$ASSET" helper-info | tee helper-info.json
+          grep -qF "\"${VERSION}\"" helper-info.json
 
       - uses: actions/upload-artifact@v4
         with:
-          name: gh-copilot-codespace-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: gh-copilot-codespace-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
 
+  # Main branch push: create dev pre-release for mise and exact helper downloads.
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: release
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -84,6 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          chmod 755 gh-copilot-codespace-*
           SHORT_SHA="${GITHUB_SHA::7}"
           TAG="dev-${SHORT_SHA}"
           gh release create "${TAG}" \
@@ -100,4 +112,26 @@ jobs:
           mise use -g github:ekroon/gh-copilot-codespace
           \`\`\`" \
             --prerelease \
+            gh-copilot-codespace-*
+
+  # Tag push: create a gh-extension-compatible release.
+  extension-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          chmod 755 gh-copilot-codespace-*
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
             gh-copilot-codespace-*

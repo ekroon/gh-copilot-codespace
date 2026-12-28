@@ -6,24 +6,24 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - uses: ./.github/actions/setup-blood
 
-      - name: Vet
-        run: go vet ./...
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
 
       - name: Test
-        run: go test -race -count=1 ./...
+        run: blood test
 
-      - name: Build (cross-platform)
-        run: |
-          for pair in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
-            GOOS="${pair%/*}" GOARCH="${pair#*/}"
-            echo "Building for $GOOS/$GOARCH"
-            GOOS="$GOOS" GOARCH="$GOARCH" go build ./...
-          done
+      - name: Build
+        run: blood build gh_copilot_codespace.main --release -o "$RUNNER_TEMP/gh-copilot-codespace"
