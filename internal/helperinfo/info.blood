@@ -1,0 +1,141 @@
+namespace gh_copilot_codespace.helperinfo
+
+/// Layout version of the helper info document and the remote helper cache.
+pub const schema_version: i64 = 1
+/// Daemon protocol the helper serves; must equal `daemonproto.protocol_version`.
+pub const daemon_protocol_version: str = "2"
+/// Version of the `<helper> filesystem <op>` CLI contract.
+pub const filesystem_protocol_version: str = "1"
+pub const capability_daemon: str = "daemon"
+pub const capability_filesystem: str = "filesystem"
+
+/// An incompatible, malformed or unidentifiable helper build.
+@derive(std.Eq, std.Show)
+pub struct HelperInfoError {
+    pub message: str
+}
+
+/// The `helper-info` document a deployed helper prints.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Info {
+    @std.Json(rename: "schemaVersion")
+    pub schema_version: i64 = 0
+    pub version: str = ""
+    @std.Json(rename: "daemonProtocol")
+    pub daemon_protocol: str = ""
+    @std.Json(rename: "filesystemProtocol")
+    pub filesystem_protocol: str = ""
+    pub capabilities: Vec<str> = []
+}
+
+/// Info describing this binary.
+pub fn current() -> Info {
+    Info {
+        schema_version: schema_version,
+        version: current_version(),
+        daemon_protocol: daemon_protocol_version,
+        filesystem_protocol: filesystem_protocol_version,
+        capabilities: [capability_daemon, capability_filesystem],
+    }
+}
+
+/// The trimmed build version, or `devel` when the build left it empty.
+pub fn current_version() -> str {
+    let v = version.trim()
+    if v.is_empty() { "devel" } else { v }
+}
+
+/// Exact GitHub release tag of this build; never resolves an untagged "latest".
+pub fn current_release_tag() -> str fails { HelperInfoError } {
+    release_tag_for(current_version())?
+}
+
+/// Maps a build version to its exact release tag: a Go-style pseudo-version or `dev-<hex>`
+/// build maps to `dev-<first 7 hex>`, a `v*` tag maps to itself, and anything else (including
+/// `devel` and `-modified` builds) has no exact release.
+pub fn release_tag_for(build_version: str) -> str fails { HelperInfoError } {
+    let v = build_version.trim()
+    if pseudo_version_revision(v) is .Some(rev) {
+        let short: str = rev[..7].clone()
+        return "dev-${std.text.ascii_lower_str(short)}"
+    }
+    if v.starts_with("v") {
+        return v
+    }
+    if v.starts_with("dev-") && !v.ends_with("-modified") {
+        let rev: view str = v[4..]
+        if rev.len() >= 7 && all_hex(rev) {
+            let short: str = rev[..7].clone()
+            return "dev-$short"
+        }
+    }
+    fail HelperInfoError { message: "helper build has no exact release tag" }
+}
+
+/// The revision of a `-<14 digits>-<7+ hex>` suffix, as Go module pseudo-versions end.
+priv fn pseudo_version_revision(v: str) -> Option<str> {
+    let split = try { v.rsplit_once("-")? } catch { std.NotFound {} => return .None }
+    let rev = split.after
+    if rev.len() < 7 || !all_hex(rev) {
+        return .None
+    }
+    let head = split.before
+    if head.len() < 15 {
+        return .None
+    }
+    let stamp_start = head.len() - 14
+    let stamp: view str = head[stamp_start..]
+    if !all_digits(stamp) || head.byte(stamp_start - 1) != '-' {
+        return .None
+    }
+    .Some(rev)
+}
+
+priv fn all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rejects a helper whose layout, protocols or capabilities this build cannot use.
+pub fn validate(info: Info) fails { HelperInfoError } {
+    if info.schema_version != schema_version {
+        fail HelperInfoError { message: "helper info schema version ${info.schema_version} is incompatible (want $schema_version)" }
+    }
+    if info.version.is_empty() {
+        fail HelperInfoError { message: "helper version is empty" }
+    }
+    if info.daemon_protocol != daemon_protocol_version {
+        fail HelperInfoError { message: "helper daemon protocol ${std.text.fmt_quoted(info.daemon_protocol)} is incompatible (want ${std.text.fmt_quoted(daemon_protocol_version)})" }
+    }
+    if info.filesystem_protocol != filesystem_protocol_version {
+        fail HelperInfoError { message: "helper filesystem protocol ${std.text.fmt_quoted(info.filesystem_protocol)} is incompatible (want ${std.text.fmt_quoted(filesystem_protocol_version)})" }
+    }
+    for capability in [capability_daemon, capability_filesystem] {
+        if !info.capabilities.contains(capability) {
+            fail HelperInfoError { message: "helper is missing required $capability capability" }
+        }
+    }
+}
+
+/// Decodes and validates a `helper-info` document.
+pub fn parse(data: str) -> Info fails { HelperInfoError } {
+    let info = try { std.json.decode<Info>(data)? } catch {
+        e => fail HelperInfoError { message: "decode helper info: $e" },
+    }
+    validate(info)?
+    info
+}
+

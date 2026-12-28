@@ -1,0 +1,67 @@
+namespace gh_copilot_codespace.daemon
+
+// The daemon's byte streams: frames in, response lines out and diagnostics to stderr.
+
+@derive(std.Show)
+pub struct DaemonIoError {
+    pub message: str
+}
+
+/// The daemon's stdio. `read_chunk` returns an empty vector at end of input.
+pub shareable service DaemonIo {
+    fn read_chunk() -> Vec<u8> fails { DaemonIoError };
+    fn write_line(line: str) fails { DaemonIoError };
+    fn log(line: str);
+}
+
+/// Process stdin/stdout/stderr.
+pub layer DaemonIo.Stdio: DaemonIo needs { std.sys.Stdio } {
+    fn read_chunk() -> Vec<u8> fails { DaemonIoError } {
+        let buf = std.bytes.Bytes.new()
+        try {
+            let _ = std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { kind, path } => fail DaemonIoError { message: "read ${if path.is_empty() { "/dev/stdin" } else { path }}: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+        buf.into_vec()
+    }
+    fn write_line(line: str) fails { DaemonIoError } {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail DaemonIoError { message: "write /dev/stdout: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+    }
+    fn log(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// In-process streams for tests and embedding: `input` carries raw chunks (closing it is end of
+/// input), `output` receives each encoded frame line and `logs` each diagnostic line.
+pub layer DaemonIo.Channels(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, logs: std.sync.Channel<str>): DaemonIo {
+    fn read_chunk() -> Vec<u8> fails { DaemonIoError } {
+        recv_chunk(input)
+    }
+    fn write_line(line: str) fails { DaemonIoError } {
+        send_line(output, line)?
+    }
+    fn log(line: str) {
+        let _ = logs.send(line.clone())
+    }
+}
+
+priv fn recv_chunk(input: std.sync.Channel<Vec<u8>>) -> Vec<u8> {
+    try {
+        input.recv()?
+    } catch {
+        std.sync.ChannelClosed {} => Vec.new<u8>(),
+    }
+}
+
+priv fn send_line(output: std.sync.Channel<str>, line: str) fails { DaemonIoError } {
+    match output.send(line.clone()) {
+        .Ok { .. } => {},
+        .Err { .. } => fail DaemonIoError { message: "write: output closed" },
+    }
+}

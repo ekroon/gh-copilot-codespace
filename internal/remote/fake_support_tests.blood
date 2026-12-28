@@ -1,0 +1,17 @@
+namespace gh_copilot_codespace.remote
+
+// Test-only constructors and inspectors; production code never builds these.
+
+pub fn Fake.new(script: FakeScript) -> Fake {
+    Fake { state: std.sync.Shared.new_mutex<FakeState>(FakeState { script: script.clone(), calls: [] }) }
+}
+
+/// Every call recorded so far, oldest first.
+pub fn Fake.calls(f: view Fake) -> Vec<FakeCall> {
+    f.state.with_mutex { s => s.calls.clone() }
+}
+
+/// Replaces the script; recorded calls are kept.
+pub fn Fake.set_script(f: view Fake, script: FakeScript) {
+    f.state.with_mutex { s => s.script = script.clone() }
+}

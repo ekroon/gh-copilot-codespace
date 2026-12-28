@@ -1,0 +1,328 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of internal/mcp/runtime.go: the transport-neutral result shapes and the adapter that turns
+// a handler's `ToolResult` into what the extension host forwards to Copilot.
+
+/// One content item of a handler result (the subset of MCP content the handlers produce).
+@derive(std.Eq, std.Show)
+pub enum Content {
+    Text { text: str },
+    Image { data: str, mime_type: str },
+    Audio { data: str, mime_type: str },
+    /// An embedded text resource; its text becomes part of the text result.
+    EmbeddedText { uri: str, text: str },
+    /// An embedded blob resource; it becomes a binary result described by its URI.
+    EmbeddedBlob { uri: str, mime_type: str, blob: str },
+}
+
+/// A handler's result: operational failures are results with `is_error`, never protocol errors.
+@derive(std.Show)
+pub struct ToolResult {
+    pub is_error: bool = false
+    pub content: Vec<Content> = []
+    /// Structured metadata; payload keys are stripped before it reaches the model.
+    pub structured: Option<std.json.Value> = .None
+}
+
+pub fn tool_success(text: str) -> ToolResult {
+    ToolResult { content: [Content.Text { text: text.clone() }] }
+}
+
+pub fn tool_error(text: str) -> ToolResult {
+    ToolResult { is_error: true, content: [Content.Text { text: text.clone() }] }
+}
+
+pub fn tool_structured_success(text: str, structured: std.json.Value) -> ToolResult {
+    ToolResult { content: [Content.Text { text: text.clone() }], structured: .Some(structured.clone()) }
+}
+
+/// Tool metadata for extension registration (Go `ToolDefinition`).
+@derive(std.Show)
+pub struct ToolDefinition {
+    pub name: str
+    pub description: str
+    /// JSON schema with keys sorted like Go's map marshaling.
+    pub parameters: std.json.Value
+    pub overrides_built_in_tool: bool = false
+}
+
+/// Encodes like Go's `json.Marshal(ToolDefinition)`: `overridesBuiltInTool` only when true.
+pub fn ToolDefinition.to_json(d: ToolDefinition) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", json_str(d.name))
+    o.push("description", json_str(d.description))
+    o.push("parameters", d.parameters)
+    if d.overrides_built_in_tool {
+        o.push("overridesBuiltInTool", std.json.Value.Bool { value: true })
+    }
+    o.finish()
+}
+
+/// Encodes a definition list as the extension host's JSON array.
+pub fn definitions_json(defs: Vec<ToolDefinition>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for d in defs {
+        items.push(d.to_json())
+    }
+    std.json.Value.List { items }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeBinaryResult {
+    pub data: str
+    @std.Json(rename: "mimeType")
+    pub mime_type: str
+    @std.Json(rename: "type")
+    pub result_type: str
+    @std.Json(omit_empty)
+    pub description: str = ""
+}
+
+/// The transport-neutral result returned to the extension host (Go `RuntimeCallResult`).
+@derive(std.Json, std.Show)
+pub struct RuntimeCallResult {
+    @std.Json(rename: "textResultForLlm")
+    pub text_result_for_llm: str
+    @std.Json(rename: "resultType")
+    pub result_type: str
+    @std.Json(rename: "structuredContent", omit_empty)
+    pub structured_content: Option<std.json.Value> = .None
+    @std.Json(rename: "binaryResultsForLlm", omit_empty)
+    pub binary_results_for_llm: Vec<RuntimeBinaryResult> = []
+}
+
+/// A call named a tool the runtime does not register; the only protocol-level failure.
+@derive(std.Eq, std.Show)
+pub struct UnknownTool {
+    pub name: str
+}
+
+pub fn UnknownTool.message(e: UnknownTool) -> str {
+    "unknown tool ${gh_copilot_codespace.gotext.quote(e.name)}"
+}
+
+pub const truncated_result_warning: str = "WARNING: The result is truncated and incomplete. Make a narrower request to retrieve complete output."
+pub const truncated_image_warning: str = "ERROR: The image result is truncated or incomplete, so no binary image was returned. Retry with forceReadLargeFiles=true or make a narrower request."
+
+/// Adapts a handler result for the extension host: joins text, lifts binary content, strips
+/// structured payloads, and surfaces truncation (Go `ToolRuntime.Call` after the handler ran).
+pub fn call_result_from(result: ToolResult) -> RuntimeCallResult {
+    let result_type = if result.is_error { "failure" } else { "success" }
+    let parts: Vec<str> = []
+    let binaries: Vec<RuntimeBinaryResult> = []
+    for c in result.content {
+        match c {
+            Content.Text { text } => parts.push(text.clone()),
+            Content.Image { data, mime_type } => push_binary(mut binaries, RuntimeBinaryResult { data: data.clone(), mime_type: mime_type.clone(), result_type: "image" }),
+            Content.Audio { data, mime_type } => push_binary(mut binaries, RuntimeBinaryResult { data: data.clone(), mime_type: mime_type.clone(), result_type: "resource", description: "audio" }),
+            Content.EmbeddedText { uri: _, text } => if !text.is_empty() { parts.push(text.clone()) },
+            Content.EmbeddedBlob { uri, mime_type, blob } => push_binary(mut binaries, RuntimeBinaryResult { data: blob.clone(), mime_type: mime_type.clone(), result_type: "resource", description: uri.clone() }),
+        }
+    }
+    let text = std.text.join(parts, "\n")
+    let metadata = structured_metadata(result.structured)
+    let (truncated, image) = structured_truncation(metadata)
+    if truncated {
+        if image {
+            result_type = "failure"
+            binaries = []
+            text = prepend_result_warning(text, truncated_image_warning)
+        } else {
+            text = prepend_result_warning(text, truncated_result_warning)
+        }
+    }
+    RuntimeCallResult { text_result_for_llm: text, result_type, structured_content: metadata, binary_results_for_llm: binaries }
+}
+
+/// Keeps a non-empty binary payload, defaulting its MIME type.
+priv fn push_binary(mut out: Vec<RuntimeBinaryResult>, binary: RuntimeBinaryResult) {
+    if binary.data.is_empty() {
+        return
+    }
+    let b = binary.clone()
+    if b.mime_type.is_empty() {
+        b.mime_type = "application/octet-stream"
+    }
+    out.push(b)
+}
+
+priv fn prepend_result_warning(text: str, warning: str) -> str {
+    if text.is_empty() {
+        return warning.clone()
+    }
+    if text.starts_with(warning) {
+        return text.clone()
+    }
+    "$warning\n\n$text"
+}
+
+priv fn structured_truncation(metadata: Option<std.json.Value>) -> (bool, bool) {
+    let .Some(value) = metadata else { return (false, false) }
+    let truncated = false
+    let image = false
+    if value is std.json.Value.Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            let key = normalized_structured_key(std.buf.get(keys, i))
+            let child = std.buf.get(values, i)
+            if key == "truncated" {
+                truncated = child.as_bool() ?? false
+            } else if key == "kind" || key == "type" {
+                let kind = child.as_str() ?? ""
+                image = image || std.text.eq_ignore_ascii_case(kind, "image")
+            }
+        }
+    }
+    (truncated, image)
+}
+
+/// Go `structuredMetadata`: drops payload keys, sorts object keys like Go's map marshaling, and
+/// yields `.None` for empty results.
+priv fn structured_metadata(value: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(v) = value else { return .None }
+    let stripped = sort_json_keys(strip_structured_payload(v))
+    let encoded = stripped.encode()
+    if encoded == "{}" || encoded == "[]" || encoded == "null" {
+        return .None
+    }
+    .Some(stripped)
+}
+
+priv fn strip_structured_payload(value: std.json.Value) -> std.json.Value {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let media = false
+            let has_uri = false
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                if key == "type" {
+                    let t = std.buf.get(values, i).as_str() ?? ""
+                    media = t == "image" || t == "audio"
+                }
+                if key == "uri" {
+                    has_uri = true
+                }
+            }
+            let out = std.json.object()
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                let normalized = normalized_structured_key(key)
+                let payload = normalized == "base64data" || normalized == "content" || normalized == "entries" || normalized == "output"
+                    || (normalized == "data" && media) || (normalized == "blob" && has_uri)
+                if !payload {
+                    out.push(key, strip_structured_payload(std.buf.get(values, i)))
+                }
+            }
+            out.finish()
+        },
+        std.json.Value.List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..std.buf.len(items) {
+                out.push(strip_structured_payload(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn normalized_structured_key(key: str) -> str {
+    std.text.lower(std.text.replace(std.text.replace(key, "_", ""), "-", ""))
+}
+
+/// Recursively sorts object keys bytewise (Go marshals `map[string]any` this way).
+pub fn sort_json_keys(value: std.json.Value) -> std.json.Value {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..std.buf.len(keys) {
+                pairs.push((std.buf.get(keys, i).clone(), sort_json_keys(std.buf.get(values, i))))
+            }
+            json_object(pairs)
+        },
+        std.json.Value.List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..std.buf.len(items) {
+                out.push(sort_json_keys(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        },
+        _ => value.clone(),
+    }
+}
+
+// --- JSON helpers ---
+
+pub fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_str_list(xs: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs {
+        items.push(json_str(x))
+    }
+    std.json.Value.List { items }
+}
+
+pub fn json_int(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn json_list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs {
+        items.push(x.clone())
+    }
+    std.json.Value.List { items }
+}
+
+/// An object with keys sorted bytewise; a later duplicate key replaces an earlier one.
+pub fn json_object(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let o = std.json.object()
+    let n = sorted.len()
+    for i in 0..n {
+        if i + 1 < n && sorted[i + 1].0 == sorted[i].0 {
+            continue
+        }
+        o.push(sorted[i].0, sorted[i].1.clone())
+    }
+    o.finish()
+}
+
+// --- JSON-schema helpers (mcp-go's ToolInputSchema marshaling) ---
+
+pub fn prop_string(description: str) -> std.json.Value {
+    json_object([("description", json_str(description)), ("type", json_str("string"))])
+}
+
+pub fn prop_bool(description: str) -> std.json.Value {
+    json_object([("description", json_str(description)), ("type", json_str("boolean"))])
+}
+
+pub fn prop_integer(description: str) -> std.json.Value {
+    json_object([("description", json_str(description)), ("type", json_str("integer"))])
+}
+
+pub fn prop_number(description: str) -> std.json.Value {
+    json_object([("description", json_str(description)), ("type", json_str("number"))])
+}
+
+pub fn prop_enum(description: str, values: Vec<str>) -> std.json.Value {
+    json_object([("description", json_str(description)), ("enum", json_str_list(values)), ("type", json_str("string"))])
+}
+
+/// Go `ToolInputSchema{Type: "object", Properties, Required}` as marshaled by mcp-go.
+pub fn input_schema(properties: Vec<(str, std.json.Value)>, required: Vec<str>) -> std.json.Value {
+    json_object([("properties", json_object(properties)), ("required", json_str_list(required)), ("type", json_str("object"))])
+}
+
+/// Go `codespaceParam`.
+pub fn codespace_param() -> std.json.Value {
+    prop_string("Codespace alias (optional if only one connected). Use list_codespaces to see available aliases.")
+}
+
+pub fn tool_definition(name: str, description: str, parameters: std.json.Value) -> ToolDefinition {
+    ToolDefinition { name: name.clone(), description: description.clone(), parameters: parameters.clone() }
+}

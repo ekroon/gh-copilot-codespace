@@ -1,0 +1,134 @@
+namespace gh_copilot_codespace.provisioner
+
+// Port of internal/provisioner/config.go: user-defined provisioners from
+// `$XDG_CONFIG_HOME/copilot-codespace/provisioners.json` (or `~/.config/...`).
+
+/// When a user-defined provisioner should run (Go `MatchCondition`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct MatchCondition {
+    @std.Json(omit_empty)
+    pub terminal: str = ""
+    @std.Json(omit_empty)
+    pub repository: str = ""
+}
+
+/// A user-defined provisioner from config JSON (Go `ConfigEntry`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConfigEntry {
+    pub name: str = ""
+    @std.Json(rename: "match", omit_empty)
+    pub match_condition: Option<MatchCondition> = .None
+    @std.Json(omit_empty)
+    pub bash: str = ""
+    @std.Json(rename: "localCommand", omit_empty)
+    pub local_command: str = ""
+    @std.Json(rename: "pipeToRemote", omit_empty)
+    pub pipe_to_remote: str = ""
+    /// "codespace" (default) or "local".
+    @std.Json(rename: "runOn", omit_empty)
+    pub run_on: str = ""
+}
+
+/// The top-level config file structure (Go `Config`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Config {
+    @std.Json(omit_empty)
+    pub builtins: Map<str, bool> = Map.new()
+    pub provisioners: Vec<ConfigEntry> = Vec.new()
+}
+
+/// Reads the config from the default location; a missing file is an empty config (Go
+/// `LoadSettings`).
+pub fn load_settings() -> Config needs { std.sys.Fs, std.sys.Env } fails { ProvisionError } {
+    load_settings_from(default_config_path())?
+}
+
+/// Reads the config from `path`; a missing file is an empty config (Go `LoadSettingsFrom`).
+pub fn load_settings_from(path: str) -> Config needs { std.sys.Fs } fails { ProvisionError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return Config {},
+        std.sys.IoError { kind, .. } => fail ProvisionError { message: "reading provisioner config: open $path: ${kind.message()}" },
+    }
+    try {
+        std.json.decode_bytes<Config>(data)?
+    } catch {
+        e => fail ProvisionError { message: "parsing provisioner config: ${e.format_in(data)}" },
+    }
+}
+
+/// Reads user-defined provisioners from the default location (Go `LoadConfig`).
+pub fn load_config() -> Vec<Provisioner> needs { std.sys.Fs, std.sys.Env } fails { ProvisionError } {
+    provisioners_from_config(load_settings()?)
+}
+
+/// The enabled built-ins followed by the user's provisioners (Go cmd/gh-copilot-codespace
+/// provisioners.go `loadProvisioners`). An unreadable config is reported on stderr and leaves
+/// every built-in enabled.
+pub fn load_provisioners() -> Vec<Provisioner> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    load_provisioners_from_settings(try { .Ok(load_settings()?) } catch { e => .Err(e) })
+}
+
+priv fn load_provisioners_from_settings(settings: std.Result<Config, ProvisionError>) -> Vec<Provisioner> needs { std.sys.Stdio } {
+    match settings {
+        .Ok(config) => {
+            let provs = builtin_provisioners(config.builtins)
+            for p in provisioners_from_config(config) {
+                provs.push(p.clone())
+            }
+            provs
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Warning: could not load provisioner config: ${e.message}")
+            builtin_provisioners(Map.new())
+        },
+    }
+}
+
+/// One `Provisioner.Config` per entry, in file order (Go `ProvisionersFromConfig`).
+pub fn provisioners_from_config(config: Config) -> Vec<Provisioner> {
+    let result = Vec.new<Provisioner>()
+    for entry in config.provisioners {
+        result.push(Provisioner.Config { entry: entry.clone() })
+    }
+    result
+}
+
+/// The built-in provisioners enabled by `builtins` toggles; a missing toggle means enabled
+/// (Go cmd/gh-copilot-codespace/provisioners.go `builtinProvisioners`).
+pub fn builtin_provisioners(builtins: Map<str, bool>) -> Vec<Provisioner> {
+    let result = Vec.new<Provisioner>()
+    if builtin_enabled(builtins, "terminfo") {
+        result.push(Provisioner.Terminfo)
+    }
+    if builtin_enabled(builtins, "git-fetch") {
+        result.push(Provisioner.GitFetch {})
+    }
+    result
+}
+
+priv fn builtin_enabled(builtins: Map<str, bool>, name: str) -> bool {
+    builtins.get(name) ?? true
+}
+
+priv fn default_config_path() -> str needs { std.sys.Env } {
+    let config_dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config_dir.is_empty() {
+        config_dir = std.path.join_in(.Posix, std.sys.home_dir() ?? "", ".config")
+    }
+    std.path.join_in(.Posix, std.path.join_in(.Posix, config_dir, "copilot-codespace"), "provisioners.json")
+}
+
+priv fn config_should_run(entry: ConfigEntry, ctx: RunContext) -> bool {
+    let .Some(m) = entry.match_condition else {
+        return true
+    }
+    if !m.terminal.is_empty() && m.terminal != ctx.terminal {
+        return false
+    }
+    if !m.repository.is_empty() && m.repository != ctx.repository {
+        return false
+    }
+    true
+}

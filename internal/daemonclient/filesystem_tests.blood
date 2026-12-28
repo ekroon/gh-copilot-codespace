@@ -1,0 +1,151 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Filesystem request shapes against scripted daemons. Go: filesystem_test.go; the round trips
+// through a real daemon are re-validated at merge.
+
+/// The string `key` of the next request daemon 0 received ("<missing>" when absent).
+priv fn next_param(h: view std.sync.Shared<std.sync.Mutex<Script>>, verb: str, key: str) -> str needs { std.sys.Clock, std.test.Asserts } {
+    let .Some(frame) = next_frame(h, 0u64) else {
+        std.test.fail_msg("no $verb request")
+        return "<missing>"
+    }
+    std.test.assert_eq("verb", frame.verb, verb)
+    try {
+        std.json.decode<std.json.Value>(frame.params)?.get(key)?.as_str() ?? "<missing>"
+    } catch {
+        std.json.Bad { .. } => "<undecodable params>",
+        std.NotFound => "<missing>",
+    }
+}
+
+priv fn op_error(label: str, failure: Option<gh_copilot_codespace.remote.RemoteError>) needs { std.test.Asserts } {
+    if failure is .Some(e) {
+        std.test.fail_msg("$label: ${e.message()}")
+    }
+}
+
+priv fn try_create(c: Client, path: str) -> Option<gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.create_file(path, "content\n", false)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn try_edit(c: Client, path: str) -> Option<gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.edit_file(path, "before", "after")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn try_view(c: Client, path: str) -> Option<gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.view(gh_copilot_codespace.remote.ViewRequest { path: path.clone() })?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn try_write(c: Client, req: gh_copilot_codespace.remote.RootedWriteRequest) -> Option<gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.write_file_rooted(req)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "relative filesystem paths use the current workdir" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            client.set_workdir("/workspaces/first")
+            op_error("create (first)", try_create(client, "nested/file.txt"))
+            std.test.assert_eq("create (first)", next_param(h, gh_copilot_codespace.daemonproto.verb_create_file, "path"), "/workspaces/first/nested/file.txt")
+            client.set_workdir("/workspaces/second")
+            op_error("create (second)", try_create(client, "nested/./file.txt"))
+            std.test.assert_eq("create (second)", next_param(h, gh_copilot_codespace.daemonproto.verb_create_file, "path"), "/workspaces/second/nested/file.txt")
+            op_error("edit", try_edit(client, "nested/file.txt"))
+            std.test.assert_eq("edit", next_param(h, gh_copilot_codespace.daemonproto.verb_edit_file, "path"), "/workspaces/second/nested/file.txt")
+            op_error("view", try_view(client, "nested/file.txt"))
+            std.test.assert_eq("view", next_param(h, gh_copilot_codespace.daemonproto.verb_view_file, "path"), "/workspaces/second/nested/file.txt")
+            op_error("absolute view", try_view(client, "/etc/hosts"))
+            std.test.assert_eq("absolute view", next_param(h, gh_copilot_codespace.daemonproto.verb_view_file, "path"), "/etc/hosts")
+        }, "")
+    }
+    release_script(h)
+}
+
+test "apply_patch and searches default to the workdir" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            client.set_workdir("/workspaces/project")
+            let patched: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                let _ = client.apply_patch(gh_copilot_codespace.remote.ApplyPatchRequest { patch: "*** Begin Patch\n*** End Patch\n" })?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            op_error("apply_patch", patched)
+            std.test.assert_eq("apply_patch cwd", next_param(h, gh_copilot_codespace.daemonproto.verb_apply_patch, "cwd"), "/workspaces/project")
+            let grepped: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                let _ = client.grep(gh_copilot_codespace.remote.GrepRequest { pattern: "needle" })?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            op_error("grep", grepped)
+            std.test.assert_eq("grep cwd", next_param(h, gh_copilot_codespace.daemonproto.verb_grep, "cwd"), "/workspaces/project")
+            let globbed: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                let _ = client.glob(gh_copilot_codespace.remote.GlobRequest { pattern: "**/*.go" })?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            op_error("glob", globbed)
+            std.test.assert_eq("glob cwd", next_param(h, gh_copilot_codespace.daemonproto.verb_glob, "cwd"), "/workspaces/project")
+        }, "")
+    }
+    release_script(h)
+}
+
+test "rooted writes resolve against their root, not the workdir" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            client.set_workdir("/workspaces/moved")
+            let data = std.enc.base64_str(std.bytes.of_str("payload").view_of(), .Standard)
+            op_error("write", try_write(client, gh_copilot_codespace.remote.RootedWriteRequest { path: "a/b.txt", root: "/workspaces/root", data: data, overwrite: true }))
+            std.test.assert_eq("write path", next_param(h, gh_copilot_codespace.daemonproto.verb_write_file, "path"), "/workspaces/root/a/b.txt")
+        }, "")
+    }
+    release_script(h)
+}
+
+test "oversized or malformed writes are refused before transmission" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let big = std.bytes.Bytes.zeroed(gh_copilot_codespace.daemonproto.max_file_transfer_bytes + 1u64)
+            let oversized = gh_copilot_codespace.remote.RootedWriteRequest { path: "large.bin", root: ".", data: std.enc.base64_str(big.view_of(), .Standard), overwrite: false }
+            match try_write(client, oversized) {
+                .Some(e) => std.test.assert_msg(std.text.contains(e.message(), "exceeds"), "oversized write = ${e.message()}, want a size rejection"),
+                .None => std.test.fail_msg("oversized write succeeded"),
+            }
+            let malformed = gh_copilot_codespace.remote.RootedWriteRequest { path: "bad.bin", root: ".", data: "not base64!", overwrite: false }
+            match try_write(client, malformed) {
+                .Some(e) => std.test.assert_msg(std.text.contains(e.message(), "illegal base64"), "malformed write = ${e.message()}, want a decode rejection"),
+                .None => std.test.fail_msg("malformed write succeeded"),
+            }
+            sleep_ms(50u64)
+            std.test.assert_eq("transmitted frames", frame_total(h, 0u64), 0u64)
+        }, "")
+    }
+    release_script(h)
+}

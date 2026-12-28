@@ -1,0 +1,244 @@
+namespace gh_copilot_codespace.provisioner
+
+// Port of internal/provisioner/provisioner.go: setup steps that run on a Codespace after it
+// connects. Go's `Provisioner` interface becomes a closed enum; Go's `CodespaceTarget` interface
+// becomes the `Target` service so tests provide a scripted layer instead of a mock object.
+
+/// Information for deciding whether a provisioner should run (Go `RunContext`).
+@derive(std.Eq, std.Show)
+pub struct RunContext {
+    /// Detected terminal identifier used for matching (e.g. "xterm-ghostty").
+    pub terminal: str = ""
+    /// Repository such as "github/github".
+    pub repository: str = ""
+    /// True when the Codespace was just created.
+    pub is_new_codespace: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProvisionError {
+    pub message: str
+}
+
+/// The surface provisioners use to reach a Codespace (Go `CodespaceTarget`).
+pub service Target {
+    fn codespace_name() -> str;
+    fn repository() -> str;
+    fn workdir() -> str;
+    /// Runs a command on the Codespace; a nonzero exit is a failure.
+    fn run_ssh(command: str) -> str fails { ProvisionError };
+    /// Compiles the local terminfo entry for `term` into the Codespace.
+    fn upload_terminfo(term: str) fails { ProvisionError };
+}
+
+/// A setup step (Go `Provisioner` implementations).
+@derive(std.Eq, std.Show)
+pub enum Provisioner {
+    /// Uploads local terminfo entries the Codespace may not have (Go `TerminfoProvisioner`).
+    Terminfo,
+    /// Fetches, and optionally checks out `branch` (Go `GitFetchProvisioner`).
+    GitFetch { branch: str = "" },
+    /// Waits for devcontainer configuration; a no-op like Go (`WaitForConfigProvisioner`).
+    WaitForConfig { max_attempts: i64 = 0, interval_sec: i64 = 0 },
+    /// A user-defined provisioner from the config file (Go `configProvisioner`).
+    Config { entry: ConfigEntry },
+}
+
+pub fn Provisioner.name(p: Provisioner) -> str {
+    match p {
+        Provisioner.Terminfo => "terminfo",
+        Provisioner.GitFetch { .. } => "git-fetch",
+        Provisioner.WaitForConfig { .. } => "wait-for-config",
+        Provisioner.Config { entry } => entry.name.clone(),
+    }
+}
+
+pub fn Provisioner.should_run(p: Provisioner, ctx: RunContext) -> bool {
+    match p {
+        Provisioner.Terminfo => !ctx.terminal.is_empty() && !is_standard_terminal(ctx.terminal),
+        Provisioner.GitFetch { .. } => true,
+        Provisioner.WaitForConfig { .. } => ctx.is_new_codespace,
+        Provisioner.Config { entry } => config_should_run(entry, ctx),
+    }
+}
+
+/// The verb reported after a successful run (Go `successDescriber`).
+pub fn Provisioner.success_description(p: Provisioner) -> str {
+    if p is Provisioner.GitFetch { branch } {
+        if branch.is_empty() {
+            return "started in background"
+        }
+    }
+    "completed"
+}
+
+pub fn Provisioner.run(p: Provisioner) needs { Target, std.sys.Env } fails { ProvisionError } {
+    match p {
+        Provisioner.Terminfo => run_terminfo()?,
+        Provisioner.GitFetch { branch } => run_git_fetch(branch)?,
+        Provisioner.WaitForConfig { .. } => {},
+        Provisioner.Config { entry } => {
+            if !entry.bash.is_empty() {
+                let _ = Target.run_ssh(entry.bash)?
+            }
+        },
+    }
+}
+
+/// Runs every provisioner whose `should_run` holds, reporting each outcome and duration on
+/// stderr; a failure is reported and does not stop later provisioners (Go `RunAll`).
+pub fn run_all(provisioners: Vec<Provisioner>, rctx: RunContext) needs { Target, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    for p in provisioners {
+        if !p.should_run(rctx) {
+            continue
+        }
+        let started = std.sys.Clock.now()
+        let outcome: Result<(), ProvisionError> = try {
+            p.run()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        let elapsed = gh_copilot_codespace.gotext.duration(std.sys.Clock.now() - started)
+        let line = match outcome {
+            .Ok(()) => "  ✓ provisioner ${p.name()} ${p.success_description()} in $elapsed\n",
+            .Err(e) => "  ⚠ provisioner ${p.name()} failed after $elapsed: ${e.message}\n",
+        }
+        // A closed stderr must not stop later provisioners.
+        let _ = try std.sys.Stdio.write_err_bytes(line)
+    }
+}
+
+/// Normalizes the local terminal into the identifier used for matching; Ghostty sessions always
+/// normalize to xterm-ghostty even when TERM is overridden (Go `DetectedTerminal`).
+pub fn detected_terminal(term: str) -> str needs { std.sys.Env } {
+    if is_ghostty_session() { "xterm-ghostty" } else { term.clone() }
+}
+
+priv fn is_ghostty_session() -> bool needs { std.sys.Env } {
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    let resources = std.sys.Env.var("GHOSTTY_RESOURCES_DIR") ?? ""
+    let term = std.sys.Env.var("TERM") ?? ""
+    std.text.eq_ignore_ascii_case(program, "ghostty") || !resources.is_empty() || term == "xterm-ghostty"
+}
+
+priv fn is_standard_terminal(term: str) -> bool {
+    let standard = ["xterm", "xterm-color", "xterm-256color", "screen", "screen-256color", "tmux", "tmux-256color", "linux", "vt100", "dumb"]
+    for s in standard {
+        if term == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_terminfo() needs { Target, std.sys.Env } fails { ProvisionError } {
+    let term = detected_terminal(std.sys.Env.var("TERM") ?? "")
+    if term.is_empty() || is_standard_terminal(term) {
+        return
+    }
+    try {
+        Target.upload_terminfo(term)?
+    } catch {
+        e => fail ProvisionError { message: "$term: ${e.message}" },
+    }
+}
+
+priv fn run_git_fetch(branch: str) needs { Target } fails { ProvisionError } {
+    let workdir = std.os.shell_quote(Target.workdir())
+    if branch.is_empty() {
+        let tail = r#" && state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/gh-copilot-codespace" && mkdir -p "$state_dir" && nohup sh -c 'if command -v flock >/dev/null 2>&1; then exec 9>"$1/git-fetch.lock"; flock -n 9 || exit 0; fi; exec git fetch origin' sh "$state_dir" >"$state_dir/git-fetch.log" 2>&1 </dev/null &"#
+        let command = "cd $workdir$tail"
+        try {
+            let _ = Target.run_ssh(command)?
+        } catch {
+            e => fail ProvisionError { message: "starting git fetch: ${e.message}" },
+        }
+        return
+    }
+
+    let quoted_branch = std.os.shell_quote(branch)
+    let checkout: Result<str, ProvisionError> = try { .Ok(Target.run_ssh("cd $workdir && git checkout $quoted_branch")?) } catch { e => .Err(e) }
+    if checkout.is_ok() {
+        return
+    }
+
+    let out = try {
+        Target.run_ssh("cd $workdir && git ls-remote --heads origin $quoted_branch")?
+    } catch {
+        e => fail ProvisionError { message: "checking remote branch $branch: ${e.message}" },
+    }
+    if out.trim().is_empty() {
+        try {
+            let _ = Target.run_ssh("cd $workdir && git checkout -b $quoted_branch")?
+        } catch {
+            e => fail ProvisionError { message: "creating branch $branch: ${e.message}" },
+        }
+        return
+    }
+
+    let refspec = std.os.shell_quote("refs/heads/$branch:refs/remotes/origin/$branch")
+    try {
+        let _ = Target.run_ssh("cd $workdir && git fetch origin $refspec")?
+    } catch {
+        e => fail ProvisionError { message: "fetching branch $branch: ${e.message}" },
+    }
+    let tracking = std.os.shell_quote("origin/$branch")
+    try {
+        let _ = Target.run_ssh("cd $workdir && git checkout --track -b $quoted_branch $tracking")?
+    } catch {
+        e => fail ProvisionError { message: "checking out branch $branch: ${e.message}" },
+    }
+}
+
+
+/// Production `Target` backed by the Codespace's `Remote` service (Go `csTarget` and
+/// `launcherCodespaceTarget`). Commands run with the remote default working directory, like Go's
+/// SSH `Exec`; terminfo is compiled locally with `infocmp` and installed with `tic`.
+pub layer Target.Codespace(name: str, repository: str, workdir: str): Target needs { gh_copilot_codespace.remote.Remote, std.sys.Process } {
+    fn codespace_name() -> str { name.clone() }
+    fn repository() -> str { repository.clone() }
+    fn workdir() -> str { workdir.clone() }
+    fn run_ssh(command: str) -> str fails { ProvisionError } { remote_run_ssh(command)? }
+    fn upload_terminfo(term: str) fails { ProvisionError } { remote_upload_terminfo(term)? }
+}
+
+priv fn remote_run_ssh(command: str) -> str needs { gh_copilot_codespace.remote.Remote } fails { ProvisionError } {
+    let out = try {
+        gh_copilot_codespace.remote.Remote.run_bash(command, "")?
+    } catch {
+        e => fail ProvisionError { message: e.message() },
+    }
+    if out.exit_code != 0 {
+        fail ProvisionError { message: "exit ${out.exit_code}: ${out.stderr.trim()}" }
+    }
+    out.stdout.clone()
+}
+
+/// Go streams `infocmp -x` output into `tic -x -` over SSH stdin (internal/ssh/client.go:476);
+/// `Remote` has no stdin channel, so the entry travels base64-encoded inside the command.
+priv fn remote_upload_terminfo(term: str) needs { gh_copilot_codespace.remote.Remote, std.sys.Process } fails { ProvisionError } {
+    let local = try {
+        std.sys.Process.run_status(std.sys.argv_command(["infocmp", "-x", term.clone()]))?
+    } catch {
+        e => fail ProvisionError { message: "running infocmp for $term: $e" },
+    }
+    if local.status is std.sys.Exit.Code { code } {
+        if code != 0 {
+            fail ProvisionError { message: gh_copilot_codespace.gotext.command_failure("infocmp $term", code.to_i64(), local.stderr) }
+        }
+    } else {
+        fail ProvisionError { message: gh_copilot_codespace.gotext.command_failure("infocmp $term", -1, local.stderr) }
+    }
+    let encoded = std.enc.base64_str(local.stdout, .Standard)
+    let command = "printf '%s' '$encoded' | base64 -d | tic -x - >/dev/null 2>&1"
+    let out = try {
+        gh_copilot_codespace.remote.Remote.run_bash(command, "")?
+    } catch {
+        e => fail ProvisionError { message: "upload terminfo: ${e.message()}" },
+    }
+    if out.exit_code != 0 {
+        fail ProvisionError { message: gh_copilot_codespace.gotext.command_failure("upload terminfo", out.exit_code, out.stderr) }
+    }
+}
+

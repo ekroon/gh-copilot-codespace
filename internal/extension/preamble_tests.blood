@@ -1,0 +1,294 @@
+namespace gh_copilot_codespace.extension
+
+priv fn preamble_codespace(alias: str, workdir: str) -> PreambleCodespace {
+    PreambleCodespace { alias: alias.clone(), repository: "", branch: "", workdir: workdir.clone() }
+}
+
+priv fn preamble_for(move codespaces: Vec<PreambleCodespace>, selected_only: bool) -> str {
+    build_preamble(PreambleContext { mode: .Here, codespaces, selected_only })
+}
+
+priv fn snapshot_codespaces(count: u64) -> Vec<PreambleCodespace> {
+    let all: Vec<PreambleCodespace> = [
+        PreambleCodespace { alias: "github", repository: "github/github", branch: "main", workdir: "/workspaces/github" },
+        PreambleCodespace { alias: "docs", repository: "github/docs", branch: "", workdir: "/workspaces/docs" },
+    ]
+    [all[i].clone() for i in 0..count]
+}
+
+priv fn assert_contains_all(label: str, got: str, wants: Vec<str>) needs { std.test.Asserts } {
+    for want in wants {
+        if !got.contains(want) {
+            std.test.fail_msg("$label: missing ${go_quote(want)} in:\n$got")
+        }
+    }
+}
+
+priv fn assert_contains_none(label: str, got: str, unwanted: Vec<str>) needs { std.test.Asserts } {
+    for text in unwanted {
+        if got.contains(text) {
+            std.test.fail_msg("$label: unexpected ${go_quote(text)} in:\n$got")
+        }
+    }
+}
+
+test "single-codespace preamble uses the current-directory model" {
+    let got = preamble_for([preamble_codespace("github", "/workspaces/github")], false)
+    assert_contains_all("single", got, [
+        "# Codespace Remote Development",
+        "/workspaces/github",
+        "current directory",
+        "project instructions, agents, and context",
+        "NOT synchronized",
+        "remote_view",
+        "remote_edit",
+        "remote_create",
+        "remote_apply_patch",
+        "remote_grep",
+        "remote_glob",
+        "builds, tests, linters",
+        "dependency",
+        "repository scripts",
+        "git commands",
+        "remote_bash",
+        "pass `cwd` explicitly",
+        "local project instructions and agents",
+        "Copilot session artifacts",
+        "explicit local-only work",
+        "remote_copy",
+        "one-time transfer",
+        "not synchronization",
+        "@remote-explorer",
+    ])
+    assert_contains_none("single", got, ["--resume", "launcher workspace", "MCP"])
+}
+
+test "preamble mode does not change guidance" {
+    let codespaces: Vec<PreambleCodespace> = [preamble_codespace("github", "/workspaces/github")]
+    let mirror = build_preamble(PreambleContext { mode: .Mirror, codespaces: codespaces.clone(), selected_only: false })
+    let here = build_preamble(PreambleContext { mode: .Here, codespaces: codespaces.clone(), selected_only: false })
+    assert mirror == here
+    assert preamble_mode_from_env("mirror") == .Here
+    assert preamble_mode_from_env("") == .Here
+}
+
+test "multi-codespace preamble retains aliases and cwd guidance" {
+    let got = preamble_for([
+        PreambleCodespace { alias: "github", repository: "github/github", branch: "main", workdir: "/workspaces/github" },
+        PreambleCodespace { alias: "docs", repository: "github/docs", branch: "", workdir: "/workspaces/docs" },
+    ], false)
+    assert_contains_all("multi", got, [
+        "# Multi-Codespace Remote Development",
+        "github/github",
+        "github/docs",
+        "(default)",
+        "`codespace` parameter",
+        "list_codespaces",
+        "remote_apply_patch",
+        "pass `cwd` explicitly",
+        "current directory",
+        "NOT synchronized",
+        "remote_copy",
+        "cs://<alias>/<path>",
+    ])
+}
+
+test "selected-only preamble describes the fixed startup set" {
+    let cases: Vec<Vec<PreambleCodespace>> = [
+        [preamble_codespace("github", "/workspaces/github")],
+        [preamble_codespace("github", "/workspaces/github"), preamble_codespace("docs", "/workspaces/docs")],
+    ]
+    for codespaces in cases {
+        let label = "selected-only with ${codespaces.len()} codespaces"
+        let got = preamble_for(codespaces.clone(), true)
+        assert_contains_all(label, got, [
+            "--selected-only",
+            "limited to the codespaces connected at startup",
+            "Codespace lifecycle tools are unavailable",
+        ])
+        assert_contains_none(label, got, [
+            "list_available_codespaces",
+            "get_codespace_options",
+            "create_codespace",
+            "connect_codespace",
+            "delete_codespace",
+        ])
+    }
+}
+
+test "zero-codespace selected-only preamble has no lifecycle guidance" {
+    let got = preamble_for([], true)
+    assert_contains_all("zero", got, [
+        "# Codespace Lifecycle Session",
+        "--selected-only",
+        "requires at least one codespace selected at startup",
+        "Codespace lifecycle tools are unavailable",
+        "current directory",
+        "project instructions, agents, and context",
+        "repository work",
+        "remote_*",
+        "remote_apply_patch",
+    ])
+    assert_contains_none("zero", got, [
+        "--resume",
+        "launcher workspace",
+        "project source code is not available locally",
+        "list_available_codespaces",
+        "get_codespace_options",
+        "create_codespace",
+        "connect_codespace",
+        "delete_codespace",
+    ])
+}
+
+// The snapshots below are the Go launcher's exact `BuildPreamble` output.
+
+test "single-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(1), false), r#"# Codespace Remote Development
+
+The repository working copy for implementation lives on the codespace at /workspaces/github.
+
+A local checkout in Copilot's current directory supplies project instructions, agents, and context. It is NOT synchronized with any codespace working copy and must not be used implicitly for repository implementation work.
+
+## Tool routing
+
+- **Repository source reads, edits, creates, patches, and searches**: use `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- **Repository commands**: use `remote_bash` for builds, tests, linters, dependency installs or updates, repository scripts, and git commands.
+- For `remote_bash`, `remote_grep`, and `remote_glob`, pass `cwd` explicitly when execution must be targeted or parallel-safe; `remote_cd` only changes the default for later sequential calls.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Local and remote files are separate. Use `remote_copy` only for an explicit one-time transfer to or from `cs://<alias>/<path>`; it is not synchronization.
+- **Codebase exploration on a codespace**: delegate to `@remote-explorer`; the built-in explore agent cannot reach remote files.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+
+"#)
+}
+
+test "selected-only single-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(1), true), r#"# Codespace Remote Development
+
+The repository working copy for implementation lives on the codespace at /workspaces/github.
+
+A local checkout in Copilot's current directory supplies project instructions, agents, and context. It is NOT synchronized with any codespace working copy and must not be used implicitly for repository implementation work.
+
+## Selected-only session
+
+- This session was launched with `--selected-only` and is limited to the codespaces connected at startup.
+- Codespace lifecycle tools are unavailable; do not create, connect, disconnect, or delete codespaces.
+
+## Tool routing
+
+- **Repository source reads, edits, creates, patches, and searches**: use `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- **Repository commands**: use `remote_bash` for builds, tests, linters, dependency installs or updates, repository scripts, and git commands.
+- For `remote_bash`, `remote_grep`, and `remote_glob`, pass `cwd` explicitly when execution must be targeted or parallel-safe; `remote_cd` only changes the default for later sequential calls.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Local and remote files are separate. Use `remote_copy` only for an explicit one-time transfer to or from `cs://<alias>/<path>`; it is not synchronization.
+- **Codebase exploration on a codespace**: delegate to `@remote-explorer`; the built-in explore agent cannot reach remote files.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+
+"#)
+}
+
+test "multi-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(2), false), r#"# Multi-Codespace Remote Development
+
+You are connected to multiple remote GitHub Codespaces. Repository working copies for implementation live on those codespaces.
+
+A local checkout in Copilot's current directory supplies project instructions, agents, and context. It is NOT synchronized with any codespace working copy and must not be used implicitly for repository implementation work.
+
+## Connected codespaces
+
+| Alias | Repository | Branch | Workdir |
+|-------|-----------|--------|--------|
+| github | github/github | main | /workspaces/github |
+| docs | github/docs | (default) | /workspaces/docs |
+
+
+## Tool routing
+
+- All `remote_*` tools accept an optional `codespace` parameter; pass the alias to target a specific codespace.
+- Use `list_codespaces` to see currently connected codespaces.
+- **Repository source reads, edits, creates, patches, and searches**: use `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- **Repository commands**: use `remote_bash` for builds, tests, linters, dependency installs or updates, repository scripts, and git commands.
+- For `remote_bash`, `remote_grep`, and `remote_glob`, pass `cwd` explicitly when execution must be targeted or parallel-safe; `remote_cd` only changes the default for later sequential calls.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Local and remote files are separate. Use `remote_copy` only for an explicit one-time transfer to or from `cs://<alias>/<path>`; it is not synchronization.
+- **Codebase exploration on a codespace**: delegate to `@remote-explorer`; the built-in explore agent cannot reach remote files.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+
+"#)
+}
+
+test "selected-only multi-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(2), true), r#"# Multi-Codespace Remote Development
+
+You are connected to multiple remote GitHub Codespaces. Repository working copies for implementation live on those codespaces.
+
+A local checkout in Copilot's current directory supplies project instructions, agents, and context. It is NOT synchronized with any codespace working copy and must not be used implicitly for repository implementation work.
+
+## Connected codespaces
+
+| Alias | Repository | Branch | Workdir |
+|-------|-----------|--------|--------|
+| github | github/github | main | /workspaces/github |
+| docs | github/docs | (default) | /workspaces/docs |
+
+## Selected-only session
+
+- This session was launched with `--selected-only` and is limited to the codespaces connected at startup.
+- Codespace lifecycle tools are unavailable; do not create, connect, disconnect, or delete codespaces.
+
+
+## Tool routing
+
+- All `remote_*` tools accept an optional `codespace` parameter; pass the alias to target a specific codespace.
+- Use `list_codespaces` to see currently connected codespaces.
+- **Repository source reads, edits, creates, patches, and searches**: use `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- **Repository commands**: use `remote_bash` for builds, tests, linters, dependency installs or updates, repository scripts, and git commands.
+- For `remote_bash`, `remote_grep`, and `remote_glob`, pass `cwd` explicitly when execution must be targeted or parallel-safe; `remote_cd` only changes the default for later sequential calls.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Local and remote files are separate. Use `remote_copy` only for an explicit one-time transfer to or from `cs://<alias>/<path>`; it is not synchronization.
+- **Codebase exploration on a codespace**: delegate to `@remote-explorer`; the built-in explore agent cannot reach remote files.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+
+"#)
+}
+
+test "zero-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(0), false), r#"# Codespace Lifecycle Session
+
+You are not connected to any remote GitHub Codespaces yet. The local checkout in Copilot's current directory may supply project instructions, agents, and context, but wait for a codespace connection before doing repository work.
+
+## What to do first
+
+- Use `list_available_codespaces` to discover existing codespaces you can connect to.
+- Use `get_codespace_options` and then `create_codespace` to create a new codespace for the repository you need.
+- Use `connect_codespace` to attach an existing codespace to this session.
+- After at least one codespace is connected, use `list_codespaces` to confirm aliases, then use the `remote_*` tools for source-code work.
+- After connecting, route source reads, edits, creates, patches, and searches through `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- Route builds, tests, linters, dependency operations, repository scripts, and git commands through `remote_bash`.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+- Use `remote_copy` only for an explicit one-time transfer after connecting; it is not synchronization.
+
+"#)
+}
+
+test "selected-only zero-codespace preamble matches the Go launcher" {
+    std.r#test.expect(preamble_for(snapshot_codespaces(0), true), r#"# Codespace Lifecycle Session
+
+You are not connected to any remote GitHub Codespaces yet. The local checkout in Copilot's current directory may supply project instructions, agents, and context, but wait for a codespace connection before doing repository work.
+
+## What to do first
+
+- `--selected-only` requires at least one codespace selected at startup; this session has none.
+- Codespace lifecycle tools are unavailable in selected-only sessions.
+- Relaunch and select the codespace or codespaces the agent should use.
+- After at least one codespace is connected, use `list_codespaces` to confirm aliases, then use the `remote_*` tools for source-code work.
+- After connecting, route source reads, edits, creates, patches, and searches through `remote_view`, `remote_edit`, `remote_create`, `remote_apply_patch`, `remote_grep`, and `remote_glob`.
+- Route builds, tests, linters, dependency operations, repository scripts, and git commands through `remote_bash`.
+- Reserve built-in local tools for local project instructions and agents, Copilot session artifacts, and explicit local-only work.
+- Do not make placeholder, empty, or no-op tool calls. Only call tools with the real arguments needed for the task.
+- Use `remote_copy` only for an explicit one-time transfer after connecting; it is not synchronization.
+
+"#)
+}

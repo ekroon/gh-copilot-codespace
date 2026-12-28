@@ -1,0 +1,193 @@
+namespace gh_copilot_codespace.daemon
+
+// The `exec` subcommand (`exec_test.go`). The recording layer stands in for `execve`: it
+// reports the call on `calls` and fails like Go's stubbed `execProcess`.
+
+pub layer ExecReplace.Recording(calls: std.sync.Channel<str>): ExecReplace {
+    fn exec(path: str, argv: Vec<str>, env: Vec<str>) fails { ExecError } {
+        let _ = calls.send(path.clone())
+        let _ = calls.send(std.text.join(argv, "\n"))
+        let _ = calls.send(std.text.join(env, "\n"))
+        fail ExecError { message: "stop exec" }
+    }
+}
+
+priv struct ExecCall {
+    path: str
+    argv: Vec<str>
+    env: Vec<str>
+}
+
+priv fn next_call(calls: std.sync.Channel<str>) -> ExecCall {
+    let path = calls.recv_timeout(second_ns).unwrap_or("")
+    let argv = calls.recv_timeout(second_ns).unwrap_or("")
+    let env = calls.recv_timeout(second_ns).unwrap_or("")
+    ExecCall { path, argv: std.text.split(argv, "\n"), env: std.text.split(env, "\n") }
+}
+
+priv fn exec_error(args: Vec<str>, secrets: str) -> str needs { std.sys.Env, std.sys.Fs, ExecReplace } {
+    try {
+        exec_command_with_secrets(args, secrets)?
+        ""
+    } catch {
+        ExecError { message } => message,
+    }
+}
+
+priv fn parse_error(args: Vec<str>) -> str {
+    try {
+        let _ = parse_exec_args(args)?
+        ""
+    } catch {
+        ExecError { message } => message,
+    }
+}
+
+test "exec flag parsing" {
+    let parsed = parse_exec_args(["--workdir", "/w", "--env", "A=1", "--env", "B=2", "--", "git", "status", "--short"])?
+    assert parsed.workdir == "/w"
+    assert parsed.env_vars == ["A=1", "B=2"]
+    assert parsed.command == ["git", "status", "--short"]
+    assert parse_exec_args(["--", "ls", "--", "-x"])?.command == ["ls", "--", "-x"]
+    assert parse_error(["ls"]) == "unknown flag \"ls\" (use -- before command)"
+    assert parse_error(["--workdir"]) == "unknown flag \"--workdir\" (use -- before command)"
+    assert parse_error([]) == "no command specified (use: exec [--workdir DIR] [--env K=V]... -- COMMAND [ARGS...])"
+    assert parse_error(["--env", "A=1", "--"]) == "no command specified (use: exec [--workdir DIR] [--env K=V]... -- COMMAND [ARGS...])"
+}
+
+test "exec bootstraps the codespace environment" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let secrets = dir.join("secrets")?
+        std.sys.write_text(secrets, "GITHUB_TOKEN=${b64("bootstrap-token")}\n")?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HOME", "/home/codespace")])?
+        provide { std.sys.Env.Fixed(env), ExecReplace.Recording(calls) } {
+            assert exec_error(["--", "sh"], secrets) == "stop exec"
+            let call = next_call(calls)
+            assert std.text.ends_with(call.path, "/sh")
+            assert call.argv == ["sh"]
+            assert call.env.contains("GITHUB_TOKEN=bootstrap-token")
+            assert call.env.contains("GH_TOKEN=bootstrap-token")
+            assert call.env.contains("GITHUB_SERVER_URL=https://github.com")
+            assert call.env.contains("HOME=/home/codespace")
+        }
+    }
+}
+
+test "exec explicit env overrides the bootstrap" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let secrets = dir.join("secrets")?
+        std.sys.write_text(secrets, "GITHUB_TOKEN=${b64("bootstrap-token")}\n")?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("GITHUB_SERVER_URL", "https://ghe.example")])?
+        provide { std.sys.Env.Fixed(env), ExecReplace.Recording(calls) } {
+            assert exec_error(["--env", "GITHUB_TOKEN=flag-token", "--env", "EXTRA=a=b", "--", "sh"], secrets) == "stop exec"
+            let call = next_call(calls)
+            assert call.env.contains("GITHUB_TOKEN=flag-token")
+            assert call.env.contains("EXTRA=a=b")
+            assert call.env.contains("GITHUB_SERVER_URL=https://ghe.example")
+            assert !call.env.contains("GITHUB_TOKEN=bootstrap-token")
+        }
+    }
+}
+
+test "exec enters the working directory before replacing the process" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        provide { std.sys.Env.Fixed(env), ExecReplace.Recording(calls) } {
+            assert exec_error(["--workdir", dir.path(), "--", "sh", "-c", "pwd"], dir.join("none")?) == "stop exec"
+            let call = next_call(calls)
+            assert std.text.ends_with(call.path, "/bash")
+            assert call.argv.len() == 9
+            assert call.argv[0] == call.path
+            assert call.argv[1] == "-c"
+            assert call.argv[3] == "gh-copilot-codespace-exec"
+            assert call.argv[4] == dir.path()
+            assert call.argv[5] == "sh"
+            assert std.text.ends_with(call.argv[6], "/sh")
+            assert call.argv[7] == "-c"
+            assert call.argv[8] == "pwd"
+        }
+    }
+}
+
+test "exec reports invalid input before replacing the process" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let none = dir.join("none")?
+        let file = dir.join("file")?
+        std.sys.write_text(file, "")?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        provide { std.sys.Env.Fixed(env), ExecReplace.Recording(calls) } {
+            assert exec_error(["--env", "NOVALUE", "--", "sh"], none) == "invalid env var \"NOVALUE\" (expected K=V)"
+            assert exec_error(["--", "definitely-not-a-command-xyz"], none) == "command not found: definitely-not-a-command-xyz"
+            assert exec_error(["--", "./missing-tool"], none) == "command not found: ./missing-tool"
+            assert exec_error(["--workdir", none.clone(), "--", "sh"], none) == "chdir ${gh_copilot_codespace.gotext.quote(none)}: chdir $none: no such file or directory"
+            assert exec_error(["--workdir", file.clone(), "--", "sh"], none) == "chdir ${gh_copilot_codespace.gotext.quote(file)}: chdir $file: not a directory"
+            assert exec_error(["--", "sh"], none) == "stop exec"
+        }
+    }
+}
+
+test "exec follows symlinks like os.Chdir and lookPath" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let real = dir.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        let link = dir.join("link")?
+        std.os.symlink(real, link)?
+        let dangling = dir.join("dangling")?
+        std.os.symlink(dir.join("missing")?, dangling)?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        provide { std.sys.Env.Fixed(env), ExecReplace.Recording(calls) } {
+            assert exec_error(["--workdir", link.clone(), "--", "sh"], dir.join("none")?) == "stop exec"
+            assert next_call(calls).argv[4] == link
+            assert exec_error(["--", dangling.clone()], dir.join("none")?) == "command not found: $dangling"
+        }
+    }
+}
+
+test "exec resolves commands like lookPath" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.write_text(dir.join("tool")?, "")?
+        assert std.text.ends_with(look_path("sh", "/nonexistent:/usr/bin:/bin", "") ?? "", "/sh")
+        assert look_path("definitely-not-a-command-xyz", "/usr/bin:/bin", "") is .None
+        assert look_path("./tool", "", dir.path()) == .Some("./tool")
+        assert look_path("tool", "", dir.path()) == .Some("./tool")
+        assert look_path("tool", "/usr/bin", dir.path()) is .None
+        assert look_path(dir.join("tool")?, "", "") == .Some(dir.join("tool")?)
+    }
+}
+
+test "run_exec prints the failure and exits 1" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(env), std.sys.Stdio.Capture, ExecReplace.Recording(calls) } {
+            assert run_exec(["nope"]) == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "exec: unknown flag \"nope\" (use -- before command)\n"
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_exec(["--", "sh"]) == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "exec: stop exec\n"
+        }
+    }
+}

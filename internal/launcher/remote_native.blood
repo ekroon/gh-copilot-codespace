@@ -1,0 +1,144 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of `prepareRemoteNativeLaunch` (cmd/gh-copilot-codespace/remote_native.go:106): a private,
+// non-repository host directory, artifact root and `COPILOT_HOME` profile for one pinned Codespace.
+
+pub const WORKSPACE_CONFIG_ENV: str = "CODESPACE_WORKSPACE_CONFIG"
+pub const NATIVE_STATUS_ENV: str = "COPILOT_CODESPACE_STATUS_FILE"
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    gh_copilot_codespace.gotext.path_error(e.kind, e.path)
+}
+
+priv fn native_error(message: str) -> LauncherError {
+    LauncherError { message: message.clone() }
+}
+
+/// Fails when `base` or any ancestor holds a `.git` entry (Go walks with `os.Lstat`).
+priv fn reject_git_ancestor(base: str) needs { std.sys.Fs } fails { LauncherError } {
+    let dir = base.clone()
+    loop {
+        let probe = try std.sys.Fs.stat(std.path.join(dir, ".git"))
+        match move probe {
+            .Ok(_) => fail native_error("native host directory must not be beneath a Git checkout: $dir"),
+            .Err(e) => if !(e.kind is .NotFound) {
+                fail native_error(io_text(e))
+            },
+        }
+        let parent = std.path.parent(dir) ?? dir.clone()
+        if parent == dir || parent.is_empty() {
+            break
+        }
+        dir = parent
+    }
+}
+
+/// Go `os.MkdirTemp(base, "native-session-")`.
+priv fn make_session_dir(base: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { LauncherError } {
+    let attempt: u64 = 0
+    while attempt < 10000 {
+        let suffix = try {
+            std.text.to_hex(std.sys.Random.bytes(5)?)
+        } catch {
+            std.os.Errno { .. } => "${std.sys.Process.pid()}$attempt",
+        }
+        let dir = std.path.join(base, "native-session-$suffix")
+        let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        match move made {
+            .Ok(_) => return dir,
+            .Err(e) => if !(e.kind is .Exists) {
+                fail native_error(io_text(e))
+            },
+        }
+        attempt += 1
+    }
+    fail native_error("mkdirtemp $base/native-session-*: file exists")
+}
+
+/// Go `prepareRemoteNativeLaunch`.
+pub fn prepare_remote_native_launch(self_binary: str, reg: view gh_copilot_codespace.registry.Registry, cfg: gh_copilot_codespace.mcp.LifecycleConfig, opts: LauncherOptions) -> gh_copilot_codespace.extension.ExtensionLaunch needs { std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { LauncherError } {
+    if reg.len() != 1 {
+        fail native_error("--remote-native requires exactly one initially connected codespace")
+    }
+    let base = try {
+        gh_copilot_codespace.extension.runtime_dir()?
+    } catch {
+        gh_copilot_codespace.extension.ExtensionError { message } => fail native_error(message),
+    }
+    if !std.path.is_abs(base) {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            e => fail native_error("$e"),
+        }
+        base = std.path.normalize(std.path.join(cwd, base))
+    }
+    try {
+        gh_copilot_codespace.goos.make_dir_all_mode(base, 0o700)?
+        gh_copilot_codespace.goos.chmod(base, 0o700)?
+        base = std.sys.Fs.resolve(base)?
+    } catch {
+        e => fail native_error(io_text(e)),
+    }
+    reject_git_ancestor(base)?
+    let session_dir = make_session_dir(base)?
+    let host_dir = std.path.join(session_dir, "host")
+    let artifact_dir = if opts.artifact_dir.is_empty() { std.path.join(session_dir, "artifacts") } else { opts.artifact_dir.clone() }
+    for dir in [host_dir.clone(), artifact_dir.clone()] {
+        try {
+            gh_copilot_codespace.goos.make_dir_all_mode(dir, 0o700)?
+        } catch {
+            e => fail native_error(io_text(e)),
+        }
+    }
+    let native_cfg = gh_copilot_codespace.mcp.LifecycleConfig {
+        provisioners: cfg.provisioners.clone(),
+        access_policy: cfg.access_policy.clone(),
+        local_workdir: host_dir.clone(),
+    }
+    let workspace = gh_copilot_codespace.mcp.WorkspaceConfig {
+        alias: reg.all()[0].alias.clone(),
+        artifact_dir: artifact_dir.clone(),
+        skill_roots: opts.skill_roots.clone(),
+    }
+    // Validate before starting Copilot; never launch a native-looking legacy session.
+    let runtime = try {
+        gh_copilot_codespace.mcp.WorkspaceRuntime.new(reg, native_cfg, workspace)?
+    } catch {
+        gh_copilot_codespace.mcp.WorkspaceError { message } => fail native_error("validating native workspace: $message"),
+    }
+    runtime.release()
+
+    let profile_dir = std.path.join(session_dir, "profile")
+    let status_path = std.path.join(session_dir, "status.json")
+    let profile = gh_copilot_codespace.extension.NativeProfile { host_dir: host_dir.clone(), profile_dir: profile_dir.clone(), status_path: status_path.clone() }
+    try {
+        gh_copilot_codespace.extension.prepare_remote_native_profile(self_binary, profile)?
+        let host_env = gh_copilot_codespace.extension.host_env(gh_copilot_codespace.extension.HostConfig {
+            registry_json: reg.entries_json(),
+            local_workdir: host_dir.clone(),
+            lifecycle_json: gh_copilot_codespace.mcp.marshal_lifecycle_config_data(native_cfg),
+        })
+        host_env.insert(WORKSPACE_CONFIG_ENV.clone(), std.json.encode(workspace))
+        host_env.insert(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV.clone(), "1")
+        host_env.insert("COPILOT_HOME", profile_dir.clone())
+        host_env.insert(NATIVE_STATUS_ENV.clone(), status_path.clone())
+        let token = gh_copilot_codespace.extension.session_token()
+        let manifest = gh_copilot_codespace.extension.write_session_manifest(self_binary, host_env, token)?
+        let process_env: std.Map<str, str> = std.Map.new()
+        process_env.insert(gh_copilot_codespace.extension.EXTENSION_TOKEN_ENV.clone(), token.clone())
+        process_env.insert(gh_copilot_codespace.extension.EXTENSION_MANIFEST_ENV.clone(), manifest.clone())
+        process_env.insert(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV.clone(), "1")
+        process_env.insert("COPILOT_HOME", profile_dir.clone())
+        gh_copilot_codespace.extension.ExtensionLaunch {
+            token: move token,
+            manifest_path: move manifest,
+            host_env: move host_env,
+            process_env: move process_env,
+            local_workdir: host_dir.clone(),
+            artifact_dir: artifact_dir.clone(),
+        }
+    } catch {
+        gh_copilot_codespace.extension.ExtensionError { message } => fail native_error(message),
+    }
+}

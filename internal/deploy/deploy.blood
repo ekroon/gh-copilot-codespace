@@ -1,0 +1,460 @@
+namespace gh_copilot_codespace.deploy
+
+// Deploys this program's Linux build to a Codespace as its helper (exec agent, daemon and
+// filesystem runner). Helpers are content-addressed and intentionally retained: a helper may still
+// back a daemon or per-call operations, so nothing here ever unlinks one.
+
+/// Where helpers live, relative to the Codespace user's home.
+pub const remote_helper_cache_dir: str = ".cache/gh-copilot-codespace/helpers"
+
+/// An absolute local path to a Linux helper built elsewhere; it replaces every other source.
+pub const linux_helper_env: str = "COPILOT_CODESPACE_LINUX_HELPER"
+
+priv const remote_native_env: str = "COPILOT_CODESPACE_REMOTE_NATIVE"
+priv const workspace_config_env: str = "CODESPACE_WORKSPACE_CONFIG"
+priv const release_repo: str = "ekroon/gh-copilot-codespace"
+priv const helper_file_name: str = "gh-copilot-codespace"
+
+/// Why a helper could not be deployed, restored or verified.
+@derive(std.Eq, std.Show)
+pub struct DeployError {
+    pub message: str
+}
+
+/// Where `deploy_from` takes the Linux helper from.
+@derive(std.Eq, std.Show)
+pub enum HelperSource {
+    /// `COPILOT_CODESPACE_LINUX_HELPER`, else this binary on a Linux host of the Codespace's
+    /// architecture, else the exact GitHub release of this build.
+    Resolve,
+    /// A local Linux helper whose build version is `version`; an empty version accepts whatever
+    /// version the deployed helper reports.
+    File { path: str, version: str },
+}
+
+/// A candidate Linux helper. `cleanup_dir`, when set, is a download directory removed afterwards.
+@derive(std.Eq, std.Show)
+pub struct LinuxBinary {
+    pub path: str
+    /// Empty when the build version is unknown (an override artifact).
+    pub version: str = ""
+    pub cleanup_dir: str = ""
+}
+
+/// Copies the Linux helper to the Codespace (unless a verified copy is already cached), checks its
+/// compatibility, selects it on `c` and returns its remote path.
+pub fn deploy(c: view gh_copilot_codespace.ssh.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    deploy_from(c, .Resolve)?
+}
+
+/// `deploy` with an explicit helper source.
+pub fn deploy_from(c: view gh_copilot_codespace.ssh.Client, source: HelperSource) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    let arch = try {
+        detect_arch(c)?
+    } catch {
+        DeployError { message } => fail DeployError { message: "detecting codespace arch: $message" },
+    }
+    let binary = try {
+        match source {
+            .Resolve => linux_binary(c, arch)?,
+            .File { path, version } => LinuxBinary { path: path.clone(), version: version.clone() },
+        }
+    } catch {
+        DeployError { message } => fail DeployError { message: "getting linux binary: $message" },
+    }
+    let installed = try {
+        install(c, arch, binary)?
+    } catch {
+        e => {
+            cleanup(binary)
+            fail e
+        },
+    }
+    cleanup(binary)
+    installed
+}
+
+priv fn cleanup(binary: LinuxBinary) needs { std.sys.Fs } {
+    if !binary.cleanup_dir.is_empty() {
+        let _ = try { std.sys.Fs.remove_tree(binary.cleanup_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn install(c: view gh_copilot_codespace.ssh.Client, arch: str, binary: LinuxBinary) -> str needs { std.sys.Process, std.sys.Fs } fails { DeployError } {
+    let content = try {
+        std.sys.Fs.read(binary.path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail DeployError { message: "reading binary: ${gh_copilot_codespace.gotext.path_error(kind, path)}" },
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(content))
+
+    let home_out = try {
+        remote_command(c, r#"printf '%s\n' "$HOME""#, .None)?
+    } catch {
+        DeployError { message } => fail DeployError { message: "detecting remote home: $message" },
+    }
+    let home = home_out.trim()
+    if !std.path.is_abs(home) {
+        fail DeployError { message: "detecting remote home: got non-absolute path ${std.json.encode(home)}" }
+    }
+    let remote_path = helper_path(home, binary.version, digest)
+
+    let remote_digest = deployed_digest(c, remote_path)?
+    if !remote_digest.is_empty() && remote_digest != digest {
+        c.log_line("Cached exec agent checksum mismatch; repairing $remote_path")
+    }
+    if remote_digest != digest {
+        c.log_line("Deploying exec agent to codespace...")
+        let encoded = std.enc.base64_str(content, .Standard)
+        let _ = try {
+            remote_command(c, install_command(remote_path, digest), .Some(encoded))?
+        } catch {
+            DeployError { message } => fail DeployError { message: "installing content-addressed helper: $message" },
+        }
+        let verified = deployed_digest(c, remote_path)?
+        if verified != digest {
+            fail DeployError { message: "deployed helper digest ${std.json.encode(verified)} does not match local digest ${std.json.encode(digest)}" }
+        }
+    }
+
+    let info = probe(c, remote_path)?
+    if !binary.version.is_empty() && info.version != binary.version {
+        fail DeployError { message: "deployed helper version ${std.json.encode(info.version)} does not match candidate version ${std.json.encode(binary.version)}" }
+    }
+    select(c, remote_path, info)?
+    c.log_line("  ✓ Deployed exec agent ($arch)")
+    remote_path
+}
+
+/// `<home>/.cache/gh-copilot-codespace/helpers/layout-v<schema>-daemon-v<proto>-filesystem-v<fs>/<version>/<sha256>/gh-copilot-codespace`.
+priv fn helper_path(home: str, version: str, digest: str) -> str {
+    let compatibility = "layout-v${gh_copilot_codespace.helperinfo.schema_version}-daemon-v${gh_copilot_codespace.daemonproto.protocol_version}-filesystem-v${gh_copilot_codespace.helperinfo.filesystem_protocol_version}"
+    std.path.normalize_in(.Posix, "$home/$remote_helper_cache_dir/$compatibility/${sanitize_path_component(version)}/$digest/$helper_file_name")
+}
+
+/// Uploads base64 on stdin to a private temporary file, verifies its digest, then publishes it
+/// without replacing a valid (possibly running) helper: a corrupt one is replaced by rename, never
+/// rewritten in place.
+priv fn install_command(remote_path: str, digest: str) -> str {
+    let dir = posix_dir(remote_path)
+    "set -eu\ndir=${std.os.shell_quote(dir)}\ndest=${std.os.shell_quote(remote_path)}\ndigest=${std.os.shell_quote(digest)}\n$install_script_body"
+}
+
+priv const install_script_body: str = r#"mkdir -p "$dir"
+tmp="$dir/.upload-$$"
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+umask 077
+base64 -d > "$tmp"
+test "$(sha256sum -- "$tmp" | awk '{print $1}')" = "$digest" || { echo 'helper upload checksum mismatch' >&2; exit 1; }
+chmod 0755 "$tmp"
+if [ -f "$dest" ]; then
+  checksum=$(sha256sum -- "$dest")
+  case "$checksum" in
+    "$digest "*) ;;
+    *) mv -f "$tmp" "$dest" ;;
+  esac
+else
+  mv -n "$tmp" "$dest"
+fi
+test -x "$dest""#
+
+/// The SHA-256 of the file at `remote_path`, or empty when it does not exist.
+priv fn deployed_digest(c: view gh_copilot_codespace.ssh.Client, remote_path: str) -> str needs { std.sys.Process } fails { DeployError } {
+    let quoted = std.os.shell_quote(remote_path)
+    let out = try {
+        remote_command(c, "if [ -f $quoted ]; then sha256sum -- $quoted; fi", .None)?
+    } catch {
+        DeployError { message } => fail DeployError { message: "checking deployed helper digest: $message" },
+    }
+    let fields = out.split_whitespace()
+    if fields.is_empty() {
+        return ""
+    }
+    let digest = fields[0].clone()
+    if !is_sha256_hex(digest) {
+        fail DeployError { message: "checking deployed helper digest: invalid SHA-256 output" }
+    }
+    digest
+}
+
+priv fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs the deployed helper's `helper-info` and parses its compatibility metadata.
+priv fn probe(c: view gh_copilot_codespace.ssh.Client, remote_path: str) -> gh_copilot_codespace.helperinfo.Info needs { std.sys.Process } fails { DeployError } {
+    let out = try {
+        remote_command(c, "${std.os.shell_quote(remote_path)} helper-info", .None)?
+    } catch {
+        DeployError { message } => fail DeployError { message: "probing deployed helper compatibility: $message" },
+    }
+    try {
+        gh_copilot_codespace.helperinfo.parse(out.trim())?
+    } catch {
+        gh_copilot_codespace.helperinfo.HelperInfoError { message } => fail DeployError { message: "probing deployed helper compatibility: $message" },
+    }
+}
+
+priv fn select(c: view gh_copilot_codespace.ssh.Client, remote_path: str, info: gh_copilot_codespace.helperinfo.Info) fails { DeployError } {
+    try {
+        c.select_filesystem_helper(remote_path, info)?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail DeployError { message: message.clone() },
+    }
+}
+
+/// Re-selects a previously deployed helper after verifying that its content still matches the
+/// digest in its path; redeploys when it does not. Never runs an unaddressed or unverified helper.
+pub fn restore(c: view gh_copilot_codespace.ssh.Client, remote_path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    restore_from(c, remote_path, .Resolve)?
+}
+
+/// `restore` with an explicit helper source for any redeployment.
+pub fn restore_from(c: view gh_copilot_codespace.ssh.Client, remote_path: str, source: HelperSource) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    let digest = posix_base(posix_dir(remote_path))
+    if !is_sha256_hex(digest) || posix_base(remote_path) != helper_file_name {
+        fail DeployError { message: "helper path ${std.json.encode(remote_path)} is not content-addressed; redeployment required" }
+    }
+    let actual = deployed_digest(c, remote_path)?
+    if actual != digest {
+        let _ = deploy_from(c, source)?
+        return
+    }
+    let info = probe(c, remote_path)?
+    select(c, remote_path, info)?
+}
+
+/// Maps every byte outside `[A-Za-z0-9._-]` (each non-ASCII character as a whole) to `-`; empty
+/// becomes `unknown`.
+priv fn sanitize_path_component(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return "unknown"
+    }
+    let out = ""
+    for ch in trimmed.chars() {
+        let code: u32 = ch
+        let allowed = (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code == 46 || code == 45 || code == 95
+        if allowed {
+            out.push_char(ch)
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+/// The Codespace's CPU architecture as a release asset suffix (`amd64` or `arm64`).
+priv fn detect_arch(c: view gh_copilot_codespace.ssh.Client) -> str needs { std.sys.Process } fails { DeployError } {
+    let machine = remote_command(c, "uname -m", .None)?.trim()
+    if machine == "x86_64" {
+        "amd64"
+    } else if machine == "aarch64" || machine == "arm64" {
+        "arm64"
+    } else {
+        fail DeployError { message: "unsupported architecture: $machine" }
+    }
+}
+
+/// Runs `command` on the Codespace; a nonzero exit is an error carrying the trimmed stderr.
+priv fn remote_command(c: view gh_copilot_codespace.ssh.Client, command: str, stdin: Option<str>) -> str needs { std.sys.Process } fails { DeployError } {
+    // Like Go's ExecWithInput: stdin is always attached (empty without input) and nothing retries.
+    let input = match stdin {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let out = try {
+        c.exec_with_input(command, input)?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail DeployError { message: message.clone() },
+    }
+    if out.exit_code != 0 {
+        let trimmed = out.stderr.trim()
+        if trimmed.is_empty() {
+            fail DeployError { message: "remote command failed (exit ${out.exit_code})" }
+        }
+        fail DeployError { message: "remote command failed (exit ${out.exit_code}): $trimmed" }
+    }
+    out.stdout
+}
+
+/// The Linux helper for `arch`. Blood cannot cross-compile, so there is no local-source build: an
+/// explicit override wins (and never falls back), then this binary on a matching Linux host, then
+/// the exact GitHub release of this build.
+priv fn linux_binary(c: view gh_copilot_codespace.ssh.Client, arch: str) -> LinuxBinary needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    if std.sys.Env.var(linux_helper_env) is .Some(artifact) {
+        try {
+            validate_linux_helper_artifact(artifact, arch)?
+        } catch {
+            DeployError { message } => fail DeployError { message: "$linux_helper_env: $message" },
+        }
+        // The caller owns this artifact: never delete it.
+        return LinuxBinary { path: artifact.clone() }
+    }
+    if host_arch() is .Some(host) {
+        if std.os.target() is .Linux && host == arch {
+            let self_path = try {
+                std.sys.Process.self_path()?
+            } catch {
+                std.sys.IoError { kind, path } => fail DeployError { message: gh_copilot_codespace.gotext.path_error(kind, path) },
+            }
+            return LinuxBinary { path: self_path, version: gh_copilot_codespace.helperinfo.current_version() }
+        }
+    }
+
+    let remote_native = is_remote_native()
+    try {
+        download_release_binary(c, arch)?
+    } catch {
+        DeployError { message } => if remote_native {
+            fail DeployError { message: "remote-native deployment cannot cross-build local source; set $linux_helper_env to an absolute local path to a remotely built linux/$arch helper: $message" }
+        } else {
+            fail DeployError { message: message.clone() }
+        },
+    }
+}
+
+priv fn is_remote_native() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(remote_native_env) is .Some(v) {
+        if v == "1" {
+            return true
+        }
+    }
+    std.sys.Env.var_non_empty(workspace_config_env).is_some()
+}
+
+priv fn host_arch() -> Option<str> {
+    match std.os.host_cpu() {
+        .X86_64 => .Some("amd64"),
+        .Aarch64 => .Some("arm64"),
+    }
+}
+
+/// Downloads `gh-copilot-codespace-linux-<arch>` from the exact release of this build; never an
+/// untagged "latest".
+priv fn download_release_binary(c: view gh_copilot_codespace.ssh.Client, arch: str) -> LinuxBinary needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    download_release_binary_for(c, arch, gh_copilot_codespace.helperinfo.current_version())?
+}
+
+/// Downloads the helper of the exact release that `version` maps to.
+priv fn download_release_binary_for(c: view gh_copilot_codespace.ssh.Client, arch: str, version: str) -> LinuxBinary needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    let release_tag = try {
+        gh_copilot_codespace.helperinfo.release_tag_for(version)?
+    } catch {
+        gh_copilot_codespace.helperinfo.HelperInfoError { message } => fail DeployError { message: "resolving exact release: $message" },
+    }
+    download_release_asset(c, arch, release_tag, version)?
+}
+
+/// Downloads the `arch` helper asset of `release_tag` into a fresh temporary directory.
+priv fn download_release_asset(c: view gh_copilot_codespace.ssh.Client, arch: str, release_tag: str, version: str) -> LinuxBinary needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeployError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("gh-copilot-codespace-download")
+    let dir = std.path.join(std.sys.temp_dir(), "gh-copilot-codespace-download-$pid-$nonce")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail DeployError { message: gh_copilot_codespace.gotext.path_error(kind, path) },
+    }
+    let binary = LinuxBinary { path: std.path.join(dir, helper_file_name), version: version.clone(), cleanup_dir: dir.clone() }
+    let argv: Vec<str> = ["gh", "release", "download", release_tag.clone(), "--repo", release_repo, "--pattern", "gh-copilot-codespace-linux-$arch", "--output", binary.path.clone()]
+    let failure = try {
+        let out = c.run_local(argv)?
+        if out.exit_code == 0 {
+            ""
+        } else {
+            let stderr = out.stderr.trim()
+            if !stderr.is_empty() {
+                c.log_line(stderr)
+            }
+            gh_copilot_codespace.gotext.exit_status(out.exit_code)
+        }
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => message.clone(),
+    }
+    if !failure.is_empty() {
+        cleanup(binary)
+        fail DeployError { message: "download failed: $failure" }
+    }
+    c.log_line("  ✓ Downloaded linux/$arch binary from release")
+    binary
+}
+
+/// Checks that `artifact` is an absolute path to a readable regular Linux ELF executable for
+/// `arch`. Blood binaries carry no Go buildinfo, so the ELF OS ABI stands in for its GOOS.
+priv fn validate_linux_helper_artifact(artifact: str, arch: str) needs { std.sys.Fs } fails { DeployError } {
+    if !std.path.is_abs(artifact) {
+        fail DeployError { message: "helper artifact must be an absolute local path: ${std.json.encode(artifact)}" }
+    }
+    let stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(artifact))?
+    } catch {
+        std.sys.IoError { kind, path } => fail DeployError { message: "stat helper artifact: ${gh_copilot_codespace.gotext.path_error(kind, path)}" },
+    }
+    if !(stat.kind is .File) {
+        fail DeployError { message: "helper artifact must be a regular file: ${std.json.encode(artifact)}" }
+    }
+    let content = try {
+        std.sys.Fs.read(artifact)?
+    } catch {
+        std.sys.IoError { kind, path } => fail DeployError { message: "open readable helper artifact: ${gh_copilot_codespace.gotext.path_error(kind, path)}" },
+    }
+    let machine = try {
+        elf_machine(content)?
+    } catch {
+        DeployError { message } => fail DeployError { message: "helper artifact must be a Linux ELF binary: $message" },
+    }
+    let want: u16 = if arch == "amd64" { 62u16 } else if arch == "arm64" { 183u16 } else { 0u16 }
+    if want == 0u16 || machine != want {
+        fail DeployError { message: "helper ELF machine ${elf_machine_name(machine)} does not match requested GOARCH ${std.json.encode(arch)}" }
+    }
+}
+
+/// The `e_machine` of a little-endian 64-bit Linux (or System V) ELF file.
+priv fn elf_machine(content: Vec<u8>) -> u16 fails { DeployError } {
+    if content.len() < 64 || content[0] != 127u8 || content[1] != 69u8 || content[2] != 76u8 || content[3] != 70u8 {
+        fail DeployError { message: "bad magic number" }
+    }
+    if content[4] != 2u8 {
+        fail DeployError { message: "unsupported ELF class ${content[4]}" }
+    }
+    if content[5] != 1u8 {
+        fail DeployError { message: "unsupported ELF data encoding ${content[5]}" }
+    }
+    let os_abi = content[7]
+    if os_abi != 0u8 && os_abi != 3u8 {
+        fail DeployError { message: "ELF OS ABI $os_abi is not Linux" }
+    }
+    content[18].to_u16() | (content[19].to_u16() << 8u16)
+}
+
+/// Go's `elf.Machine` rendering for the machines a helper may target.
+priv fn elf_machine_name(machine: u16) -> str {
+    if machine == 62u16 {
+        "EM_X86_64"
+    } else if machine == 183u16 {
+        "EM_AARCH64"
+    } else if machine == 3u16 {
+        "EM_386"
+    } else if machine == 40u16 {
+        "EM_ARM"
+    } else {
+        "$machine"
+    }
+}
+
+priv fn posix_dir(p: str) -> str {
+    try { p.rsplit_once("/")?.before.clone() } catch { std.NotFound {} => "." }
+}
+
+priv fn posix_base(p: str) -> str {
+    try { p.rsplit_once("/")?.after.clone() } catch { std.NotFound {} => p.clone() }
+}
+

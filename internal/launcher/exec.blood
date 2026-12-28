@@ -1,0 +1,92 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of `execCopilot`/`prepareLaunchDirectory` (cmd/gh-copilot-codespace/main.go:743, 1133).
+
+/// The resolved program, argv and environment the launcher replaces itself with.
+@derive(std.Eq, std.Show)
+pub struct CopilotExec {
+    pub path: str,
+    pub argv: Vec<str>,
+    pub env: Vec<str>,
+}
+
+/// Go `prepareLaunchDirectory` preflight (`os.Chdir` errors): the directory must exist.
+pub fn check_launch_directory(dir: str) needs { std.sys.Fs } fails { LauncherError } {
+    let st = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail LauncherError { message: "changing to copilot directory: chdir $dir: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+    }
+    if !(st.kind is .Dir) {
+        fail LauncherError { message: "changing to copilot directory: chdir $dir: not a directory" }
+    }
+}
+
+/// Go `execCopilot`'s program choice: standalone `copilot`, else `gh copilot --`. When `workdir`
+/// differs from `cwd`, a shell trampoline enters it first (Blood has no chdir).
+pub fn plan_copilot_exec(args: Vec<str>, cwd: str, workdir: str, process_env: std.Map<str, str>) -> CopilotExec needs { std.sys.Env, std.sys.Fs } fails { LauncherError } {
+    let env = gh_copilot_codespace.daemon.ProcessEnv.current()
+    for (key, value) in process_env.entries() {
+        env.set(key, value)
+    }
+    let argv0 = ""
+    let target = ""
+    let base: Vec<str> = []
+    match std.sys.which("copilot", .AllowScripts) {
+        .Some(path) => {
+            argv0 = "copilot"
+            target = path
+        },
+        .None => {
+            let .Some(gh) = std.sys.which("gh", .AllowScripts) else {
+                fail LauncherError { message: "neither 'copilot' nor 'gh' found in PATH; install copilot CLI or gh CLI" }
+            }
+            argv0 = "gh"
+            target = gh
+            base.push("copilot")
+            base.push("--")
+        },
+    }
+    let tail: Vec<str> = []
+    for a in base {
+        tail.push(a.clone())
+    }
+    for a in args {
+        tail.push(a.clone())
+    }
+    if workdir.is_empty() || workdir == cwd {
+        let argv: Vec<str> = [argv0]
+        for a in tail {
+            argv.push(a.clone())
+        }
+        return CopilotExec { path: target, argv, env: env.entries() }
+    }
+    let bash = std.sys.which("bash", .AllowScripts)
+    let shell_path = (bash ?? "/bin/sh").clone()
+    let argv: Vec<str> = [shell_path.clone(), "-c"]
+    if bash.is_some() {
+        argv.push(r#"cd -- "$1" || exit 1; argv0=$2; shift 2; exec -a "$argv0" "$@""#)
+        argv.push("gh-copilot-codespace-launch")
+        argv.push(workdir.clone())
+        argv.push(argv0)
+    } else {
+        argv.push(r#"cd -- "$1" || exit 1; shift; exec "$@""#)
+        argv.push("gh-copilot-codespace-launch")
+        argv.push(workdir.clone())
+    }
+    argv.push(target)
+    for a in tail {
+        argv.push(a.clone())
+    }
+    CopilotExec { path: shell_path, argv, env: env.entries() }
+}
+
+/// Go `execCopilot`: replaces the process with Copilot (returns only on failure).
+pub fn exec_copilot(args: Vec<str>, cwd: str, workdir: str, process_env: std.Map<str, str>) needs { std.sys.Env, std.sys.Fs, gh_copilot_codespace.daemon.ExecReplace } fails { LauncherError } {
+    let plan = plan_copilot_exec(args, cwd, workdir, process_env)?
+    try {
+        gh_copilot_codespace.daemon.ExecReplace.exec(plan.path, plan.argv, plan.env)?
+    } catch {
+        gh_copilot_codespace.daemon.ExecError { message } => fail LauncherError { message },
+    }
+}

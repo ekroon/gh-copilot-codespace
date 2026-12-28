@@ -1,0 +1,290 @@
+namespace gh_copilot_codespace.daemon
+
+// Process execution and signalling (`runProcessInDir`, `daemonSignalProcessTree`,
+// `daemonSignalProcessGroupMembers`, `daemonDescendantPIDs`).
+//
+// Blood's `Process.kill` refuses non-positive pids, so process-group signals go through the
+// POSIX `kill` builtin of `sh` (`kill -TERM -<pgid>`; no `--`, which dash would read as pid 0).
+
+pub const sigterm: i32 = 15
+pub const sigkill: i32 = 9
+
+/// Read timeout for one pump step on each captured stream.
+priv const pump_ns: u64 = 10_000_000
+
+pub struct ProcessOutput {
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: i64
+}
+
+/// The result of a command that could not run, for callers that ignore the error like Go's
+/// `out, _, code, _ := ...`.
+pub fn ProcessOutput.unavailable() -> ProcessOutput {
+    ProcessOutput { stdout: "", stderr: "", exit_code: -1 }
+}
+
+priv fn signal_name(sig: i32) -> str {
+    if sig == sigkill { "KILL" } else if sig == sigterm { "TERM" } else { "$sig" }
+}
+
+/// `syscall.Kill(-pgid, sig)`.
+pub fn signal_group(pgid: u32, sig: i32) needs { std.sys.Process } {
+    if pgid == 0 {
+        return
+    }
+    let cmd = std.sys.argv_command(["sh", "-c", "kill -${signal_name(sig)} -$pgid 2>/dev/null"])
+    cmd.stderr = .Null
+    let _ = (try std.sys.Process.run_status(cmd)).is_ok()
+}
+
+/// `syscall.Kill(pid, sig)`, ignoring errors.
+pub fn signal_pid(pid: u64, sig: i32) needs { std.sys.Process } {
+    if pid == 0 {
+        return
+    }
+    let _ = (try std.sys.Process.kill(pid, sig)).is_ok()
+}
+
+/// Runs `ps -e -o pid= -o <column>=` and returns its stdout, or `.None` when it fails.
+priv fn ps_pairs(column: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["ps", "-e", "-o", "pid=", "-o", "$column="])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(output.status is .Code { code: 0 }) {
+        return .None
+    }
+    .Some(output.stdout.clone())
+}
+
+/// Parses `pid other` lines; malformed lines are skipped like Go's `strconv.Atoi` checks.
+pub fn parse_pid_pairs(text: str) -> Vec<(i64, i64)> {
+    let pairs = Vec.new<(i64, i64)>()
+    for line in std.text.split(text, "\n") {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() != 2 {
+            continue
+        }
+        let .Some(pid) = parse_int(fields[0]) else { continue }
+        let .Some(other) = parse_int(fields[1]) else { continue }
+        pairs.push((pid, other))
+    }
+    pairs
+}
+
+/// `daemonDescendantPIDs` over `pid ppid` lines: depth-first, parents before children.
+pub fn descendants_from(text: str, root_pid: i64) -> Vec<i64> {
+    let children = Map.new<i64, Vec<i64>>()
+    for (pid, ppid) in parse_pid_pairs(text) {
+        if pid <= 0 {
+            continue
+        }
+        let list = children.get_cloned(ppid) ?? Vec.new<i64>()
+        list.push(pid)
+        let _ = children.replace(ppid, list)
+    }
+    let out = Vec.new<i64>()
+    visit_descendants(children, root_pid, mut out)
+    out
+}
+
+priv fn visit_descendants(children: Map<i64, Vec<i64>>, parent: i64, mut out: Vec<i64>) {
+    let .Some(list) = children.get_cloned(parent) else { return }
+    for child in list {
+        out.push(child)
+        visit_descendants(children, child, mut out)
+    }
+}
+
+/// Members of process group `pgid` from `pid pgid` lines.
+pub fn group_members_from(text: str, pgid: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for (pid, group) in parse_pid_pairs(text) {
+        if group == pgid {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+/// `daemonSignalProcessTree`: descendants deepest-first, then the whole group.
+pub fn signal_tree(root_pid: u32, pgid: u32, sig: i32) needs { std.sys.Process } {
+    if ps_pairs("ppid") is .Some(text) {
+        let descendants = descendants_from(text, root_pid.to_i64())
+        let i = descendants.len()
+        while i > 0 {
+            i -= 1
+            if descendants[i] > 0 {
+                signal_pid(descendants[i].to_u64(), sig)
+            }
+        }
+    }
+    signal_group(pgid, sig)
+}
+
+/// `daemonSignalProcessGroupMembers`.
+pub fn signal_group_members(pgid: u32, sig: i32) needs { std.sys.Process } {
+    if pgid == 0 {
+        return
+    }
+    let .Some(text) = ps_pairs("pgid") else { return }
+    for pid in group_members_from(text, pgid.to_i64()) {
+        if pid > 0 {
+            signal_pid(pid.to_u64(), sig)
+        }
+    }
+}
+
+pub fn build_command(argv: Vec<str>, cwd: str, move env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0].clone())
+    let k: u64 = 1
+    while k < argv.len() {
+        std.sys.arg(mut cmd, argv[k].clone())
+        k += 1
+    }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env)
+    cmd
+}
+
+/// Text of a failed `cmd.Start`, close to Go's `exec`/`chdir` errors.
+pub fn spawn_error_text(e: std.sys.IoError, program: str, cwd: str) -> str needs { std.sys.Fs } {
+    let reason = gh_copilot_codespace.gotext.errno(e.kind.message())
+    if !cwd.is_empty() {
+        let cwd_ok = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd))?.kind is .Dir
+        } catch {
+            std.sys.IoError { kind, .. } => return "chdir $cwd: ${gh_copilot_codespace.gotext.io_errno(kind)}",
+        }
+        if !cwd_ok {
+            return "chdir $cwd: not a directory"
+        }
+    }
+    if e.kind is .NotFound {
+        return "exec: ${gh_copilot_codespace.gotext.quote(program)}: executable file not found in $$PATH"
+    }
+    if e.path.is_empty() {
+        return reason
+    }
+    "${e.path}: $reason"
+}
+
+/// Captured stdout/stderr of a running child, read until both reach EOF.
+priv struct Captured {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    out_open: bool
+    err_open: bool
+}
+
+priv fn Captured.new() -> Captured {
+    Captured { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), out_open: true, err_open: true }
+}
+
+priv fn Captured.open(c: Captured) -> bool {
+    c.out_open || c.err_open
+}
+
+/// One bounded read on each open stream.
+priv fn Captured.pump(mut c: Captured, mut child: std.sys.IoChild) {
+    if c.out_open {
+        try {
+            if child.read_stdout_within(mut c.out, pump_ns)? == 0 {
+                c.out_open = false
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .TimedOut) { c.out_open = false },
+        }
+    }
+    if c.err_open {
+        try {
+            if child.read_stderr_within(mut c.err, pump_ns)? == 0 {
+                c.err_open = false
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .TimedOut) { c.err_open = false },
+        }
+    }
+}
+
+/// `runProcessInDir`: runs `argv` in its own process group with the daemon environment, waiting
+/// for exit and for both output pipes to close. Cancellation sends SIGTERM to the group and
+/// escalates to SIGKILL after two seconds.
+pub fn run_process(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, cwd: str, argv: Vec<str>) -> ProcessOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    if !ctx_active(state, ctx) {
+        fail DaemonError.Canceled
+    }
+    let cmd = build_command(argv, cwd, env_entries(state))
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !ctx_active(state, ctx) {
+                fail DaemonError.Canceled
+            }
+            fail failed("failed to execute command: ${spawn_error_text(std.sys.IoError { kind, path }, argv[0], cwd)}")
+        },
+    }
+    let pgid = child.pid()
+    let captured = Captured.new()
+    let status: Option<std.sys.Exit> = .None
+    let canceled = false
+    loop {
+        if !ctx_active(state, ctx) {
+            canceled = true
+            break
+        }
+        if captured.open() {
+            captured.pump(mut child)
+            continue
+        }
+        let waited = try {
+            child.wait_within(poll_ns)?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+        }
+        if waited is .Some(exit) {
+            status = .Some(exit)
+            break
+        }
+    }
+    if canceled {
+        signal_group(pgid, sigterm)
+        let deadline = std.sys.Clock.now() + 2 * second_ns
+        while std.sys.Clock.now() < deadline {
+            if captured.open() {
+                captured.pump(mut child)
+                continue
+            }
+            let exited = try {
+                child.wait_within(poll_ns)?.is_some()
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if exited {
+                break
+            }
+        }
+        child.abort()
+        fail DaemonError.Canceled
+    }
+    let rest = try {
+        child.close()?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" },
+    }
+    captured.out.push_bytes(std.bytes.of_str(rest.stdout).view_of())
+    captured.err.push_bytes(std.bytes.of_str(rest.stderr).view_of())
+    let exit = status ?? rest.status
+    ProcessOutput {
+        stdout: std.text.from_utf8_lossy(captured.out.view_of()),
+        stderr: std.text.from_utf8_lossy(captured.err.view_of()),
+        exit_code: gh_copilot_codespace.goos.exit_code(exit),
+    }
+}

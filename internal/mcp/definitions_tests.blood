@@ -1,0 +1,78 @@
+namespace gh_copilot_codespace.mcp
+
+// Golden checks for the tool definitions Copilot sees. The digests are of Go's
+// `json.Marshal(ToolRuntime.Definitions())` output for the same configurations; any change to a
+// name, description or schema changes them.
+
+/// Applies encoding/json's HTML escaping so the bytes compare with Go's marshaled output.
+priv fn go_html_escape(json: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(json, "&", "\\u0026"), "<", "\\u003c"), ">", "\\u003e")
+}
+
+priv fn definitions_digest(defs: Vec<ToolDefinition>) -> str {
+    let encoded = go_html_escape(definitions_json(defs).encode())
+    let bytes = std.text.into_bytes(move encoded)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn definition_names(defs: Vec<ToolDefinition>) -> Vec<str> {
+    let names: Vec<str> = []
+    for d in defs {
+        names.push(d.name.clone())
+    }
+    names
+}
+
+priv const codespace_tool_names: [str; 16] = [
+    "remote_view",
+    "remote_edit",
+    "remote_create",
+    "remote_apply_patch",
+    "remote_bash",
+    "remote_grep",
+    "remote_glob",
+    "remote_write_bash",
+    "remote_read_bash",
+    "remote_stop_bash",
+    "remote_list_bash",
+    "remote_copy",
+    "open_shell",
+    "remote_cd",
+    "remote_cwd",
+    "list_codespaces",
+]
+
+test "default definitions match the Go runtime byte for byte" {
+    provide { std.sys.Process.Test } {
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let rt = ToolRuntime.new(reg, LifecycleConfig {})
+        let defs = rt.definitions()
+        rt.release()
+        reg.release()
+        let want: Vec<str> = []
+        for n in codespace_tool_names {
+            want.push(n.clone())
+        }
+        for n in ["list_available_codespaces", "get_codespace_options", "create_codespace", "connect_codespace", "delete_codespace"] {
+            want.push(n.clone())
+        }
+        std.test.assert_eq("names", definition_names(defs), want)
+        std.test.assert_eq("digest", definitions_digest(defs), "f3e4b050554ac34419a54307e00a8eb96720ed165dbfcb60cfbdc477d8a073ef")
+    }
+}
+
+test "selected-only definitions match the Go runtime byte for byte" {
+    provide { std.sys.Process.Test } {
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let rt = ToolRuntime.new(reg, LifecycleConfig { access_policy: CodespaceAccessPolicy { selected_only: true } })
+        let defs = rt.definitions()
+        rt.release()
+        reg.release()
+        let want: Vec<str> = []
+        for n in codespace_tool_names {
+            want.push(n.clone())
+        }
+        std.test.assert_eq("names", definition_names(defs), want)
+        std.test.assert_eq("digest", definitions_digest(defs), "4a8f4fe88aaa23b52531acabda753faf283bba51887af31a83b2dd02f048f444")
+    }
+}

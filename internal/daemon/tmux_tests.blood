@@ -1,0 +1,216 @@
+namespace gh_copilot_codespace.daemon
+
+// tmux-backed sessions through the served protocol (`TestIntegration_DaemonSessionLifecycle`,
+// `TestIntegration_DaemonProcessSessionDoesNotShadowTmuxAfterReconnect`). Each test talks to a
+// private tmux server (`TMUX_TMPDIR` in a temp dir, `TMUX` unset) that it kills at the end, and
+// skips when tmux is not installed. Linux only: macOS temp paths exceed the tmux socket path limit.
+
+priv fn tmux_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    look_path("tmux", std.sys.Env.var("PATH") ?? "", "").is_some()
+}
+
+priv fn isolated_tmux_config(tmux_dir: str) -> DaemonConfig needs { std.sys.Env, std.sys.Clock } {
+    let config = test_config("")
+    let _ = config.env.vars.remove("TMUX")
+    let _ = config.env.vars.remove("TMUX_PANE")
+    config.env.set("TMUX_TMPDIR", tmux_dir)
+    config
+}
+
+priv fn call(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, id: u64, verb: str, params: str) -> gh_copilot_codespace.daemonproto.Frame {
+    send_request(input, id, verb, params)
+    next_frame(output)
+}
+
+priv fn session_params(session_id: str) -> str {
+    std.json.encode(gh_copilot_codespace.daemonproto.SessionIdParams { session_id: session_id.clone() })
+}
+
+priv fn start_params(session_id: str, command: str, cwd: str) -> str {
+    std.json.encode(gh_copilot_codespace.daemonproto.StartSessionParams { session_id: session_id.clone(), command: command.clone(), cwd: cwd.clone() })
+}
+
+priv fn output_of(frame: gh_copilot_codespace.daemonproto.Frame) -> str {
+    if frame.error.is_some() {
+        return "error: ${error_message(frame)}"
+    }
+    let result = std.json.decode<gh_copilot_codespace.daemonproto.OutputResult>(frame.result) ?? gh_copilot_codespace.daemonproto.OutputResult { output: "undecodable" }
+    result.output.clone()
+}
+
+priv fn wait_result(frame: gh_copilot_codespace.daemonproto.Frame) -> gh_copilot_codespace.daemonproto.WaitSessionResult {
+    if frame.error.is_some() {
+        return gh_copilot_codespace.daemonproto.WaitSessionResult { output: "error: ${error_message(frame)}", completed: false }
+    }
+    std.json.decode<gh_copilot_codespace.daemonproto.WaitSessionResult>(frame.result) ?? gh_copilot_codespace.daemonproto.WaitSessionResult { output: "undecodable", completed: false }
+}
+
+priv fn kill_tmux_server(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, id: u64) {
+    let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: "tmux kill-server 2>/dev/null; true", cwd: "" })
+    let _ = call(input, output, id, gh_copilot_codespace.daemonproto.verb_run_bash, params)
+}
+
+@target(os: "linux")
+test "tmux session lifecycle" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        if !tmux_installed() {
+            return
+        }
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let config = isolated_tmux_config(dir.path())
+        scope {
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = call(input, output, 1, gh_copilot_codespace.daemonproto.verb_start_session, start_params("lifecycle", "bash", dir.path()))
+            assert error_message(started) == ""
+            assert (std.json.decode<gh_copilot_codespace.daemonproto.SessionIdResult>(started.result) ?? gh_copilot_codespace.daemonproto.SessionIdResult { session_id: "" }).session_id == "lifecycle"
+
+            let duplicate = call(input, output, 2, gh_copilot_codespace.daemonproto.verb_start_session, start_params("lifecycle", "bash", dir.path()))
+            assert error_code(duplicate) == gh_copilot_codespace.daemonproto.err_code_exec_failed
+            assert error_message(duplicate) == "session \"lifecycle\" already exists with backend tmux"
+
+            let written = call(input, output, 3, gh_copilot_codespace.daemonproto.verb_write_session, std.json.encode(gh_copilot_codespace.daemonproto.WriteSessionParams { session_id: "lifecycle", input: "echo SESSION_MARK_$$((40 + 2)){enter}" }))
+            assert error_message(written) == ""
+            let deadline = std.sys.Clock.now() + 15 * second_ns
+            let last = ""
+            let id: u64 = 10
+            while std.sys.Clock.now() < deadline {
+                last = output_of(call(input, output, id, gh_copilot_codespace.daemonproto.verb_read_session, session_params("lifecycle")))
+                id += 1
+                if std.text.contains(last, "SESSION_MARK_42") {
+                    break
+                }
+                nap(100 * ms_ns)
+            }
+            assert std.text.contains(last, "SESSION_MARK_42")
+            assert !std.text.contains(last, "[session exited]")
+
+            let listed = output_of(call(input, output, 100, gh_copilot_codespace.daemonproto.verb_list_sessions, "{}"))
+            assert std.text.contains(listed, "copilot-lifecycle ")
+
+            let _ = call(input, output, 101, gh_copilot_codespace.daemonproto.verb_write_session, std.json.encode(gh_copilot_codespace.daemonproto.WriteSessionParams { session_id: "lifecycle", input: "exit 3{enter}" }))
+            let waited = wait_result(call(input, output, 102, gh_copilot_codespace.daemonproto.verb_wait_session, std.json.encode(gh_copilot_codespace.daemonproto.WaitSessionParams { session_id: "lifecycle", timeout_ms: 10_000 })))
+            assert waited.completed
+            assert std.text.contains(waited.output, "SESSION_MARK_42")
+            assert std.text.ends_with(waited.output, "[session exited]\n[exit code: 3]")
+
+            let stopped = call(input, output, 103, gh_copilot_codespace.daemonproto.verb_stop_session, session_params("lifecycle"))
+            assert error_message(stopped) == ""
+            let gone = call(input, output, 104, gh_copilot_codespace.daemonproto.verb_read_session, session_params("lifecycle"))
+            assert error_message(gone) == "session \"lifecycle\" does not exist (command may have exited and been cleaned up)"
+            let restarted = call(input, output, 105, gh_copilot_codespace.daemonproto.verb_start_session, start_params("lifecycle", "true", ""))
+            assert error_message(restarted) == ""
+            let _ = call(input, output, 106, gh_copilot_codespace.daemonproto.verb_stop_session, session_params("lifecycle"))
+
+            kill_tmux_server(input, output, 107)
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+@target(os: "linux")
+test "tmux wait returns current output when the timeout elapses" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        if !tmux_installed() {
+            return
+        }
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let config = isolated_tmux_config(dir.path())
+        scope {
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = call(input, output, 1, gh_copilot_codespace.daemonproto.verb_start_session, start_params("slow", "printf waiting; sleep 30", ""))
+            assert error_message(started) == ""
+            let before = std.sys.Clock.now()
+            let waited = wait_result(call(input, output, 2, gh_copilot_codespace.daemonproto.verb_wait_session, std.json.encode(gh_copilot_codespace.daemonproto.WaitSessionParams { session_id: "slow", timeout_ms: 300 })))
+            let elapsed = std.sys.Clock.now() - before
+            assert !waited.completed
+            assert !std.text.starts_with(waited.output, "error:")
+            assert elapsed >= 300 * ms_ns
+            assert elapsed < 5 * second_ns
+
+            let ended = call(input, output, 3, gh_copilot_codespace.daemonproto.verb_start_session, start_params("quick", "printf done; exit 0", ""))
+            assert error_message(ended) == ""
+            let quick = wait_result(call(input, output, 4, gh_copilot_codespace.daemonproto.verb_wait_session, std.json.encode(gh_copilot_codespace.daemonproto.WaitSessionParams { session_id: "quick", timeout_ms: 10_000 })))
+            assert quick.completed
+            assert std.text.ends_with(quick.output, "done\n[session exited]")
+
+            let missing = call(input, output, 5, gh_copilot_codespace.daemonproto.verb_stop_session, session_params("never-started"))
+            assert std.text.starts_with(error_message(missing), "stop session failed (exit 1)")
+
+            let _ = call(input, output, 6, gh_copilot_codespace.daemonproto.verb_stop_session, session_params("slow"))
+            let _ = call(input, output, 7, gh_copilot_codespace.daemonproto.verb_stop_session, session_params("quick"))
+            kill_tmux_server(input, output, 8)
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+@target(os: "linux")
+test "process session does not shadow a retained tmux session" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        if !tmux_installed() {
+            return
+        }
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let config = isolated_tmux_config(dir.path())
+        scope {
+            let first = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = call(input, output, 1, gh_copilot_codespace.daemonproto.verb_start_session, start_params("retained", "sleep 30", ""))
+            assert error_message(started) == ""
+            input.close()
+            assert first.join_ok().is_none()
+        }
+        // A later daemon instance sees the tmux session that outlived the first one.
+        let state = std.sync.Shared.new_mutex(DaemonState.new(config.clone(), false))
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert tmux_session_exists(state, Ctx.background(), "retained") ?? false
+            let shadowed = try {
+                start_process_session(state, ctl, Ctx.background(), "retained", "printf shadowed", "")?
+                ""
+            } catch {
+                e => e.message(),
+            }
+            assert shadowed == "session \"retained\" already exists with backend tmux"
+            assert !has_process_session(state, "retained")
+            let _ = exec_tmux(state, Ctx.background(), "tmux kill-server") ?? ProcessOutput { stdout: "", stderr: "", exit_code: -1 }
+            assert !(tmux_session_exists(state, Ctx.background(), "retained") ?? true)
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}

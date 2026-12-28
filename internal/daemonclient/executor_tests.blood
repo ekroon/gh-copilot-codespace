@@ -1,0 +1,160 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Request, cancellation and dial behaviour against scripted daemons. Go: executor_test.go.
+
+/// Pings into `result` and cancels that ping once `signal` is set. Task.cancel cancels the whole
+/// scope, so the ping gets a scope of its own.
+priv fn ping_cancelled_on_signal(c: Client, result: view std.sync.Shared<std.sync.Mutex<str>>, signal: view std.sync.Shared<std.sync.Mutex<str>>) needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log } {
+    scope {
+        let t = fork { put_cell(result, ping_error(c, 0u64)) }
+        let _ = await_cell(signal, 5000u64)
+        t.cancel()
+    }
+}
+
+test "ping reports the daemon's pong and pid" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let result = try {
+                client.ping(0u64)?
+            } catch {
+                e => {
+                    std.test.fail_msg("ping: ${e.message()}")
+                    gh_copilot_codespace.daemonproto.PingResult {}
+                },
+            }
+            std.test.assert_msg(result.pong, "pong = false, want true")
+            std.test.assert_eq("pid", result.pid, .Some(4242))
+        }, "")
+    }
+    release_script(h)
+}
+
+test "a pre-cancelled call is rejected before it is written" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let failure = scope {
+                std.tasks.scope_token().cancel()
+                ping_failure(client)
+            }
+            match failure {
+                .Some(gh_copilot_codespace.remote.RemoteError.Failed { code, .. }) => std.test.assert_eq("code", code, gh_copilot_codespace.daemonproto.err_code_canceled),
+                .Some(other) => std.test.fail_msg("ping = ${other.message()}, want cancellation"),
+                .None => std.test.fail_msg("pre-cancelled ping succeeded"),
+            }
+            sleep_ms(50u64)
+            std.test.assert_eq("transmitted frames", frame_total(h, 0u64), 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+test "a blocked write honours its deadline and keeps the stream usable" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let gen = client.generation()
+            block_writes(h, 0u64, true)
+            let start = std.sys.Clock.now()
+            std.test.assert_eq("blocked ping", ping_error(client, 100000000u64), "context deadline exceeded")
+            std.test.assert_msg(elapsed_ms(start) < 400u64, "blocked ping took ${elapsed_ms(start)}ms, want prompt cancellation")
+            block_writes(h, 0u64, false)
+            std.test.assert_eq("second ping", ping_error(client, 0u64), "")
+            match next_frame(h, 0u64) {
+                .Some(frame) => {
+                    std.test.assert_eq("first transmitted verb", frame.verb, gh_copilot_codespace.daemonproto.verb_ping)
+                    std.test.assert_eq("first transmitted id", frame.id ?? 0u64, 2u64)
+                },
+                .None => std.test.fail_msg("no request reached the daemon"),
+            }
+            std.test.assert_eq("generation", client.generation(), gen)
+        }, "")
+    }
+    release_script(h)
+}
+
+test "cancelling an in-flight call sends a cancel frame" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_ping)
+            let cell = new_cell()
+            let request_id = 0u64
+            scope {
+                let t = fork { put_cell(cell, ping_error(client, 0u64)) }
+                match next_frame(h, 0u64) {
+                    .Some(request) => request_id = request.id ?? 0u64,
+                    .None => std.test.fail_msg("no ping request"),
+                }
+                t.cancel()
+            }
+            assert_cancelled("ping", take_cell(cell))
+            match next_frame(h, 0u64) {
+                .Some(frame) => {
+                    std.test.assert_eq("cancel type", frame.frame_type, gh_copilot_codespace.daemonproto.type_cancel)
+                    std.test.assert_eq("cancel id", frame.id ?? 0u64, request_id)
+                },
+                .None => std.test.fail_msg("no cancel frame"),
+            }
+            unblock_all(h, 0u64)
+            std.test.assert_eq("ping after cancellation", ping_error(client, 0u64), "")
+        }, "")
+    }
+    release_script(h)
+}
+
+test "a cancel stuck behind a blocked write closes only its generation" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let original = client.generation()
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_ping)
+            let target = new_cell()
+            let go = new_cell()
+            let pending = ""
+            let blocked = ""
+            scope {
+                let host = fork { ping_cancelled_on_signal(client, target, go) }
+                std.test.assert_eq("target request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                let p = fork { ping_error(client, 0u64) }
+                std.test.assert_eq("pending request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                std.test.assert_msg(with_end(h, 0u64, .Some(1u64), .None), "daemon 0 is gone")
+                let b = fork { bash_error(bash(client, std.text.repeat("x", 1048576u64), "")) }
+                std.test.assert_msg(await_partial(h, 0u64), "the large request never started")
+                put_cell(go, "cancel")
+                host.join_ok()
+                pending = p.join_ok()
+                blocked = b.join_ok()
+            }
+            let _ = take_cell(go)
+            assert_cancelled("cancelled ping", take_cell(target))
+            std.test.assert_msg(daemon_gone(h, 0u64), "the stream stayed open after the blocked cancel")
+            std.test.assert_msg(!blocked.is_empty() && !std.text.contains(blocked, "context canceled"), "blocked writer = $blocked, want an explicit stream failure")
+            std.test.assert_msg(std.text.contains(pending, "deliver cancel"), "pending ping = $pending, want the cancel delivery failure")
+            std.test.assert_eq("ping after generation death", ping_error(client, 0u64), "")
+            std.test.assert_msg(client.generation() != original, "the client kept the dead generation")
+            std.test.assert_eq("spawns", counts(h).spawns, 2u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+test "dial rejects a daemon without the filesystem verbs" {
+    let h = new_script([spec_without(gh_copilot_codespace.daemonproto.verb_read_file)])
+    let message = provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        with_client(h, scripted_timeouts()) { _ => {} }
+    }
+    std.test.assert_msg(std.text.contains(message, gh_copilot_codespace.daemonproto.verb_read_file), "dial = '$message', want the missing read_file capability")
+    release_script(h)
+}
+
+test "dial rejects a legacy protocol version" {
+    let h = new_script([FakeSpec { version: "1", verbs: gh_copilot_codespace.daemonproto.all_verbs() }])
+    let message = provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        with_client(h, scripted_timeouts()) { _ => {} }
+    }
+    std.test.assert_msg(std.text.contains(message, "unsupported daemon protocol version \"1\""), "dial = '$message', want the legacy version rejection")
+    release_script(h)
+}

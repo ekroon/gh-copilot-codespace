@@ -1,0 +1,54 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of cmd/gh-copilot-codespace/provisioners.go: the launcher runs provisioners over the
+// selected Codespace's SSH client (Go `launcherCodespaceTarget`).
+
+/// Provisioner target over the launcher's multiplexed SSH client.
+pub layer gh_copilot_codespace.provisioner.Target.Launcher(client: view gh_copilot_codespace.ssh.Client, name: str, repository: str, workdir: str): gh_copilot_codespace.provisioner.Target needs { std.sys.Process, std.sys.Fs } {
+    fn codespace_name() -> str { name.clone() }
+    fn repository() -> str { repository.clone() }
+    fn workdir() -> str { workdir.clone() }
+    fn run_ssh(command: str) -> str fails { gh_copilot_codespace.provisioner.ProvisionError } { launcher_run_ssh(client, command)? }
+    fn upload_terminfo(term: str) fails { gh_copilot_codespace.provisioner.ProvisionError } { launcher_upload_terminfo(client, term)? }
+}
+
+/// Go `execSSH`: a nonzero exit is `exit N: <trimmed stderr>`.
+pub fn exec_ssh(client: view gh_copilot_codespace.ssh.Client, command: str) -> str needs { std.sys.Process } fails { LauncherError } {
+    let out = try {
+        client.exec(command)?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail LauncherError { message: message.clone() },
+    }
+    if out.exit_code != 0 {
+        fail LauncherError { message: "exit ${out.exit_code}: ${out.stderr.trim()}" }
+    }
+    out.stdout.clone()
+}
+
+priv fn launcher_run_ssh(client: view gh_copilot_codespace.ssh.Client, command: str) -> str needs { std.sys.Process } fails { gh_copilot_codespace.provisioner.ProvisionError } {
+    try {
+        exec_ssh(client, command)?
+    } catch {
+        LauncherError { message } => fail gh_copilot_codespace.provisioner.ProvisionError { message: message.clone() },
+    }
+}
+
+priv fn launcher_upload_terminfo(client: view gh_copilot_codespace.ssh.Client, term: str) needs { std.sys.Process, std.sys.Fs } fails { gh_copilot_codespace.provisioner.ProvisionError } {
+    try {
+        client.upload_terminfo(term)?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail gh_copilot_codespace.provisioner.ProvisionError { message: message.clone() },
+    }
+}
+
+/// Go `runProvisioners` for a Codespace the launcher selected (never newly created here).
+pub fn run_provisioners(provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>, client: view gh_copilot_codespace.ssh.Client, name: str, repository: str, workdir: str, is_new: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let rctx = gh_copilot_codespace.provisioner.RunContext {
+        terminal: gh_copilot_codespace.provisioner.detected_terminal(std.sys.Env.var("TERM") ?? ""),
+        repository: repository.clone(),
+        is_new_codespace: is_new,
+    }
+    provide { gh_copilot_codespace.provisioner.Target.Launcher(client, name, repository, workdir) } {
+        gh_copilot_codespace.provisioner.run_all(provisioners, rctx)
+    }
+}

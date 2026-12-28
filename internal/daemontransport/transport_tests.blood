@@ -1,0 +1,142 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/transport_test.go.
+
+test "stderr tail retains everything until the limit, then the last bytes" {
+    let tail = StderrTail.new(8u64)
+    tail.append(std.bytes.of_str("abcd").slice(0u64, 4u64))
+    assert tail.text() == "abcd"
+    tail.append(std.bytes.of_str("efghij").slice(0u64, 6u64))
+    assert tail.text() == "...cdefghij"
+}
+
+test "stderr tail keeps the tail of an oversized write" {
+    let tail = StderrTail.new(4u64)
+    tail.append(std.bytes.of_str("0123456789").slice(0u64, 10u64))
+    assert tail.text() == "...6789"
+}
+
+test "stderr tail stays bounded under many writes" {
+    let tail = StderrTail.new(stderr_tail_limit)
+    let line = std.text.repeat("x", 1024u64)
+    for _ in 0..64 {
+        tail.append(std.bytes.of_str(line).slice(0u64, 1024u64))
+    }
+    let text = tail.text()
+    assert std.text.starts_with(text, "...")
+    assert text.len - 3u64 <= stderr_tail_limit
+}
+
+test "terminal error reports exit status and stderr" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = write_daemon_script(dir, "#!/bin/sh\necho 'daemon: boom' >&2\nexit 3\n")?
+        let stream = provide { Transport.Local(path) } { Transport.spawn(path)? }
+        expect_eof(mut stream)
+        let terminal = stream.terminal_error(2000000000u64)
+        stream.close()
+        match terminal {
+            .Some(err) => {
+                assert err.transport == "local"
+                assert err.exit_code == .Some(3)
+                assert err.wait_error == "exit status 3"
+                assert std.text.contains(err.stderr, "daemon: boom")
+                let message = err.message()
+                assert std.text.contains(message, "local") && std.text.contains(message, "daemon: boom")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "terminal error captures bounded stderr from a noisy daemon" {
+    provide { std.sys.Host, std.Log.Null } {
+        let stream = spawn_daemon("local", ["/bin/sh", "-c", "head -c 65536 /dev/zero | tr '\\0' x >&2; exit 1"])?
+        expect_eof(mut stream)
+        let terminal = stream.terminal_error(2000000000u64)
+        stream.close()
+        match terminal {
+            .Some(err) => {
+                assert std.text.starts_with(err.stderr, "...")
+                assert err.stderr.len - 3u64 <= stderr_tail_limit
+                assert err.exit_code == .Some(1)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "terminal error is none while the process is still running" {
+    provide { std.sys.Host, std.Log.Null } {
+        let stream = spawn_daemon("local", ["/bin/sh", "-c", echo_script])?
+        let terminal = stream.terminal_error(50000000u64)
+        stream.close()
+        assert terminal.is_none()
+    }
+}
+
+test "terminal process error message follows Go's format" {
+    let with_stderr = TerminalProcessError {
+        transport: "ssh",
+        wait_error: "exit status 255",
+        exit_code: .Some(255),
+        stderr: "Connection closed",
+    }
+    assert with_stderr.message() == "daemontransport: ssh daemon process exited: exit status 255: stderr: Connection closed"
+    let quiet = TerminalProcessError { transport: "local", wait_error: "signal: killed", exit_code: .Some(-1), stderr: "" }
+    assert quiet.message() == "daemontransport: local daemon process exited: signal: killed"
+}
+
+test "daemon remote command quotes the helper path" {
+    assert daemon_remote_command("/remote/bin") == "'/remote/bin' daemon"
+    assert daemon_remote_command("/it's here") == "'/it'\\''s here' daemon"
+    assert daemon_remote_command("") == "'' daemon"
+}
+
+pub const echo_script: str = "while read line; do echo \"echo:$$line\"; done"
+
+/// Writes an executable daemon script into `dir` and returns its path.
+pub fn write_daemon_script(dir: std.test.TempDir, content: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = dir.join("daemon.sh")?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["755", path.clone()]
+    std.sys.Process.run(chmod)?
+    path
+}
+
+/// Reads until the daemon closes stdout, failing the test if that takes more than five seconds.
+pub fn expect_eof(mut stream: Stream) needs { std.Log } {
+    for _ in 0..2500 {
+        match stream.read_within(read_step_ns) {
+            ReadOutcome.Eof => return,
+            ReadOutcome.Failed { message } => {
+                assert message == ""
+                return
+            },
+            _ => {},
+        }
+    }
+    assert false
+}
+
+/// Reads one newline-terminated line, failing the test after five seconds.
+pub fn expect_line(mut stream: Stream) -> str needs { std.Log } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..2500 {
+        match stream.read_within(read_step_ns) {
+            ReadOutcome.Data { bytes } => {
+                buf.push_bytes(bytes.view_of())
+                let text = std.text.from_utf8_lossy(buf.view_of())
+                if std.text.contains(text, "\n") {
+                    return text
+                }
+            },
+            ReadOutcome.Timeout => {},
+            _ => break,
+        }
+    }
+    assert false
+    ""
+}

@@ -1,0 +1,46 @@
+namespace gh_copilot_codespace.registry
+
+test "CODESPACE_REGISTRY round-trips registered Codespaces in alias order" {
+    provide { std.sys.Process.Test } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        defer fake.release()
+        let reg = Registry.new()
+        defer reg.release()
+        reg.register(ManagedCodespace.fake(CodespaceInfo { alias: "web", name: "cs-web", repository: "o/web", branch: "main", workdir: "/workspaces/web", helper_path: "/tmp/h" }, fake))?
+        reg.register(ManagedCodespace.fake(CodespaceInfo { alias: "api", name: "cs-api", repository: "o/api" }, fake))?
+        let json = reg.entries_json()
+        assert json == "[{\"alias\":\"api\",\"name\":\"cs-api\",\"repository\":\"o/api\",\"branch\":\"\",\"workdir\":\"\"},{\"alias\":\"web\",\"name\":\"cs-web\",\"repository\":\"o/web\",\"branch\":\"main\",\"workdir\":\"/workspaces/web\",\"helperPath\":\"/tmp/h\"}]"
+        let parsed = parse_entries(json)?
+        assert parsed.len() == 2
+        assert parsed[1].info() == CodespaceInfo { alias: "web", name: "cs-web", repository: "o/web", branch: "main", workdir: "/workspaces/web", helper_path: "/tmp/h" }
+    }
+}
+
+test "an empty registry is null and null or blank parses to no entries" {
+    provide { std.sys.Process.Test } {
+        let reg = Registry.new()
+        assert reg.entries_json() == "null"
+        reg.release()
+    }
+    for data in ["null", "", "  \n"] {
+        assert parse_entries(data)?.is_empty()
+    }
+}
+
+test "a legacy execAgent entry restores its helper path" {
+    let parsed = parse_entries("[{\"alias\":\"a\",\"name\":\"n\",\"execAgent\":\"/tmp/old\"}]")?
+    assert parsed.len() == 1
+    assert parsed[0].info().helper_path == "/tmp/old"
+    let both = parse_entries("[{\"alias\":\"a\",\"name\":\"n\",\"helperPath\":\"/tmp/new\",\"execAgent\":\"/tmp/old\"}]")?
+    assert both[0].restored_helper_path() == "/tmp/new"
+}
+
+test "malformed CODESPACE_REGISTRY is a registry error" {
+    let message = try {
+        let _ = parse_entries("{\"alias\":\"a\"}")?
+        ""
+    } catch {
+        RegistryError { message } => message.clone(),
+    }
+    assert message.starts_with("parsing registry: ")
+}

@@ -1,0 +1,617 @@
+namespace gh_copilot_codespace.fsops
+
+// Ports the create/write/edit and rooted read/write cases of
+// cmd/gh-copilot-codespace/daemon_filesystem_test.go and daemon_test.go, plus the filesystem
+// behaviour asserted by internal/ssh/client_filesystem_test.go's runner tests.
+
+priv fn rooted_write_req(path: str, root: str, data: [u8], overwrite: bool) -> gh_copilot_codespace.remote.RootedWriteRequest {
+    gh_copilot_codespace.remote.RootedWriteRequest {
+        path: path.clone(),
+        root: root.clone(),
+        data: std.enc.base64_str(data, .Standard),
+        overwrite,
+    }
+}
+
+priv fn rooted_read_req(path: str, root: str) -> gh_copilot_codespace.remote.RootedReadRequest {
+    gh_copilot_codespace.remote.RootedReadRequest { path: path.clone(), root: root.clone() }
+}
+
+/// A rooted write through the hook seam (Go `daemonWriteFileWithHooks`).
+priv fn write_hooked(path: str, content: str, overwrite: bool, root: str, mut cx: Cx, hook: Ev -> Out) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    write_file_with(path, std.bytes.of_str(content), overwrite, root, mut cx, hook)?
+}
+
+priv fn read_text_hooked(path: str, root: str, hook: Ev -> Out) -> str needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    read_file_with(path, root, mut background_cx(), hook)?.into_str_lossy()
+}
+
+/// The hook result of a fixture step: Go hooks return the fixture's error.
+priv fn step(r: std.Result<(), str>) -> Out {
+    match r {
+        .Ok(_) => .Continue,
+        .Err(message) => .Fail { message: message.clone() },
+    }
+}
+
+priv fn swap_parent_for_symlink(parent: str, held: str, outside: str) -> std.Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(parent, held)?
+        symlink(outside, parent)?
+        .Ok(())
+    } catch {
+        e => .Err("$e"),
+    }
+}
+
+priv fn replace_by_rename(root: str, path: str, content: str, mode: u32) -> std.Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let replacement = std.path.join(root, "replacement.bin")
+        put_mode(replacement, content, mode)?
+        std.sys.Fs.rename(replacement, path)?
+        .Ok(())
+    } catch {
+        _ => .Err("replace $path by rename failed"),
+    }
+}
+
+priv fn create_in_place(path: str, content: str, mode: u32) -> std.Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        put_mode(path, content, mode)?
+        .Ok(())
+    } catch {
+        _ => .Err("create $path failed"),
+    }
+}
+
+test "create file does not overwrite an existing file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "existing.txt")
+            put(path, "keep\n")?
+
+            let e = fs_err(try { let _ = create_file(path, "replace\n", false)?; .Ok(()) } catch { e => .Err(e) })
+            assert e == failed("create file: $path already exists")
+            assert read_back(path)? == "keep\n"
+        }?
+    }
+}
+
+test "create file makes parents with default permissions and edit replaces once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "nested/file.txt")
+            assert create_file(path, "hello world\n", false)? == 12u64
+            assert mode_bits(path)? == 0o644u32
+
+            assert edit_file(path, "world", "daemon")? == 1u64
+            assert read_back(path)? == "hello daemon\n"
+            assert mode_bits(path)? == 0o644u32
+        }?
+    }
+}
+
+test "create file with overwrite keeps the existing permissions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "existing.sh")
+            put_mode(path, "old\n", 0o751u32)?
+            assert create_file(path, "new\n", true)? == 4u64
+            assert read_back(path)? == "new\n"
+            assert mode_bits(path)? == 0o751u32
+        }?
+    }
+}
+
+test "edit file reports missing and ambiguous matches without writing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "file.txt")
+            put(path, "a b a\n")?
+            let missing = fs_err(try { let _ = edit_file(path, "zzz", "x")?; .Ok(()) } catch { e => .Err(e) })
+            assert missing == failed("old_str not found in file")
+            let twice = fs_err(try { let _ = edit_file(path, "a", "x")?; .Ok(()) } catch { e => .Err(e) })
+            assert twice == failed("old_str found 2 times, must be unique")
+            assert read_back(path)? == "a b a\n"
+        }?
+    }
+}
+
+test "edit file rejects a symbolic link path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let target = std.path.join(dir, "target.txt")
+            let link = std.path.join(dir, "link.txt")
+            put(target, "old\n")?
+            symlink(target, link)?
+
+            let e = fs_err(try { let _ = edit_file(link, "old", "new")?; .Ok(()) } catch { e => .Err(e) })
+            assert e.kind == .Failed
+            assert std.text.contains(e.message, "symbolic link")
+            assert lstat(link)?.kind is .Symlink
+            assert read_back(target)? == "old\n"
+        }?
+    }
+}
+
+test "edit file preserves a concurrent replacement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "source.txt")
+            put_mode(path, "before\n", 0o644u32)?
+
+            let e = fs_err(try {
+                edit_file_with(path, "before", "after", mut background_cx()) { ev =>
+                    if !(ev is .PatchAfterStage) {
+                        return .Continue
+                    }
+                    step(try {
+                        std.sys.Fs.remove(path)?
+                        put_mode(path, "concurrent\n", 0o600u32)?
+                        .Ok(())
+                    } catch {
+                        _ => .Err("replace source failed"),
+                    })
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "changed during edit")
+            assert read_back(path)? == "concurrent\n"
+            assert mode_bits(path)? == 0o600u32
+        }?
+    }
+}
+
+// Go's restrictive-umask variant also ran the SSH runner; std exposes no umask, so this runs under
+// the process umask. The explicit modes still fail when an implementation relies on the umask
+// (0o666 is masked by the usual 022, 0o751 by 077).
+test "rooted write keeps an existing mode and creates new files as 0644" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, bool, u32, u32, bool)> = [
+            ("overwrite 0666", true, 0o666u32, 0o666u32, true),
+            ("overwrite other mode", true, 0o751u32, 0o751u32, true),
+            ("new file defaults to 0644", false, 0u32, 0o644u32, false),
+        ]
+        for (name, existing, mode, want, overwrite) in cases {
+            std.r#test.with_temp_dir("fsops") { root =>
+                let path = std.path.join(root, "file.bin")
+                if existing {
+                    put_mode(path, "old", mode)?
+                }
+                write_hooked(path, "new", overwrite, root, mut background_cx(), no_hook)?
+                assert read_back(path)? == "new"
+                assert (name.clone(), mode_bits(path)?) == (name.clone(), want)
+            }?
+        }
+    }
+}
+
+test "rooted read pins the parent directory across a symlink swap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let root = std.path.join(dir, "root")
+            let outside = std.path.join(dir, "outside")
+            let parent = std.path.join(root, "parent")
+            let held = std.path.join(root, "held")
+            let _ = put_in(parent, "file.bin", "inside")?
+            let _ = put_in(outside, "file.bin", "outside")?
+
+            let got = read_text_hooked(std.path.join(parent, "file.bin"), root) { ev =>
+                if ev is .RootedParentOpened { step(swap_parent_for_symlink(parent, held, outside)) } else { .Continue }
+            }?
+            assert got == "inside"
+        }?
+    }
+}
+
+test "rooted write pins the parent directory across a symlink swap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let root = std.path.join(dir, "root")
+            let outside = std.path.join(dir, "outside")
+            let parent = std.path.join(root, "parent")
+            let held = std.path.join(root, "held")
+            std.sys.Fs.make_dir_all(parent)?
+            mkdir(outside)?
+
+            write_hooked(std.path.join(parent, "file.bin"), "inside", false, root, mut background_cx()) { ev =>
+                if ev is .RootedParentOpened { step(swap_parent_for_symlink(parent, held, outside)) } else { .Continue }
+            }?
+            assert read_back(std.path.join(held, "file.bin"))? == "inside"
+            assert !exists(std.path.join(outside, "file.bin"))
+        }?
+    }
+}
+
+test "rooted overwrite through a swapped parent keeps the pinned mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let root = std.path.join(dir, "root")
+            let outside = std.path.join(dir, "outside")
+            let parent = std.path.join(root, "parent")
+            let moved = std.path.join(root, "pinned")
+            std.sys.Fs.make_dir_all(parent)?
+            mkdir(outside)?
+            put_mode(std.path.join(parent, "target"), "inside", 0o600u32)?
+            put_mode(std.path.join(outside, "target"), "outside", 0o644u32)?
+
+            write_hooked(std.path.join(parent, "target"), "updated", true, root, mut background_cx()) { ev =>
+                if ev is .RootedParentOpened { step(swap_parent_for_symlink(parent, moved, outside)) } else { .Continue }
+            }?
+            assert read_back(std.path.join(moved, "target"))? == "updated"
+            assert read_back(std.path.join(outside, "target"))? == "outside"
+            assert mode_bits(std.path.join(moved, "target"))? == 0o600u32
+        }?
+    }
+}
+
+test "rooted read and write reject a symbolic link root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let real_root = std.path.join(dir, "real")
+            let source = put_in(real_root, "source.bin", "inside")?
+            let link_root = std.path.join(dir, "root")
+            symlink(real_root, link_root)?
+
+            let read = fs_err(try { let _ = read_file_with("source.bin", link_root, mut background_cx(), no_hook)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(read.message, "symbolic link")
+            let write = fs_err(try { write_hooked("source.bin", "outside", true, link_root, mut background_cx(), no_hook)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(write.message, "symbolic link")
+            assert read_back(source)? == "inside"
+        }?
+    }
+}
+
+test "rooted overwrite rejects a concurrent destination change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        for (name, want_content) in [("replacement", "concurrent"), ("mode", "original")] {
+            std.r#test.with_temp_dir("fsops") { root =>
+                let path = std.path.join(root, "destination.bin")
+                put_mode(path, "original", 0o640u32)?
+
+                let e = fs_err(try {
+                    write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                        if !(ev is .RootedBeforeCommit) {
+                            return .Continue
+                        }
+                        if name == "replacement" {
+                            step(replace_by_rename(root, path, "concurrent", 0o600u32))
+                        } else {
+                            step(try { chmod(path, 0o600u32)?; .Ok(()) } catch { _ => .Err("chmod failed") })
+                        }
+                    }?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                })
+                assert (name.clone(), std.text.contains(e.message, "changed during write")) == (name.clone(), true)
+                assert read_back(path)? == want_content
+                assert mode_bits(path)? == 0o600u32
+                assert_no_copy_artifacts(root)?
+            }?
+        }
+    }
+}
+
+test "rooted overwrite rejects an in-place same-inode content change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o640u32)?
+            let before = inode_of(path)?
+
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                    if !(ev is .RootedBeforeCommit) {
+                        return .Continue
+                    }
+                    step(try { overwrite_in_place(path, "modified")?; .Ok(()) } catch { e => .Err("$e") })
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "changed during write")
+            assert read_back(path)? == "modified"
+            assert inode_of(path)? == before
+            assert_no_copy_artifacts(root)?
+        }?
+    }
+}
+
+test "rooted overwrite rejects a destination appearing before install" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                    if ev is .RootedBeforeInstall { step(create_in_place(path, "concurrent", 0o600u32)) } else { .Continue }
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "already exists")
+            assert read_back(path)? == "concurrent"
+            assert_no_copy_artifacts(root)?
+        }?
+    }
+}
+
+test "rooted overwrite rejects a replacement between staging and capture" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o640u32)?
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                    if ev is .RootedBeforeCommit { step(replace_by_rename(root, path, "concurrent", 0o600u32)) } else { .Continue }
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "changed during write")
+            assert read_back(path)? == "concurrent"
+            assert_no_copy_artifacts(root)?
+        }?
+    }
+}
+
+test "rooted overwrite preserves a replacement and the recovery after capture" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o640u32)?
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                    if ev is .RootedBeforeInstall { step(create_in_place(path, "concurrent", 0o600u32)) } else { .Continue }
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "recovery preserved at")
+            assert read_back(path)? == "concurrent"
+            let recoveries = names_like(root, ".copilot-", ".recover")?
+            assert recoveries.len() == 1u64
+            assert read_back(std.path.join(root, recoveries[0]))? == "original"
+            assert names_like(root, ".copilot-", ".tmp")? == []
+        }?
+    }
+}
+
+test "rooted overwrite rolls back a cancellation after capture" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o640u32)?
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut new_cx()) { ev =>
+                    if ev is .RootedBeforeInstall { .Cancel } else { .Continue }
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e == canceled()
+            assert read_back(path)? == "original"
+            assert mode_bits(path)? == 0o640u32
+            assert_no_copy_artifacts(root)?
+        }?
+    }
+}
+
+test "rooted overwrite commits a validated overwrite without a missing-destination window" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o600u32)?
+            let checks = 0u64
+            write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                if !(ev is .RootedBeforeInstall || ev is .RootedAfterInstall) {
+                    return .Continue
+                }
+                let i = 0u64
+                while i < 100u64 {
+                    if !exists(path) {
+                        return .Fail { message: "destination missing during install" }
+                    }
+                    i += 1u64
+                }
+                checks += 1u64
+                .Continue
+            }?
+            assert checks == 2u64
+            assert read_back(path)? == "staged"
+            assert mode_bits(path)? == 0o600u32
+            assert_no_copy_artifacts(root)?
+        }?
+    }
+}
+
+test "rooted overwrite preserves a concurrent replacement after the atomic install" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "destination.bin")
+            put_mode(path, "original", 0o640u32)?
+            let e = fs_err(try {
+                write_hooked(path, "staged", true, root, mut background_cx()) { ev =>
+                    if ev is .RootedAfterInstall { step(replace_by_rename(root, path, "concurrent", 0o600u32)) } else { .Continue }
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert std.text.contains(e.message, "recovery preserved at")
+            assert read_back(path)? == "concurrent"
+            assert names_like(root, ".copilot-", ".recover")?.len() == 1u64
+        }?
+    }
+}
+
+test "rooted read rejects an oversized sparse file before reading" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "large.bin")
+            truncate_to(path, gh_copilot_codespace.remote.max_file_transfer_bytes + 1u64)?
+            let bytes_read = 0u64
+            let e = fs_err(try {
+                let _ = read_file_with(path, root, mut background_cx()) { ev =>
+                    if ev is .RootedRead { n } {
+                        bytes_read += n
+                    }
+                    .Continue
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e.message.starts_with(file_transfer_too_large)
+            assert std.text.contains(e.message, "exceeds")
+            assert bytes_read == 0u64
+        }?
+    }
+}
+
+test "rooted read returns binary data and rejects an escape" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let root = std.path.join(dir, "root")
+            let outside = std.path.join(dir, "outside")
+            mkdir(root)?
+            mkdir(outside)?
+            let content: Vec<u8> = [0x00u8, 0xffu8, 114u8, 111u8, 111u8, 116u8]
+            let path = std.path.join(root, "root.bin")
+            put_bytes(path, content)?
+
+            let got = read_file_rooted(rooted_read_req(path, root))?
+            assert got.view_of() == content.view_of()
+
+            let escaped = std.path.join(outside, "escaped.bin")
+            let e = fs_err(try { let _ = read_file_rooted(rooted_read_req(escaped, root))?; .Ok(()) } catch { e => .Err(e) })
+            assert e == failed("read file: path $escaped escapes workdir $root")
+        }?
+    }
+}
+
+test "rooted copies are bounded and reject non-regular files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+            let large = std.path.join(root, "large")
+            truncate_to(large, max + 1u64)?
+            let e = fs_err(try { let _ = read_file_rooted(rooted_read_req(large, root))?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "exceeds")
+
+            let oversized = std.path.join(root, "oversized")
+            let encoded = repeat("A", (max + 2u64) / 3u64 * 4u64 + 4u64)
+            let req = gh_copilot_codespace.remote.RootedWriteRequest { path: oversized.clone(), root: root.clone(), data: encoded, overwrite: true }
+            let e = fs_err(try { let _ = write_file_rooted(req)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "exceeds")
+            assert !exists(oversized)
+
+            let fifo = std.path.join(root, "source-fifo")
+            mkfifo(fifo)?
+            let e = fs_err(try { let _ = read_file_rooted(rooted_read_req(fifo, root))?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "not a regular file")
+
+            let destination = std.path.join(root, "destination")
+            mkdir(destination)?
+            let e = fs_err(try { let _ = write_file_rooted(rooted_write_req(destination, root, std.bytes.of_str("data").view_of(), true))?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "not a regular file")
+        }?
+    }
+}
+
+test "rooted write handles binary data, overwrite refusal and permissions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "blob.bin")
+            let first: Vec<u8> = [0x00u8, 0xffu8, 97u8]
+            assert write_file_rooted(rooted_write_req(path, dir, first.view_of(), false))? == 3u64
+            assert std.sys.Fs.read(path)? == first
+            assert mode_bits(path)? == 0o644u32
+
+            let second: Vec<u8> = [110u8, 0x00u8, 0xfeu8, 119u8]
+            let e = fs_err(try { let _ = write_file_rooted(rooted_write_req(path, dir, second.view_of(), false))?; .Ok(()) } catch { e => .Err(e) })
+            assert e == failed("write file: $path already exists")
+            assert std.sys.Fs.read(path)? == first
+
+            chmod(path, 0o600u32)?
+            assert write_file_rooted(rooted_write_req(path, dir, second.view_of(), true))? == 4u64
+            assert std.sys.Fs.read(path)? == second
+            assert mode_bits(path)? == 0o600u32
+        }?
+    }
+}
+
+test "rooted write rejects unsafe destinations without partial writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let root = std.path.join(dir, "root")
+            let outside = std.path.join(dir, "outside")
+            mkdir(root)?
+            mkdir(outside)?
+            let target = std.path.join(root, "target.bin")
+            let link = std.path.join(root, "link.bin")
+            put_mode(target, "keep", 0o600u32)?
+            symlink(target, link)?
+
+            let e = fs_err(try { let _ = write_file_rooted(rooted_write_req(link, root, std.bytes.of_str("replace").view_of(), true))?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "symbolic link")
+            assert read_back(target)? == "keep"
+
+            let escaped = std.path.join(std.path.join(root, "outside"), "escaped.bin")
+            symlink(outside, std.path.join(root, "outside"))?
+            let e = fs_err(try { let _ = write_file_rooted(rooted_write_req(escaped, root, std.bytes.of_str("escape").view_of(), true))?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "escapes workdir")
+            assert !exists(std.path.join(outside, "escaped.bin"))
+        }?
+    }
+}
+
+test "rooted write rejects invalid base64 as a bad request without touching the destination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let existing = std.path.join(dir, "blob.bin")
+            let missing = std.path.join(dir, "missing.bin")
+            put_mode(existing, "keep", 0o600u32)?
+            for path in [existing.clone(), missing.clone()] {
+                let req = gh_copilot_codespace.remote.RootedWriteRequest { path: path.clone(), root: dir.clone(), data: "not-base64%%%", overwrite: true }
+                let e = fs_err(try { let _ = write_file_rooted(req)?; .Ok(()) } catch { e => .Err(e) })
+                assert e.kind is .BadRequest
+                assert e.message.starts_with("bad params for write_file: illegal base64 data")
+            }
+            assert read_back(existing)? == "keep"
+            assert !exists(missing)
+        }?
+    }
+}
+
+test "unrooted write and read follow the daemon file semantics" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "nested/out.bin")
+            write_hooked(path, "fresh", false, "", mut background_cx(), no_hook)?
+            assert read_text_hooked(path, "", no_hook)? == "fresh"
+            assert mode_bits(path)? == 0o644u32
+
+            let e = fs_err(try { write_hooked(path, "again", false, "", mut background_cx(), no_hook)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "already exists")
+            write_hooked(path, "again", true, "", mut background_cx(), no_hook)?
+            assert read_back(path)? == "again"
+
+            let link = std.path.join(dir, "link.bin")
+            symlink(path, link)?
+            let e = fs_err(try { write_hooked(link, "x", true, "", mut background_cx(), no_hook)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "symbolic link")
+            assert read_back(path)? == "again"
+
+            let e = fs_err(try { let _ = read_file_with(dir, "", mut background_cx(), no_hook)?; .Ok(()) } catch { e => .Err(e) })
+            assert std.text.contains(e.message, "not a regular file")
+        }?
+    }
+}

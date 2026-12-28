@@ -1,0 +1,13 @@
+namespace gh_copilot_codespace.launcher
+
+test "print_usage writes the Go usage text to stderr" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage()
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.starts_with("Usage: gh copilot-codespace [flags] [-- copilot-args...]\n\nRun Copilot CLI against remote GitHub Codespace(s) via SSH.\n")
+        assert text.contains("  -c, --codespace NAME   Use a specific codespace (repeatable, or comma-separated)\n")
+        assert text.contains("      --remote-native    Opt in to pinned remote workspace tools (one initial codespace)\n")
+        assert text.contains("\nSubcommands:\n  exec ")
+    }
+}

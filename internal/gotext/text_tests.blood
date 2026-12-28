@@ -1,0 +1,48 @@
+namespace gh_copilot_codespace.gotext
+
+test "quote escapes like the Go %q verb" {
+    assert quote("plain") == "\"plain\""
+    assert quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote("\u{7}\u{8}\u{c}\n\r\t\u{b}") == "\"\\a\\b\\f\\n\\r\\t\\v\""
+    assert quote("\u{1}\u{7f}") == "\"\\x01\\x7f\""
+    assert quote("\u{85}\u{ad}\u{2028}\u{feff}") == "\"\\u0085\\u00ad\\u2028\\ufeff\""
+    assert quote("café ✓") == "\"café ✓\""
+}
+
+test "errno text lowercases a leading word but not an acronym like Go syscall.Errno" {
+    assert errno("No such file or directory") == "no such file or directory"
+    assert errno("RPC struct is bad") == "RPC struct is bad"
+    assert errno("") == ""
+    assert io_errno(.Denied) == "permission denied"
+}
+
+test "path_error renders Go's fs.PathError tail" {
+    assert path_error(.NotFound, "/missing") == "/missing: no such file or directory"
+    assert path_error(.BrokenPipe, "") == "broken pipe"
+}
+
+test "exec_error separates a missing program from a failed start like Go os/exec" {
+    assert exec_error("gh", .NotFound, "gh") == "exec: \"gh\": executable file not found in $$PATH"
+    assert exec_error("/opt/gh", .NotFound, "/opt/gh") == "fork/exec /opt/gh: no such file or directory"
+    assert exec_error("gh", .Denied, "/usr/bin/gh") == "fork/exec /usr/bin/gh: permission denied"
+}
+
+test "command_failure appends trimmed stderr only when present" {
+    assert command_failure("stop session", 1, " \n") == "stop session failed (exit 1)"
+    assert command_failure("upload terminfo", 2, "  tic: bad entry\n") == "upload terminfo failed (exit 2): tic: bad entry"
+}
+
+test "durations format like Go time.Duration.String" {
+    assert duration(0) == "0s"
+    assert duration(999) == "999ns"
+    assert duration(1500) == "1.5µs"
+    assert duration(1_500_000) == "1.5ms"
+    assert duration(250000000) == "250ms"
+    assert duration(1500000000) == "1.5s"
+    assert duration(10000000000) == "10s"
+    assert duration(60_000_000_000) == "1m0s"
+    assert duration(61000000000) == "1m1s"
+    assert duration(3600000000000) == "1h0m0s"
+    assert duration(3603000000000) == "1h0m3s"
+    assert duration(3_723_500_000_000) == "1h2m3.5s"
+}

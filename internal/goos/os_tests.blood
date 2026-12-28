@@ -1,0 +1,52 @@
+namespace gh_copilot_codespace.goos
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 0o777).to_u32()
+}
+
+test "make_dir_all_mode creates missing parents and accepts existing directories" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let nested = dir.join("a/b/c")?
+        make_dir_all_mode(nested, 0o700)?
+        assert mode_of(nested)? == 0o700
+        assert mode_of(dir.join("a")?)? == 0o700
+        make_dir_all_mode(nested, 0o755)?
+        assert mode_of(nested)? == 0o700
+    }
+}
+
+test "make_dir_all_mode reports a file in the way as not a directory" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("file")?
+        std.sys.write_text(file, "x")?
+        let made = try make_dir_all_mode(std.path.join(file, "child"), 0o700)
+        assert made is .Err(std.sys.IoError { kind: .NotDir, .. })
+    }
+}
+
+test "chmod sets the permission bits of an existing file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("file")?
+        std.sys.write_text(file, "x")?
+        chmod(file, 0o600)?
+        assert mode_of(file)? == 0o600
+    }
+}
+
+test "run_with_stdin feeds stdin and tolerates a child that stops reading" {
+    provide { std.sys.Host } {
+        let echoed = std.sys.argv_command(["cat"])
+        echoed.stdout = .Capture
+        assert run_with_stdin(echoed, "hello")?.stdout == "hello"
+
+        let ignored = std.sys.argv_command(["sh", "-c", "exit 3"])
+        let out = run_with_stdin(ignored, std.text.repeat("x", 1 << 20))?
+        assert out.status == std.sys.Exit.Code { code: 3 }
+    }
+}

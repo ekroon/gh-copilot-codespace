@@ -1,0 +1,349 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of the launcher argument handling in cmd/gh-copilot-codespace/main.go
+// (`parseLauncherArgs` and helpers) and remote_native.go (`validateRemoteNativeOptions`).
+
+/// A launcher failure, reported as `Error: <message>` (Go `runLauncher` errors).
+@derive(std.Eq, std.Show)
+pub struct LauncherError {
+    pub message: str
+}
+
+/// A boolean flag that remembers whether it was given (Go `optionalBool`).
+@derive(std.Eq, std.Show, Copy)
+pub struct OptionalBool {
+    pub set: bool = false
+    pub value: bool = false
+}
+
+pub fn OptionalBool.resolve(b: OptionalBool, default_value: bool) -> bool {
+    if b.set { b.value } else { default_value }
+}
+
+/// Parsed launcher flags (Go `launcherOptions`).
+@derive(std.Eq, std.Show)
+pub struct LauncherOptions {
+    pub codespace_names: Vec<str> = []
+    pub no_codespace: bool = false
+    pub create_repo: str = ""
+    pub selected_only: OptionalBool = OptionalBool { set: false, value: false }
+    pub copilot_args: Vec<str> = []
+    pub prompt: str = ""
+    pub autopilot: bool = false
+    pub remote_native: bool = false
+    pub skill_roots: Vec<str> = []
+    pub artifact_dir: str = ""
+}
+
+priv fn launcher_error(message: str) -> LauncherError {
+    LauncherError { message: message.clone() }
+}
+
+/// Go `strconv.ParseBool`.
+priv fn parse_bool(value: str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => .Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Go `parseOptionalBoolFlag`: `.None` when `arg` is not this flag.
+priv fn parse_optional_bool_flag(arg: str, flag_name: str) -> Option<OptionalBool> fails { LauncherError } {
+    if arg == flag_name {
+        return .Some(OptionalBool { set: true, value: true })
+    }
+    let prefix = "$flag_name="
+    if !arg.starts_with(prefix) {
+        return .None
+    }
+    let raw = arg[prefix.len()..].clone()
+    let .Some(value) = parse_bool(raw.trim()) else {
+        fail launcher_error("parsing $flag_name: invalid boolean value ${gh_copilot_codespace.gotext.quote(raw)}")
+    }
+    .Some(OptionalBool { set: true, value })
+}
+
+priv fn is_flag(arg: str, flag: str) -> bool {
+    arg == flag || arg.starts_with("$flag=")
+}
+
+priv const REMOVED_FLAGS: [str; 5] = ["--here", "--workdir", "--local-tools", "--extension-tools", "--name"]
+
+/// Go `parseLauncherArgs`: launcher flags are consumed, everything else is forwarded to Copilot.
+pub fn parse_launcher_args(args: Vec<str>) -> LauncherOptions fails { LauncherError } {
+    let opts = LauncherOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            let k = i + 1
+            while k < args.len() {
+                opts.copilot_args.push(args[k].clone())
+                k += 1
+            }
+            break
+        }
+        if parse_optional_bool_flag(arg, "--selected-only")? is .Some(parsed) {
+            opts.selected_only = parsed
+            i += 1
+            continue
+        }
+        let removed: Option<str> = .None
+        for flag in REMOVED_FLAGS {
+            if removed.is_none() && is_flag(arg, flag) {
+                removed = .Some(flag.clone())
+            }
+        }
+        if arg == "-w" {
+            removed = .Some("-w")
+        }
+        if arg == "--remote-native" {
+            opts.remote_native = true
+        } else if arg == "--autopilot" {
+            opts.autopilot = true
+        } else if is_flag(arg, "--prompt") {
+            if !opts.prompt.is_empty() {
+                fail launcher_error("--prompt may only be specified once")
+            }
+            let (value, next) = launcher_prompt_arg(args, i)?
+            opts.prompt = value
+            i = next
+        } else if is_flag(arg, "--skill-root") {
+            let (value, next) = launcher_path_arg(args, i, "--skill-root")?
+            opts.skill_roots.push(value)
+            i = next
+        } else if is_flag(arg, "--artifact-dir") {
+            let (value, next) = launcher_path_arg(args, i, "--artifact-dir")?
+            opts.artifact_dir = value
+            i = next
+        } else if removed is .Some(flag) {
+            fail launcher_error("$flag is no longer supported")
+        } else if arg == "--no-codespace" {
+            opts.no_codespace = true
+        } else if is_flag(arg, "--create-repo") {
+            let (value, next) = launcher_value_arg(args, i, "--create-repo")?
+            opts.create_repo = value
+            i = next
+        } else if (arg == "--codespace" || arg == "-c") && i + 1 < args.len() {
+            for name in args[i + 1].split(",") {
+                let trimmed = name.trim()
+                if !trimmed.is_empty() {
+                    opts.codespace_names.push(trimmed.clone())
+                }
+            }
+            i += 1
+        } else {
+            opts.copilot_args.push(arg.clone())
+        }
+        i += 1
+    }
+
+    if opts.no_codespace && !opts.codespace_names.is_empty() {
+        fail launcher_error("--no-codespace and --codespace are mutually exclusive")
+    }
+    if !opts.prompt.is_empty() {
+        for arg in opts.copilot_args {
+            if arg == "-i" || arg == "-p" || arg == "--interactive" || arg == "--prompt" || arg.starts_with("--interactive=") || arg.starts_with("--prompt=") {
+                fail launcher_error("launcher --prompt cannot be combined with a forwarded Copilot prompt")
+            }
+        }
+    }
+    validate_remote_native_options(opts)?
+    opts
+}
+
+/// Go `launcherPromptArg`: the prompt and the index of the last consumed argument.
+priv fn launcher_prompt_arg(args: Vec<str>, index: u64) -> (str, u64) fails { LauncherError } {
+    let arg = args[index].clone()
+    let value = if arg.starts_with("--prompt=") { arg["--prompt=".len()..].clone() } else { arg.clone() }
+    let at = index
+    if arg == "--prompt" {
+        if index + 1 >= args.len() || args[index + 1].starts_with("-") {
+            fail launcher_error("--prompt requires a non-empty prompt")
+        }
+        at = index + 1
+        value = args[at].clone()
+    }
+    if value.trim().is_empty() {
+        fail launcher_error("--prompt requires a non-empty prompt")
+    }
+    (value, at)
+}
+
+/// Go `launcherValueArg`.
+priv fn launcher_value_arg(args: Vec<str>, index: u64, flag: str) -> (str, u64) fails { LauncherError } {
+    let arg = args[index].clone()
+    let prefix = "$flag="
+    let value = if arg.starts_with(prefix) { arg[prefix.len()..].clone() } else { arg.clone() }
+    let at = index
+    if arg == flag {
+        if index + 1 >= args.len() || args[index + 1].starts_with("-") {
+            fail launcher_error("$flag requires a value")
+        }
+        at = index + 1
+        value = args[at].clone()
+    }
+    if value.trim().is_empty() {
+        fail launcher_error("$flag requires a value")
+    }
+    (value, at)
+}
+
+/// Go `launcherPathArg` (remote_native.go): `--flag=PATH` or `--flag PATH`.
+priv fn launcher_path_arg(args: Vec<str>, index: u64, flag: str) -> (str, u64) fails { LauncherError } {
+    let arg = args[index].clone()
+    let prefix = "$flag="
+    if arg.starts_with(prefix) {
+        let value = arg[prefix.len()..].clone()
+        if !value.is_empty() {
+            return (value, index)
+        }
+    } else if index + 1 < args.len() && !args[index + 1].starts_with("-") {
+        return (args[index + 1].clone(), index + 1)
+    }
+    fail launcher_error("$flag requires an absolute path")
+}
+
+priv const PERMISSION_FLAGS: [str; 5] = ["--allow-all", "--yolo", "--allow-all-tools", "--allow-all-paths", "--allow-all-urls"]
+
+priv fn is_permission_flag(arg: str) -> bool {
+    for flag in PERMISSION_FLAGS {
+        if arg == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_any(s: str, chars: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let k: u64 = 0
+        while k < chars.len() {
+            if chars.byte(k) == b {
+                return true
+            }
+            k += 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Go `strings.Cut`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let r = try std.text.split_once(s, sep)
+    match move r {
+        .Ok(pair) => .Some((pair.before.clone(), pair.after.clone())),
+        .Err(_) => .None,
+    }
+}
+
+/// Go `validateRemoteNativeOptions`.
+pub fn validate_remote_native_options(opts: LauncherOptions) fails { LauncherError } {
+    if !opts.create_repo.is_empty() {
+        let valid = match cut(opts.create_repo, "/") {
+            .Some((owner, repo)) => !owner.is_empty() && !repo.is_empty() && !repo.contains("/"),
+            .None => false,
+        }
+        if !opts.remote_native || !opts.no_codespace || !valid || contains_any(opts.create_repo, " \t\r\n") {
+            fail launcher_error("--create-repo requires --remote-native --no-codespace and OWNER/REPO")
+        }
+    }
+    if !opts.remote_native {
+        if !opts.skill_roots.is_empty() || !opts.artifact_dir.is_empty() {
+            fail launcher_error("--skill-root and --artifact-dir require --remote-native")
+        }
+        return
+    }
+    if opts.codespace_names.len() > 1 {
+        fail launcher_error("--remote-native requires exactly one initially selected codespace")
+    }
+    for root in opts.skill_roots {
+        if !root.starts_with("/") || contains_any(root, "\0") {
+            fail launcher_error("--skill-root requires an absolute remote path: ${gh_copilot_codespace.gotext.quote(root)}")
+        }
+    }
+    if !opts.artifact_dir.is_empty() && (!opts.artifact_dir.starts_with("/") || contains_any(opts.artifact_dir, "\0")) {
+        fail launcher_error("--artifact-dir requires an absolute local path: ${gh_copilot_codespace.gotext.quote(opts.artifact_dir)}")
+    }
+    let args = opts.copilot_args
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if is_permission_flag(arg) {
+            i += 1
+            continue
+        }
+        let (name, value, equals) = match cut(arg, "=") {
+            .Some((n, v)) => (n.clone(), v.clone(), true),
+            .None => (arg.clone(), "", false),
+        }
+        if name != "--model" && name != "--reasoning-effort" {
+            fail launcher_error("--remote-native does not support forwarded argument ${gh_copilot_codespace.gotext.quote(arg)}; only --model, --reasoning-effort, --allow-all, --yolo, --allow-all-tools, --allow-all-paths and --allow-all-urls are supported")
+        }
+        if !equals {
+            if i + 1 >= args.len() || args[i + 1].starts_with("-") {
+                fail launcher_error("$name requires a value")
+            }
+            i += 1
+            value = args[i].clone()
+        }
+        if value.is_empty() {
+            fail launcher_error("$name requires a value")
+        }
+        i += 1
+    }
+}
+
+/// Go `launcherCopilotArgs`: forwarded arguments, then `--autopilot` and the interactive prompt.
+pub fn launcher_copilot_args(opts: LauncherOptions) -> Vec<str> {
+    let args = opts.copilot_args.clone()
+    if opts.autopilot {
+        args.push("--autopilot")
+    }
+    if !opts.prompt.is_empty() {
+        args.push("--interactive=${opts.prompt}")
+    }
+    args
+}
+
+/// Go `remoteNativeCopilotArgs`: the startup allowlist keeps custom/MCP tools and a few safe
+/// built-ins, so a missing extension cannot expose host file/search/shell tools as a fallback.
+pub fn remote_native_copilot_args(extra: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--available-tools", "custom:*", "mcp:*", "builtin:task", "builtin:ask_user", "builtin:task_complete", "--no-custom-instructions"]
+    for a in extra {
+        args.push(a.clone())
+    }
+    args
+}
+
+/// Go `uniqueStrings`: non-empty values in first-seen order.
+pub fn unique_strings(values: Vec<str>) -> Vec<str> {
+    let seen: std.Set<str> = std.Set.new()
+    let result: Vec<str> = []
+    for value in values {
+        if value.is_empty() || seen.contains(value) {
+            continue
+        }
+        seen.insert(value.clone())
+        result.push(value.clone())
+    }
+    result
+}
+
+/// Go `validateSelectedOnlySelection`.
+pub fn validate_selected_only_selection(opts: LauncherOptions, selected_count: u64) fails { LauncherError } {
+    if opts.selected_only.resolve(false) && selected_count == 0 {
+        fail launcher_error("--selected-only requires at least one codespace selected at startup")
+    }
+}
+
+/// Go `validateRemoteNativeSelection`.
+pub fn validate_remote_native_selection(opts: LauncherOptions, selected_count: u64) fails { LauncherError } {
+    if opts.remote_native && selected_count != 1 {
+        fail launcher_error("--remote-native requires exactly one initially selected codespace (got $selected_count)")
+    }
+}

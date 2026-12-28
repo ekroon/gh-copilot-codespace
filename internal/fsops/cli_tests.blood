@@ -1,0 +1,161 @@
+namespace gh_copilot_codespace.fsops
+
+// Ports cmd/gh-copilot-codespace/filesystem_test.go (the per-call helper CLI), plus the
+// fsops-facing JSON expectations of internal/daemonproto/filesystem_test.go and
+// internal/ssh/client_grep_encoding_test.go. The Go tests isolate PATH so no `rg`/`fd`/`python3`
+// is found; here empty tool names force the same native fallbacks.
+
+priv fn native_cli(op: str, input: str) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { FsError } {
+    run_cli_with(op, input, mut new_cx(), SearchTools { rg: "", fd: "" })?
+}
+
+priv fn cli_err(op: str, input: str) -> FsError needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    fs_err(try { let _ = native_cli(op, input)?; .Ok(()) } catch { e => .Err(e) })
+}
+
+priv fn cli_grep(input: str) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { FsError, std.json.Bad } {
+    std.json.decode<gh_copilot_codespace.remote.GrepResult>(native_cli("grep", input)?)?
+}
+
+test "cli grep decodes the canonical request options" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            put_in(dir, "case.txt", "before\nNeedle\nafter\n")?
+            put_in(dir, "context.txt", "zero\nbefore\nmatch\nafter\nafter2\ntail\n")?
+            put_in(dir, "lines.txt", "before\nmatch\nafter\n")?
+            let cwd = std.json.encode(dir)
+            // (case, request fields in the canonical `-i`/`-A`/`-B`/`-C`/`-n` wire form, output)
+            let cases: Vec<(str, str, str)> = [
+                ("case insensitive", r#""pattern":"needle","paths":["case.txt"],"-i":true"#, "case.txt:2:Needle\n"),
+                ("asymmetric context", r#""pattern":"match","paths":["context.txt"],"-B":1,"-A":2"#, "context.txt-2-before\ncontext.txt:3:match\ncontext.txt-4-after\ncontext.txt-5-after2\n"),
+                ("shared context", r#""pattern":"match","paths":["context.txt"],"-C":1"#, "context.txt-2-before\ncontext.txt:3:match\ncontext.txt-4-after\n"),
+                ("no line numbers", r#""pattern":"match","paths":["lines.txt"],"-n":false"#, "lines.txt:match\n"),
+            ]
+            for (name, fields, want) in cases {
+                let got = cli_grep("{$fields,\"output_mode\":\"content\",\"cwd\":$cwd}")?
+                assert (name.clone(), got.output) == (name.clone(), want.clone())
+            }
+        }?
+    }
+}
+
+test "cli grep combines type, glob, case, head limit and multiline options" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            for rel in ["one/target.go", "two/target.go", "one/ignored.txt"] {
+                put_in(dir, rel, "ALPHA\nBETA\n")?
+            }
+            let req = gh_copilot_codespace.remote.GrepRequest {
+                pattern: "alpha\\nbeta",
+                paths: ["one", "two"],
+                glob: "target.*",
+                output_mode: gh_copilot_codespace.remote.grep_mode_files_with_matches,
+                file_type: "go",
+                case_insensitive: true,
+                head_limit: .Some(1i64),
+                multiline: true,
+                cwd: dir.clone(),
+            }
+            let got = cli_grep(std.json.encode(req))?
+            assert (got.output, got.truncated) == ("one/target.go\n", true)
+        }?
+    }
+}
+
+test "cli grep skips files beyond the input limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let limit = gh_copilot_codespace.remote.max_grep_input_bytes
+            for multiline in [false, true] {
+                let path = put_in(dir, if multiline { "multi.txt" } else { "single.txt" }, "needle")?
+                truncate_to(path, limit + 1u64)?
+                let req = gh_copilot_codespace.remote.GrepRequest {
+                    pattern: "needle",
+                    path: path.clone(),
+                    output_mode: gh_copilot_codespace.remote.grep_mode_content,
+                    multiline,
+                    cwd: dir.clone(),
+                }
+                let got = cli_grep(std.json.encode(req))?
+                assert (multiline, got.output, got.truncated) == (multiline, "", true)
+                assert (got.skipped_files, got.input_byte_limit) == (.Some(1i64), .Some(limit.to_i64()))
+            }
+        }?
+    }
+}
+
+test "cli runs every operation natively" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let source = std.path.join(dir, "source.txt")
+            assert native_cli("create", std.json.encode(gh_copilot_codespace.daemonproto.CreateFileParams { path: source.clone(), content: "alpha\n" }))? == ""
+
+            let view = std.json.decode<gh_copilot_codespace.remote.ViewResult>(native_cli("view", std.json.encode(gh_copilot_codespace.remote.ViewRequest { path: source.clone() }))?)?
+            assert (view.kind, view.content) == (gh_copilot_codespace.remote.view_kind_file, "1. alpha\n")
+
+            assert native_cli("edit", std.json.encode(gh_copilot_codespace.daemonproto.EditFileParams { path: source.clone(), old_str: "alpha", new_str: "beta" }))? == ""
+
+            let read = std.json.decode<gh_copilot_codespace.daemonproto.ReadFileResult>(native_cli("read", std.json.encode(gh_copilot_codespace.remote.RootedReadRequest { path: source.clone(), root: dir.clone() }))?)?
+            let copy = std.path.join(dir, "copy.txt")
+            assert native_cli("write", std.json.encode(gh_copilot_codespace.remote.RootedWriteRequest { path: copy.clone(), root: dir.clone(), data: read.data, overwrite: false }))? == ""
+            assert read_back(copy)? == "beta\n"
+
+            let glob = std.json.decode<gh_copilot_codespace.remote.GlobResult>(native_cli("glob", std.json.encode(gh_copilot_codespace.remote.GlobRequest { pattern: "*.txt", path: dir.clone(), cwd: dir.clone() }))?)?
+            assert std.text.contains(glob.output, "source.txt") && std.text.contains(glob.output, "copy.txt")
+
+            let patch = std.json.decode<gh_copilot_codespace.remote.ApplyPatchResult>(native_cli("apply_patch", std.json.encode(patch_req(dir, ["*** Add File: patched.txt", "+patched"])))?)?
+            assert patch.files_changed == .Some(1i64)
+            assert read_back(std.path.join(dir, "patched.txt"))? == "patched\n"
+        }?
+    }
+}
+
+test "cli read and write round trip binary bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let content: Vec<u8> = [0x00u8, 0xffu8, 0x78u8]
+            let blob = std.path.join(dir, "blob.bin")
+            put_bytes(blob, content)?
+            let read = std.json.decode<gh_copilot_codespace.daemonproto.ReadFileResult>(native_cli("read", std.json.encode(gh_copilot_codespace.remote.RootedReadRequest { path: blob.clone(), root: dir.clone() }))?)?
+            assert read.data == "AP94"
+            let copy = std.path.join(dir, "copy.bin")
+            native_cli("write", std.json.encode(gh_copilot_codespace.remote.RootedWriteRequest { path: copy.clone(), root: dir.clone(), data: read.data, overwrite: true }))?
+            assert std.sys.Fs.read(copy)? == content
+        }?
+    }
+}
+
+test "cli view result keeps directory fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            put_in(dir, "internal/ssh/client.go", "package ssh\n")?
+            let raw = native_cli("view", std.json.encode(gh_copilot_codespace.remote.ViewRequest { path: dir.clone() }))?
+            let view = std.json.decode<gh_copilot_codespace.remote.ViewResult>(raw)?
+            assert view.kind == gh_copilot_codespace.remote.view_kind_directory
+            assert std.text.contains(view.content, "internal/")
+            assert std.text.contains(raw, "\"kind\":\"directory\"")
+        }?
+    }
+}
+
+test "cli rejects malformed requests and unknown operations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let view = std.json.encode(gh_copilot_codespace.remote.ViewRequest { path: dir.clone() })
+            // (operation, input, expected error prefix)
+            let cases: Vec<(str, str, str)> = [
+                ("view", "", "view: decode request: "),
+                ("view", "{", "view: decode request: "),
+                ("view", "$view $view", "view: decode request: "),
+                ("write", "{\"path\":\"x\",\"root\":\"/\",\"data\":\"!!\",\"overwrite\":false}", "write: decode request: illegal base64 data"),
+                ("chmod", view.clone(), "unknown filesystem operation \"chmod\""),
+            ]
+            for (op, input, want) in cases {
+                let e = cli_err(op, input)
+                assert (op.clone(), input.clone(), std.text.starts_with(e.message, want)) == (op.clone(), input.clone(), true)
+            }
+            // Surrounding whitespace is not a second document.
+            assert std.text.contains(native_cli("view", " \n$view\n ")?, "\"kind\":\"directory\"")
+        }?
+    }
+}

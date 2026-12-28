@@ -1,0 +1,54 @@
+namespace gh_copilot_codespace.ssh
+
+// Test-only constructors and inspectors; production code never builds these.
+
+/// A client whose every process launch is answered, in order, from `replies`; a launch beyond the
+/// script fails with `unexpected command: <argv>`. Pauses are recorded, not slept.
+pub fn Client.scripted(codespace_name: str, replies: Vec<ExecReply>) -> Client {
+    new_client(codespace_name, .Scripted, replies, "")
+}
+
+/// A client that runs "remote" commands in a local `sh` with `HOME=<home>`, standing in for a
+/// Codespace in tests. Local commands (`infocmp`, `gh`, ...) run for real; every launch is
+/// recorded and pauses are not slept.
+pub fn Client.local_shell(codespace_name: str, home: str) -> Client {
+    new_client(codespace_name, .LocalShell, [], home)
+}
+
+/// Every recorded launch of a scripted or local-shell client, in order (live clients record none).
+pub fn Client.exec_calls(c: view Client) -> Vec<ExecCall> {
+    c.state.with_mutex { s => s.calls.clone() }
+}
+
+/// The argv of every recorded launch, in order.
+pub fn Client.exec_argvs(c: view Client) -> Vec<Vec<str>> {
+    c.state.with_mutex { s =>
+        let out: Vec<Vec<str>> = []
+        for call in s.calls {
+            out.push(call.argv.clone())
+        }
+        out
+    }
+}
+
+/// The retry pauses (in milliseconds) a scripted or local-shell client skipped.
+pub fn Client.pauses(c: view Client) -> Vec<u64> {
+    c.state.with_mutex { s => s.pauses.clone() }
+}
+
+/// How many scripted replies have not been consumed yet.
+pub fn Client.remaining_replies(c: view Client) -> u64 {
+    c.state.with_mutex { s => s.replies.len() - s.next_reply }
+}
+
+/// The SSH control socket, or empty when multiplexing is not active.
+pub fn Client.control_socket_path(c: view Client) -> str {
+    let (config_path, _, control_socket) = ssh_state(c)
+    if config_path.is_empty() { "" } else { control_socket }
+}
+
+/// The SSH host alias for this codespace (e.g. `cs.develop-xxx.main`).
+pub fn Client.ssh_host(c: view Client) -> str {
+    let (_, host, _) = ssh_state(c)
+    host
+}

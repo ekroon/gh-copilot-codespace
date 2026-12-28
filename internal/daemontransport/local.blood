@@ -1,0 +1,21 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/local.go.
+
+/// Runs `<binary_path> daemon` on this machine. Used by integration tests against a locally built
+/// helper; deploy returns `binary_path` unchanged and recovery is a no-op.
+pub layer Transport.Local(binary_path: str): Transport needs { std.sys.Process } {
+    fn name() -> str { "local" }
+
+    fn deploy() -> str fails { TransportError } {
+        binary_path.clone()
+    }
+
+    fn spawn(remote_path: str) -> Stream fails { TransportError } {
+        spawn_daemon("local", [remote_path.clone(), "daemon"])?
+    }
+
+    fn recover() fails { TransportError } {}
+
+    fn close() {}
+}

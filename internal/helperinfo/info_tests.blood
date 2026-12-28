@@ -1,0 +1,79 @@
+namespace gh_copilot_codespace.helperinfo
+
+priv fn compatible(v: str) -> Info {
+    Info {
+        schema_version: schema_version,
+        version: v.clone(),
+        daemon_protocol: daemon_protocol_version,
+        filesystem_protocol: filesystem_protocol_version,
+        capabilities: [capability_daemon, capability_filesystem],
+    }
+}
+
+priv fn validation_error(info: Info) -> str {
+    try {
+        validate(info)?
+        ""
+    } catch {
+        e => e.message,
+    }
+}
+
+priv fn release_tag_or_error(v: str) -> str {
+    try { release_tag_for(v)? } catch { e => "error: ${e.message}" }
+}
+
+test "validate requires the current filesystem capability" {
+    assert validation_error(compatible("test")) == ""
+    let info = compatible("test")
+    info.capabilities = [capability_daemon]
+    assert validation_error(info) == "helper is missing required filesystem capability"
+}
+
+test "validate rejects incompatible layouts and protocols" {
+    let schema = compatible("test")
+    schema.schema_version = 0
+    assert validation_error(schema) == "helper info schema version 0 is incompatible (want 1)"
+    assert validation_error(compatible("")) == "helper version is empty"
+    let daemon = compatible("test")
+    daemon.daemon_protocol = "1"
+    assert validation_error(daemon) == "helper daemon protocol \"1\" is incompatible (want \"2\")"
+    let filesystem = compatible("test")
+    filesystem.filesystem_protocol = "0"
+    assert validation_error(filesystem) == "helper filesystem protocol \"0\" is incompatible (want \"1\")"
+}
+
+test "helper daemon protocol matches the daemon handshake" {
+    assert daemon_protocol_version == gh_copilot_codespace.daemonproto.protocol_version
+}
+
+test "release tag requires an exact build identity" {
+    assert release_tag_or_error("dev-1234567890ab") == "dev-1234567"
+    assert release_tag_or_error("dev-1234567890ab-modified") == "error: helper build has no exact release tag"
+    assert release_tag_or_error("devel") == "error: helper build has no exact release tag"
+    assert release_tag_or_error("dev-12345") == "error: helper build has no exact release tag"
+    assert release_tag_or_error("v1.4.0") == "v1.4.0"
+}
+
+test "release tag maps a Go pseudo-version to its dev release" {
+    assert release_tag_or_error("v0.0.0-20260810143503-3010c1869036") == "dev-3010c18"
+    assert release_tag_or_error("v0.0.0-20260810143503-3010C1869036") == "dev-3010c18"
+}
+
+test "info round-trips through the helper-info wire names" {
+    let info = compatible("v1.2.3")
+    let wire = std.json.encode(info)
+    assert wire == "{\"schemaVersion\":1,\"version\":\"v1.2.3\",\"daemonProtocol\":\"2\",\"filesystemProtocol\":\"1\",\"capabilities\":[\"daemon\",\"filesystem\"]}"
+    assert parse(wire)? == info
+}
+
+test "parse reports undecodable and incompatible documents" {
+    let bad = try { parse("not json")? ; "" } catch { e => e.message }
+    assert bad.starts_with("decode helper info: ")
+    let missing = try { parse("{\"version\":\"x\"}")? ; "" } catch { e => e.message }
+    assert missing == "helper info schema version 0 is incompatible (want 1)"
+}
+
+test "current info describes a compatible build" {
+    validate(current())?
+}

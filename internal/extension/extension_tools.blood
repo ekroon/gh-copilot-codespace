@@ -1,0 +1,303 @@
+namespace gh_copilot_codespace.extension
+
+// Installs the stable user-scoped Copilot extension and writes the per-session manifest it reads.
+// The extension carries no session data: each Copilot process finds its manifest through
+// `COPILOT_CODESPACE_EXTENSION_MANIFEST` and must present the matching token, so unrelated Copilot
+// sessions get no tools from it.
+
+/// Environment variable carrying the per-session token the extension checks against its manifest.
+pub const EXTENSION_TOKEN_ENV: str = "COPILOT_CODESPACE_EXTENSION_TOKEN"
+/// Environment variable carrying the per-session manifest path.
+pub const EXTENSION_MANIFEST_ENV: str = "COPILOT_CODESPACE_EXTENSION_MANIFEST"
+/// Legacy mode variable. Launches no longer set it; the extension host always runs in one mode.
+pub const EXTENSION_MODE_ENV: str = "COPILOT_CODESPACE_EXTENSION_MODE"
+/// Marks a `--remote-native` launch for the extension and extension host.
+pub const REMOTE_NATIVE_ENV: str = "COPILOT_CODESPACE_REMOTE_NATIVE"
+/// Extension-host environment entry with the connected Codespaces as Go registry JSON.
+pub const REGISTRY_ENV: str = "CODESPACE_REGISTRY"
+/// Extension-host environment entry with the caller's local checkout.
+pub const LOCAL_WORKDIR_ENV: str = "CODESPACE_LOCAL_WORKDIR"
+/// Extension-host environment entry with the lifecycle configuration JSON.
+pub const LIFECYCLE_CONFIG_ENV: str = "CODESPACE_LIFECYCLE_CONFIG"
+/// Directory name of the stable extension under the Copilot extensions root.
+pub const USER_EXTENSION_NAME: str = "copilot-codespace"
+/// Name prefix of the per-session extensions older releases generated.
+pub const LEGACY_GENERATED_USER_EXTENSION_PREFIX: str = "copilot-codespace-"
+/// Directory below the runtime base that holds session manifests.
+pub const EXTENSION_RUNTIME_DIR_NAME: str = "gh-copilot-codespace/extension-sessions"
+/// File name prefix of session manifests.
+pub const EXTENSION_SESSION_MANIFEST_PREFIX: str = "extension-session-"
+
+/// Age after which session manifests and legacy generated extensions are removed (24 hours).
+priv const STALE_AGE_NS: i64 = 86400000000000
+
+/// Why preparing the extension, its manifest or a private Copilot profile failed.
+@derive(std.Eq, std.Show)
+pub struct ExtensionError {
+    pub message: str
+}
+
+/// What Copilot needs to load the extension for one session. `prepare_launch` leaves
+/// `local_workdir` and `artifact_dir` empty; remote-native launches fill them in.
+pub struct ExtensionLaunch {
+    pub token: str,
+    pub manifest_path: str,
+    /// Environment the extension host starts with (also written to the manifest).
+    pub host_env: std.Map<str, str>,
+    /// Variables to add to the Copilot process: the token and the manifest path.
+    pub process_env: std.Map<str, str>,
+    pub local_workdir: str,
+    pub artifact_dir: str,
+}
+
+/// What the extension host is started with, already encoded by the launcher.
+pub struct HostConfig {
+    /// The Go-encoded `[]registryEntry`: `null` when no Codespace is connected.
+    pub registry_json: str,
+    /// The local working directory, empty when unset.
+    pub local_workdir: str,
+    /// The lifecycle configuration JSON, empty when there is none.
+    pub lifecycle_json: str,
+}
+
+/// Installs the user-scoped extension, then writes a fresh session manifest for `self_binary`.
+pub fn prepare_launch(self_binary: str, config: HostConfig) -> ExtensionLaunch needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ExtensionError } {
+    install_user_extension()?
+    let token = session_token()
+    let env = host_env(config)
+    let manifest_path = write_session_manifest(self_binary, env, token)?
+    let process_env: std.Map<str, str> = std.Map.new()
+    process_env.insert(EXTENSION_TOKEN_ENV.clone(), token.clone())
+    process_env.insert(EXTENSION_MANIFEST_ENV.clone(), manifest_path.clone())
+    ExtensionLaunch {
+        token: move token,
+        manifest_path: move manifest_path,
+        host_env: move env,
+        process_env: move process_env,
+        local_workdir: "",
+        artifact_dir: "",
+    }
+}
+
+/// A fresh session token: 16 lowercase hex digits from the system RNG, or the process id when no
+/// randomness is available.
+pub fn session_token() -> str needs { std.sys.Random, std.sys.Process } {
+    let bytes = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        std.os.Errno { .. } => return "${std.sys.Process.pid()}",
+    }
+    std.text.to_hex(bytes)
+}
+
+/// The extension host's environment: the registry JSON always, the local workdir and lifecycle
+/// configuration only when set.
+pub fn host_env(config: HostConfig) -> std.Map<str, str> {
+    let env: std.Map<str, str> = std.Map.new()
+    env.insert(REGISTRY_ENV.clone(), config.registry_json.clone())
+    if !config.local_workdir.is_empty() {
+        env.insert(LOCAL_WORKDIR_ENV.clone(), config.local_workdir.clone())
+    }
+    if !config.lifecycle_json.is_empty() {
+        env.insert(LIFECYCLE_CONFIG_ENV.clone(), config.lifecycle_json.clone())
+    }
+    env
+}
+
+/// Writes `extension-session-<token>.json` under [[runtime_dir]] (directory `0700`, file `0600`,
+/// never overwritten) after removing manifests older than 24 hours, and returns its path.
+pub fn write_session_manifest(self_binary: str, env: std.Map<str, str>, token: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ExtensionError } {
+    let dir = runtime_dir()?
+    try {
+        gh_copilot_codespace.goos.make_dir_all_mode(dir, 0o700)?
+    } catch {
+        e => fail ExtensionError { message: "creating extension manifest dir: $e" },
+    }
+    try {
+        gh_copilot_codespace.goos.chmod(dir, 0o700)?
+    } catch {
+        e => fail ExtensionError { message: "securing extension manifest dir: $e" },
+    }
+    cleanup_stale_session_manifests(dir, std.sys.Clock.wall())?
+    let path = std.path.normalize(std.path.join(dir, "$EXTENSION_SESSION_MANIFEST_PREFIX$token.json"))
+    let data = go_indent("{\"selfBinary\":${go_quote(self_binary)},\"env\":${go_string_map(env)},\"token\":${go_quote(token)}}")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600)?
+    } catch {
+        e => fail ExtensionError { message: "writing extension manifest: $e" },
+    }
+    let written = try std.sys.Fs.write_all(fd, data)
+    if written is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail ExtensionError { message: "writing extension manifest: $e${remove_partial_manifest(path)}" }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if closed is .Err(e) {
+        fail ExtensionError { message: "closing extension manifest: $e${remove_partial_manifest(path)}" }
+    }
+    path
+}
+
+/// Removes a manifest whose write failed. Returns the empty string, or why the partial file is
+/// left behind as a suffix for the reported write failure.
+priv fn remove_partial_manifest(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        e => "; removing partial manifest: $e",
+    }
+}
+
+/// Where session manifests live: `$XDG_RUNTIME_DIR`, else the user cache directory, joined with
+/// `gh-copilot-codespace/extension-sessions`.
+pub fn runtime_dir() -> str needs { std.sys.Env } fails { ExtensionError } {
+    let base = env_value("XDG_RUNTIME_DIR")
+    if base.is_empty() {
+        base = try {
+            user_cache_dir()?
+        } catch {
+            e => fail ExtensionError { message: "getting user cache dir: ${e.message}" },
+        }
+    }
+    std.path.normalize(std.path.join(base, EXTENSION_RUNTIME_DIR_NAME))
+}
+
+/// Removes the session manifests in `dir` last modified 24 hours or more before `now`. Other
+/// entries and directories stay.
+pub fn cleanup_stale_session_manifests(dir: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { ExtensionError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail ExtensionError { message: "reading extension manifest dir: $e" },
+    }
+    for entry in entries {
+        if entry.kind is .Dir || !entry.name.starts_with(EXTENSION_SESSION_MANIFEST_PREFIX) {
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        let info = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail ExtensionError { message: "stat extension manifest ${go_quote(entry.name)}: $e" },
+        }
+        if now.ns - info.modified.ns < STALE_AGE_NS {
+            continue
+        }
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            e => fail ExtensionError { message: "removing stale extension manifest ${go_quote(entry.name)}: $e" },
+        }
+    }
+}
+
+/// Installs the stable extension under `$HOME/.copilot/extensions` after removing per-session
+/// extensions that older releases generated there more than 24 hours ago.
+pub fn install_user_extension() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ExtensionError } {
+    let home = try {
+        user_home_dir()?
+    } catch {
+        e => fail ExtensionError { message: "getting home dir: ${e.message}" },
+    }
+    let root = std.path.normalize(std.path.join(home, ".copilot/extensions"))
+    cleanup_legacy_generated_user_extensions(root, std.sys.Clock.wall())?
+    install_extension_at_root(root)?
+}
+
+/// Writes `<root>/copilot-codespace/extension.mjs` (directories `0755`, file `0644`).
+pub fn install_extension_at_root(root: str) needs { std.sys.Fs } fails { ExtensionError } {
+    let ext_dir = std.path.normalize(std.path.join(root, USER_EXTENSION_NAME))
+    try {
+        gh_copilot_codespace.goos.make_dir_all_mode(ext_dir, 0o755)?
+    } catch {
+        e => fail ExtensionError { message: "creating user extension dir: $e" },
+    }
+    try {
+        write_file_mode(std.path.join(ext_dir, "extension.mjs"), extension_source(), 0o644)?
+    } catch {
+        e => fail ExtensionError { message: "$e" },
+    }
+}
+
+/// Removes `copilot-codespace-*` entries in `root` last modified 24 hours or more before `now`.
+/// A missing `root` is fine.
+pub fn cleanup_legacy_generated_user_extensions(root: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { ExtensionError } {
+    let listed = try std.sys.Fs.list(root)
+    let entries = match move listed {
+        .Ok(entries) => entries,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return
+            }
+            fail ExtensionError { message: "reading user extension dir: $e" }
+        },
+    }
+    for entry in entries {
+        if !entry.name.starts_with(LEGACY_GENERATED_USER_EXTENSION_PREFIX) {
+            continue
+        }
+        let path = std.path.join(root, entry.name)
+        let info = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail ExtensionError { message: "stat generated user extension ${go_quote(entry.name)}: $e" },
+        }
+        if now.ns - info.modified.ns < STALE_AGE_NS {
+            continue
+        }
+        try {
+            std.sys.Fs.remove_tree(path)?
+        } catch {
+            e => fail ExtensionError { message: "removing stale generated user extension ${go_quote(entry.name)}: $e" },
+        }
+    }
+}
+
+/// Go's `os.UserHomeDir` on Unix.
+priv fn user_home_dir() -> str needs { std.sys.Env } fails { ExtensionError } {
+    let home = env_value("HOME")
+    if home.is_empty() {
+        fail ExtensionError { message: "$$HOME is not defined" }
+    }
+    home
+}
+
+/// Go's `os.UserCacheDir` on macOS and other Unix systems.
+priv fn user_cache_dir() -> str needs { std.sys.Env } fails { ExtensionError } {
+    if std.os.target() is .MacOs {
+        let home = env_value("HOME")
+        if home.is_empty() {
+            fail ExtensionError { message: "$$HOME is not defined" }
+        }
+        return "$home/Library/Caches"
+    }
+    let dir = env_value("XDG_CACHE_HOME")
+    if dir.is_empty() {
+        let home = env_value("HOME")
+        if home.is_empty() {
+            fail ExtensionError { message: "neither $$XDG_CACHE_HOME nor $$HOME are defined" }
+        }
+        return "$home/.cache"
+    }
+    if !std.path.is_abs(dir) {
+        fail ExtensionError { message: "path in $$XDG_CACHE_HOME is relative" }
+    }
+    dir
+}
+
+/// The variable's value, or empty when it is unset (Go's `os.Getenv`).
+priv fn env_value(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+/// Go's `os.WriteFile(path, data, mode)`: truncates an existing file and keeps its mode.
+priv fn write_file_mode(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, mode)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    if written is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+}

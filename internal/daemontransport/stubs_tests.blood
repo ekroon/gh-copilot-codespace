@@ -1,0 +1,31 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/stubs_test.go.
+
+test "devcontainer transport is not implemented" {
+    provide { std.sys.Host, Transport.DevContainer("container-one") } {
+        assert Transport.name() == "devcontainer"
+        verify_not_implemented()
+    }
+}
+
+test "wsl transport is not implemented" {
+    provide { std.sys.Host, Transport.Wsl("Ubuntu") } {
+        assert Transport.name() == "wsl"
+        verify_not_implemented()
+    }
+}
+
+priv fn verify_not_implemented() needs { Transport, std.sys.Process } {
+    let deployed = try { Transport.deploy()? } catch { TransportError { message } => message.clone() }
+    assert deployed == not_implemented
+    let spawned = try {
+        let stream = Transport.spawn("/remote/bin")?
+        stream.close()
+        ""
+    } catch {
+        TransportError { message } => message.clone(),
+    }
+    assert spawned == not_implemented
+    Transport.close()
+}

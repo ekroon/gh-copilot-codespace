@@ -1,0 +1,108 @@
+namespace gh_copilot_codespace
+
+// Go: cmd/gh-copilot-codespace/main.go `main`. One binary serves the launcher (default), the
+// extension host, native status, and the helper subcommands deployed to each Codespace.
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        std.sys.FsSys,
+        std.tasks.PoolTasks,
+        gh_copilot_codespace.daemon.FsVerbs.Live,
+        gh_copilot_codespace.daemon.ExecReplace.Live,
+        gh_copilot_codespace.gh.Gh.Live,
+        gh_copilot_codespace.launcher.Gum.Live,
+        gh_copilot_codespace.launcher.Browser.Live,
+        gh_copilot_codespace.launcher.ClientFactory.Live,
+    } {
+        // Extension-host workers read the environment; the binary never changes it, so one
+        // immutable snapshot serves them instead of the process-global `getenv`.
+        provide { std.sys.Env.Snapshot } {
+            run(std.os.args())
+        }
+    }
+}
+
+/// Dispatches on the first argument and returns the process exit code.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.tasks.Tasks,
+    std.os.Libc,
+    gh_copilot_codespace.daemon.FsVerbs,
+    gh_copilot_codespace.daemon.ExecReplace,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.launcher.Gum,
+    gh_copilot_codespace.launcher.Browser,
+    gh_copilot_codespace.launcher.ClientFactory,
+} {
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    let rest = if args.is_empty() { Vec.new<str>() } else { args.slice(1u64, args.len()) }
+    match command {
+        "--help" | "-h" => {
+            gh_copilot_codespace.launcher.print_usage()
+            0
+        },
+        "exec" => gh_copilot_codespace.daemon.run_exec(rest),
+        "filesystem" => run_filesystem(rest),
+        "helper-info" => run_helper_info(rest),
+        "native-status" => gh_copilot_codespace.exthost.run_native_status(rest),
+        "extension-host" => gh_copilot_codespace.exthost.run_extension_host(),
+        "daemon" => gh_copilot_codespace.daemon.run_daemon(),
+        _ => gh_copilot_codespace.launcher.run_launcher(args),
+    }
+}
+
+/// Go `runFilesystemOperation`: one JSON request on stdin, one JSON response line on stdout.
+priv fn run_filesystem(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("filesystem: exactly one operation is required")
+        return 1
+    }
+    let outcome = try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let response = gh_copilot_codespace.fsops.run_cli(args[0], input)?
+        if !response.is_empty() {
+            std.sys.Stdio.write_out("$response\n")?
+        }
+        ""
+    } catch {
+        gh_copilot_codespace.fsops.FsError { message, .. } => message.clone(),
+        std.sys.IoError { kind, path } => "${args[0]}: ${gh_copilot_codespace.gotext.path_error(kind, path)}",
+        std.Malformed { .. } => "${args[0]}: decode request: invalid UTF-8",
+    }
+    if outcome.is_empty() {
+        return 0
+    }
+    std.sys.Stdio.eprintln("filesystem: $outcome")
+    1
+}
+
+/// Go `helper-info`: the helper's capabilities as one JSON line.
+priv fn run_helper_info(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if !args.is_empty() {
+        std.sys.Stdio.eprintln("helper-info: no arguments are accepted")
+        return 1
+    }
+    let written = try {
+        std.sys.Stdio.write_out("${std.json.encode(gh_copilot_codespace.helperinfo.current())}\n")?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => gh_copilot_codespace.gotext.path_error(kind, path),
+    }
+    if written.is_empty() {
+        return 0
+    }
+    std.sys.Stdio.eprintln("helper-info: $written")
+    1
+}
+

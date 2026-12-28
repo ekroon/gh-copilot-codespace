@@ -1,0 +1,155 @@
+namespace gh_copilot_codespace.provisioner
+
+// Ports internal/provisioner/config_test.go against an in-memory filesystem.
+
+priv const config_path: str = "/config/provisioners.json"
+
+priv fn load_from_text(text: str) -> Result<Vec<Provisioner>, ProvisionError> {
+    provide { std.sys.MemFs() } {
+        try {
+            std.sys.Fs.make_dir_all("/config")?
+            std.sys.Fs.write_atomic(config_path, text)?
+            .Ok(load_config_from(config_path)?)
+        } catch {
+            ProvisionError { message } => .Err(ProvisionError { message }),
+            _ => .Err(ProvisionError { message: "fs setup failed" }),
+        }
+    }
+}
+
+priv fn load_settings_text(text: str) -> Result<Config, ProvisionError> {
+    provide { std.sys.MemFs() } {
+        try {
+            std.sys.Fs.make_dir_all("/config")?
+            std.sys.Fs.write_atomic(config_path, text)?
+            .Ok(load_settings_from(config_path)?)
+        } catch {
+            ProvisionError { message } => .Err(ProvisionError { message }),
+            _ => .Err(ProvisionError { message: "fs setup failed" }),
+        }
+    }
+}
+
+test "load config parses valid JSON" {
+    let text = r#"{
+        "builtins": {
+            "terminfo": true
+        },
+        "provisioners": [
+            {"name": "test-prov", "bash": "echo hello"},
+            {"name": "matched", "bash": "echo matched", "match": {"terminal": "xterm-ghostty"}}
+        ]
+    }"#
+    let .Ok(provisioners) = load_from_text(text) else {
+        assert false
+        return
+    }
+    assert provisioners.len() == 2
+    assert provisioners[0].name() == "test-prov"
+    assert provisioners[1] == Provisioner.Config { entry: ConfigEntry { name: "matched", bash: "echo matched", match_condition: .Some(MatchCondition { terminal: "xterm-ghostty" }) } }
+}
+
+test "load settings parses builtin toggles" {
+    let text = r#"{
+        "builtins": {
+            "terminfo": false,
+            "git-fetch": true
+        },
+        "provisioners": [
+            {"name": "test-prov", "bash": "echo hello"}
+        ]
+    }"#
+    let .Ok(config) = load_settings_text(text) else {
+        assert false
+        return
+    }
+    assert config.builtins.get("terminfo")? == false
+    assert config.builtins.get("git-fetch")? == true
+    assert config.provisioners.len() == 1
+    assert builtin_provisioners(config.builtins) == [Provisioner.GitFetch {}]
+}
+
+test "builtin provisioners default to enabled" {
+    assert builtin_provisioners(Map.new()) == [Provisioner.Terminfo, Provisioner.GitFetch {}]
+}
+
+test "load config treats a missing file as empty" {
+    let got = provide { std.sys.MemFs() } { load_config_from("/nonexistent/path.json") ?? [bash("sentinel", "")] }
+    assert got.is_empty()
+}
+
+test "load config matches on terminal" {
+    let .Ok(provisioners) = load_from_text(r#"{"provisioners": [{"name": "ghostty", "bash": "echo hi", "match": {"terminal": "xterm-ghostty"}}]}"#) else {
+        assert false
+        return
+    }
+    assert provisioners.len() == 1
+    assert provisioners[0].should_run(RunContext { terminal: "xterm-ghostty" })
+    assert !provisioners[0].should_run(RunContext { terminal: "xterm-256color" })
+}
+
+test "load config terminal match uses the detected ghostty name" {
+    let .Ok(provisioners) = load_from_text(r#"{"provisioners": [{"name": "ghostty", "bash": "echo hi", "match": {"terminal": "xterm-ghostty"}}]}"#) else {
+        assert false
+        return
+    }
+    let term = provide { std.sys.Env.Fixed(ghostty_env()?) } { detected_terminal(std.sys.Env.var("TERM") ?? "") }
+    assert provisioners[0].should_run(RunContext { terminal: term })
+}
+
+test "load config matches on repository" {
+    let .Ok(provisioners) = load_from_text(r#"{"provisioners": [{"name": "github-only", "bash": "echo hi", "match": {"repository": "github/github"}}]}"#) else {
+        assert false
+        return
+    }
+    assert provisioners[0].should_run(RunContext { repository: "github/github" })
+    assert !provisioners[0].should_run(RunContext { repository: "other/repo" })
+}
+
+test "load config without match always runs" {
+    let .Ok(provisioners) = load_from_text(r#"{"provisioners": [{"name": "always", "bash": "echo hi"}]}"#) else {
+        assert false
+        return
+    }
+    assert provisioners[0].should_run(RunContext { terminal: "anything", repository: "any/repo" })
+}
+
+test "load config rejects invalid JSON" {
+    let got = load_from_text("not json")
+    let .Err(e) = got else {
+        assert false
+        return
+    }
+    assert e.message.starts_with("parsing provisioner config: ")
+}
+
+test "default config path honours XDG_CONFIG_HOME then HOME" {
+    let xdg = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?) } { default_config_path() }
+    assert xdg == "/xdg/copilot-codespace/provisioners.json"
+    let home = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?) } { default_config_path() }
+    assert home == "/home/me/.config/copilot-codespace/provisioners.json"
+}
+
+test "load_provisioners puts enabled built-ins before the user's provisioners" {
+    let config = Config { builtins: Map.new(), provisioners: [ConfigEntry { name: "dotfiles", bash: "make" }] }
+    config.builtins.insert("terminfo", false)
+    provide { std.sys.Stdio.Capture } {
+        let names: Vec<str> = []
+        for p in load_provisioners_from_settings(.Ok(config)) {
+            names.push(p.name())
+        }
+        assert names == ["git-fetch", "dotfiles"]
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "an unreadable provisioner config warns and keeps every built-in" {
+    provide { std.sys.Stdio.Capture } {
+        let names: Vec<str> = []
+        for p in load_provisioners_from_settings(.Err(ProvisionError { message: "bad json" })) {
+            names.push(p.name())
+        }
+        assert names == ["terminfo", "git-fetch"]
+        assert std.sys.Stdio.Capture.stderr_text()? == "Warning: could not load provisioner config: bad json\n"
+    }
+}

@@ -1,0 +1,459 @@
+namespace gh_copilot_codespace.daemonclient
+
+// One request on one generation. Go: executor.go call, callOnWithOptions, cancelRequest,
+// preflightConnection, probeConnection, processResponse and RunBashIfConnected.
+
+@derive(Copy)
+priv struct CallOptions {
+    /// Probe the generation when the call stays silent (Go: monitorLiveness).
+    monitor: bool,
+    /// Tell the daemon about a cancellation (Go: sendCancel).
+    send_cancel: bool,
+    /// Reconnect after losing the generation (Go: recoverLoss).
+    recover: bool,
+    /// Absolute deadline in Clock nanoseconds, 0 for none (Go: a context deadline).
+    deadline_ns: u64,
+}
+
+/// The outcome of one call: the raw result JSON or why there is none.
+priv enum Reply {
+    Done { result: str },
+    Failed { error: CallError },
+}
+
+/// What a waiting caller sees on its slot.
+priv enum Observed {
+    Reply { frame: gh_copilot_codespace.daemonproto.Frame },
+    /// The generation died and settled; the slot is gone.
+    Gone { cause: str, sent: bool },
+    /// The generation died and still needs closing.
+    Dying,
+    Waiting,
+}
+
+/// What a cancelled call must still do about its request.
+@derive(Copy)
+priv enum CancelStep {
+    /// The generation is dead or the slot is already gone.
+    Done,
+    /// The request never reached the stream and was withdrawn.
+    Withdrawn,
+    /// Part of the request reached the stream; the generation cannot be trusted any more.
+    Partial { written: u64 },
+    /// Someone is writing the request right now.
+    Busy,
+    /// The request reached the daemon.
+    Complete,
+}
+
+/// Issues `verb` on a live generation, probing an idle one first. `deadline_ns` (absolute, 0 for
+/// none) plays the role of a context deadline. Go: call.
+priv fn call(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, verb: str, params: str, deadline_ns: u64) -> Reply needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    if std.tasks.scope_cancelled() {
+        return Reply.Failed { error: CallError.Canceled }
+    }
+    let obtained = connection_for(h)
+    let .Ready { gen } = obtained else { return Reply.Failed { error: not_obtained(h, obtained) } }
+    let target = gen
+    if verb != gh_copilot_codespace.daemonproto.verb_ping {
+        let checked = preflight(h, gen, deadline_ns)
+        match checked {
+            Preflight.Ready { gen: next } => target = next,
+            Preflight.Failed { error } => return Reply.Failed { error: error },
+        }
+    }
+    call_on(h, target, verb, params, CallOptions {
+        monitor: verb != gh_copilot_codespace.daemonproto.verb_ping,
+        send_cancel: true,
+        recover: true,
+        deadline_ns: deadline_ns,
+    })
+}
+
+priv enum Preflight {
+    Ready { gen: u64 },
+    Failed { error: CallError },
+}
+
+/// Probes a generation that has been idle too long before trusting it with a request, replacing
+/// it when the probe fails. Go: preflightConnection.
+priv fn preflight(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, deadline_ns: u64) -> Preflight needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let now = std.sys.Clock.now()
+    let (idle_probe, activity) = h.with_mutex { s => (s.timeouts.idle_probe_after_ns, match gen_index(s, gen) { .Some(i) => s.gens[i].activity_ns, .None => now }) }
+    if idle_probe < 0 || (now - std.num.min(activity, now)) < idle_probe.to_u64() {
+        return Preflight.Ready { gen: gen }
+    }
+    let probed = probe(h, gen, deadline_ns)
+    match probed {
+        Reply.Done { .. } => return Preflight.Ready { gen: gen },
+        Reply.Failed { error } => {
+            if std.tasks.scope_cancelled() {
+                return Preflight.Failed { error: CallError.Canceled }
+            }
+            if deadline_ns != 0u64 && std.sys.Clock.now() >= deadline_ns {
+                return Preflight.Failed { error: CallError.Deadline }
+            }
+            fail_generation(h, gen, "daemonclient: daemon preflight probe failed: ${call_error_text(error)}")
+        },
+    }
+    match obtain(h, gen) {
+        Obtained.Ready { gen: next } => Preflight.Ready { gen: next },
+        Obtained.Closed => Preflight.Failed { error: preflight_lost(h, gen, err_closed) },
+        Obtained.Canceled => Preflight.Failed { error: preflight_lost(h, gen, "context canceled") },
+        Obtained.Failed { message } => Preflight.Failed { error: preflight_lost(h, gen, message) },
+    }
+}
+
+priv fn preflight_lost(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, reconnect_error: str) -> CallError {
+    let cause = h.with_mutex { s => gen_cause(s, gen) }
+    CallError.NotSent { lost: gh_copilot_codespace.remote.ConnectionLost {
+        cause: cause,
+        reconnected: false,
+        reconnect_error: reconnect_error.clone(),
+        outcome_unknown: false,
+        old_generation: gen,
+        new_generation: 0u64,
+    } }
+}
+
+/// Pings generation `gen` within the probe timeout. A failed ping still counts as alive when the
+/// stream made read progress meanwhile (a large response is streaming). The caller's deadline
+/// (`outer_deadline_ns`, 0 for none) also bounds the probe. Go: probeConnection.
+priv fn probe(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, outer_deadline_ns: u64) -> Reply needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let (timeout, progress) = h.with_mutex { s => (s.timeouts.probe_timeout_ns, read_progress(s, gen)) }
+    let wait = if timeout <= 0 { 5000000000u64 } else { timeout.to_u64() }
+    let deadline = std.sys.Clock.now() + wait
+    if outer_deadline_ns != 0u64 && outer_deadline_ns < deadline {
+        deadline = outer_deadline_ns
+    }
+    let reply = call_on(h, gen, gh_copilot_codespace.daemonproto.verb_ping, "{}", CallOptions {
+        monitor: false,
+        send_cancel: false,
+        recover: false,
+        deadline_ns: deadline,
+    })
+    match reply {
+        Reply.Failed { error } => {
+            let progressed = h.with_mutex { s => !gen_dead(s, gen) && read_progress(s, gen) != progress }
+            let outer_ok = outer_deadline_ns == 0u64 || std.sys.Clock.now() < outer_deadline_ns
+            if !std.tasks.scope_cancelled() && outer_ok && progressed {
+                return Reply.Done { result: "" }
+            }
+            Reply.Failed { error: error }
+        },
+        Reply.Done { result } => {
+            let pong = try {
+                std.json.decode<gh_copilot_codespace.daemonproto.PingResult>(result)?.pong
+            } catch {
+                bad => return Reply.Failed { error: CallError.Local { message: "decode ping result: ${bad.format()}" } },
+            }
+            if !pong {
+                return Reply.Failed { error: CallError.Local { message: "daemon returned an invalid ping response" } }
+            }
+            Reply.Done { result: result.clone() }
+        },
+    }
+}
+
+priv fn read_progress(s: ClientState, gen: u64) -> u64 {
+    match gen_index(s, gen) {
+        .Some(i) => s.gens[i].read_bytes,
+        .None => 0u64,
+    }
+}
+
+/// Issues one request on generation `gen`. Every response, cancellation and failure stays pinned
+/// to that generation, and a request is never replayed. Go: callOnWithOptions.
+priv fn call_on(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, verb: str, params: str, opts: CallOptions) -> Reply needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let id = h.with_mutex { mut s => {
+        s.next_id = s.next_id + 1u64
+        s.next_id
+    } }
+    let line = try {
+        gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.request(id, verb, params, "")?)
+    } catch {
+        gh_copilot_codespace.daemonproto.ProtocolError.InvalidParams => return Reply.Failed { error: CallError.Local { message: "daemonclient: encode $verb request: params must be a JSON object" } },
+        gh_copilot_codespace.daemonproto.ProtocolError.InvalidResult => return Reply.Failed { error: CallError.Local { message: "daemonclient: encode $verb request: invalid result" } },
+    }
+    let probe_after = h.with_mutex { mut s => {
+        enqueue(mut s, gen, id, verb, line, false)
+        s.timeouts.in_flight_probe_after_ns
+    } }
+    let monitored = opts.monitor && probe_after >= 0
+    let probe_every = if probe_after < 0 { 0u64 } else { probe_after.to_u64() }
+    let probe_at = std.sys.Clock.now() + probe_every
+    loop {
+        let seen = h.with_mutex { mut s => observe(mut s, gen, id) }
+        match move seen {
+            Observed.Reply { frame } => return process_response(frame),
+            Observed.Gone { cause, sent } => return lost_reply(h, gen, cause, sent, opts.recover),
+            Observed.Dying => {
+                if !finalize_if_possible(h, gen) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+                }
+                continue
+            },
+            Observed.Waiting => {},
+        }
+        if std.tasks.scope_cancelled() {
+            {
+                defer { cancel_request(h, gen, id, opts.send_cancel, "context canceled") }
+            }
+            return Reply.Failed { error: CallError.Canceled }
+        }
+        let now = std.sys.Clock.now()
+        if opts.deadline_ns != 0u64 && now >= opts.deadline_ns {
+            cancel_request(h, gen, id, opts.send_cancel, "context deadline exceeded")
+            return Reply.Failed { error: CallError.Deadline }
+        }
+        if monitored && now >= probe_at {
+            let probed = probe(h, gen, opts.deadline_ns)
+            match probed {
+                Reply.Done { .. } => probe_at = std.sys.Clock.now() + probe_every,
+                Reply.Failed { error } => {
+                    let ready = h.with_mutex { mut s => take_reply(mut s, id) }
+                    match move ready {
+                        .Some(frame) => return process_response(frame),
+                        .None => {},
+                    }
+                    if std.tasks.scope_cancelled() {
+                        {
+                            defer { cancel_request(h, gen, id, opts.send_cancel, "context canceled") }
+                        }
+                        return Reply.Failed { error: CallError.Canceled }
+                    }
+                    if opts.deadline_ns != 0u64 && std.sys.Clock.now() >= opts.deadline_ns {
+                        cancel_request(h, gen, id, opts.send_cancel, "context deadline exceeded")
+                        return Reply.Failed { error: CallError.Deadline }
+                    }
+                    fail_generation(h, gen, "daemonclient: daemon liveness probe failed: ${call_error_text(error)}")
+                    wait_finalized(h, gen)
+                    let cause = h.with_mutex { mut s => {
+                        remove_slot(mut s, id)
+                        gen_cause(s, gen)
+                    } }
+                    return lost_reply(h, gen, cause, true, opts.recover)
+                },
+            }
+            continue
+        }
+        if !pump_step(h, gen, gh_copilot_codespace.daemontransport.read_step_ns) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+        }
+    }
+}
+
+priv fn lost_reply(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, cause: str, unknown: bool, recover: bool) -> Reply needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    if !recover {
+        return Reply.Failed { error: CallError.Broken { lost: gh_copilot_codespace.remote.ConnectionLost {
+            cause: cause.clone(),
+            reconnected: false,
+            reconnect_error: "",
+            outcome_unknown: unknown,
+            old_generation: gen,
+            new_generation: 0u64,
+        } } }
+    }
+    Reply.Failed { error: CallError.Lost { lost: connection_lost(h, gen, cause, unknown) } }
+}
+
+/// Queues a frame on the generation and registers its slot (requests only).
+priv fn enqueue(mut s: ClientState, gen: u64, id: u64, verb: str, line: str, is_cancel: bool) {
+    if !is_cancel {
+        s.pending.insert(id, Slot { gen: gen, reply: .None, sent: 0u64, complete: false, cancel_complete: false })
+    }
+    if gen_index(s, gen) is .Some(i) {
+        if !s.gens[i].dead {
+            s.gens[i].outbound.push(OutFrame { id: id, verb: verb.clone(), data: std.bytes.of_str(line), written: 0u64, is_cancel: is_cancel })
+        }
+    }
+}
+
+/// Looks at a request's slot: a reply wins; a settled dead generation removes the slot.
+priv fn observe(mut s: ClientState, gen: u64, id: u64) -> Observed {
+    if take_reply(mut s, id) is .Some(frame) {
+        return Observed.Reply { frame: frame }
+    }
+    let .Some(i) = gen_index(s, gen) else {
+        let sent = match s.pending.get_view(id) { .Some(slot) => slot.sent > 0u64, .None => false }
+        remove_slot(mut s, id)
+        return Observed.Gone { cause: "daemonclient: daemon connection closed", sent: sent }
+    }
+    if !s.gens[i].dead {
+        return Observed.Waiting
+    }
+    if !s.gens[i].finalized {
+        return Observed.Dying
+    }
+    let sent = match s.pending.get_view(id) { .Some(slot) => slot.sent > 0u64, .None => false }
+    remove_slot(mut s, id)
+    Observed.Gone { cause: cause_text(s.gens[i].recorded, s.gens[i].recorded_symptom, s.gens[i].terminal), sent: sent }
+}
+
+priv fn take_reply(mut s: ClientState, id: u64) -> Option<gh_copilot_codespace.daemonproto.Frame> {
+    let has_reply = match s.pending.get_view(id) { .Some(slot) => slot.reply.is_some(), .None => false }
+    if !has_reply {
+        return .None
+    }
+    let .Some(slot) = s.pending.remove(id) else { return .None }
+    slot.reply
+}
+
+/// Go: processResponse.
+priv fn process_response(frame: gh_copilot_codespace.daemonproto.Frame) -> Reply {
+    match frame.error {
+        .Some(e) => if e.code == gh_copilot_codespace.daemonproto.err_code_canceled {
+            Reply.Failed { error: CallError.Canceled }
+        } else {
+            Reply.Failed { error: CallError.Daemon { code: e.code.clone(), message: e.message.clone() } }
+        },
+        .None => Reply.Done { result: frame.result.clone() },
+    }
+}
+
+/// Settles a cancelled request: withdraws it if it never reached the stream, kills the generation
+/// if it was cut mid-frame, and otherwise tells the daemon (when `send_cancel`) and briefly waits for
+/// its answer. Go: writeFrame's abandoned-write handling and cancelRequest.
+priv fn cancel_request(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, id: u64, send_cancel: bool, reason: str) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    loop {
+        let step = h.with_mutex { mut s => cancel_step(mut s, gen, id) }
+        match step {
+            CancelStep.Done => {
+                h.with_mutex { mut s => remove_slot(mut s, id) }
+                return
+            },
+            CancelStep.Withdrawn => return,
+            CancelStep.Partial { written } => {
+                fail_generation(h, gen, "daemonclient: stream write abandoned after $written bytes: $reason")
+                h.with_mutex { mut s => remove_slot(mut s, id) }
+                return
+            },
+            CancelStep.Busy => std.sys.Clock.sleep(std.time.Duration { ns: 200000 }),
+            CancelStep.Complete => break,
+        }
+    }
+    if !send_cancel {
+        h.with_mutex { mut s => remove_slot(mut s, id) }
+        return
+    }
+    let cancel_line = gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.cancel(id))
+    h.with_mutex { mut s => enqueue(mut s, gen, id, "cancel", cancel_line, true) }
+    let write_deadline = std.sys.Clock.now() + cancel_grace_ns
+    loop {
+        let (delivered, dead) = h.with_mutex { s => (match s.pending.get_view(id) { .Some(slot) => slot.cancel_complete, .None => true }, gen_dead(s, gen)) }
+        if delivered || dead {
+            break
+        }
+        if std.sys.Clock.now() >= write_deadline {
+            fail_generation(h, gen, "daemonclient: deliver cancel for request $id: context deadline exceeded")
+            break
+        }
+        if !pump_step(h, gen, gh_copilot_codespace.daemontransport.read_step_ns) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+        }
+    }
+    let answer_deadline = std.sys.Clock.now() + cancel_grace_ns
+    loop {
+        let (answered, dead) = h.with_mutex { s => (match s.pending.get_view(id) { .Some(slot) => slot.reply.is_some(), .None => true }, gen_dead(s, gen)) }
+        if answered || dead || std.sys.Clock.now() >= answer_deadline {
+            break
+        }
+        if !pump_step(h, gen, gh_copilot_codespace.daemontransport.read_step_ns) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+        }
+    }
+    h.with_mutex { mut s => remove_slot(mut s, id) }
+}
+
+priv fn cancel_step(mut s: ClientState, gen: u64, id: u64) -> CancelStep {
+    let .Some(i) = gen_index(s, gen) else { return CancelStep.Done }
+    if s.gens[i].dead {
+        return CancelStep.Done
+    }
+    let complete = match s.pending.get_view(id) { .Some(slot) => slot.complete, .None => return CancelStep.Done }
+    if complete {
+        return CancelStep.Complete
+    }
+    match s.gens[i].outbound.find_index({ f => f.id == id && !f.is_cancel }) {
+        .Some(at) => {
+            let written = s.gens[i].outbound[at].written
+            if written == 0u64 {
+                let _ = s.gens[i].outbound.try_remove(at)
+                remove_slot(mut s, id)
+                return CancelStep.Withdrawn
+            }
+            CancelStep.Partial { written: written }
+        },
+        .None => CancelStep.Busy,
+    }
+}
+
+/// Runs `command` only on the live generation: never probes, wakes, reconnects or replays.
+/// Cancellation (or `timeout_ns`, 0 for none) still sends a bounded cancel on that generation.
+/// Native status uses this for passive sampling. Go: RunBashIfConnected.
+pub fn Client.run_bash_if_connected(c: Client, command: str, cwd: str, timeout_ns: u64) -> gh_copilot_codespace.remote.BashOutput needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let h = c.state
+    if std.tasks.scope_cancelled() {
+        fail to_remote(CallError.Canceled)
+    }
+    poll_current(h)
+    let current = h.with_mutex { s => s.current }
+    if current != 0u64 {
+        let _ = finalize_if_possible(h, current)
+    }
+    let gate = h.with_mutex { s => passive_gate(s) }
+    let .Ready { gen } = gate else {
+        let error = match gate { Passive.Unavailable { error } => error, Passive.Ready { .. } => CallError.Closed }
+        fail to_remote(error)
+    }
+    let dir = if cwd.is_empty() { c.workdir() } else { cwd.clone() }
+    let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: command.clone(), cwd: dir })
+    let reply = call_on(h, gen, gh_copilot_codespace.daemonproto.verb_run_bash, params, CallOptions {
+        monitor: false,
+        send_cancel: true,
+        recover: false,
+        deadline_ns: if timeout_ns == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ns },
+    })
+    decode_bash(reply)?
+}
+
+priv enum Passive {
+    Ready { gen: u64 },
+    Unavailable { error: CallError },
+}
+
+priv fn passive_gate(s: ClientState) -> Passive {
+    if s.closed {
+        return Passive.Unavailable { error: CallError.Closed }
+    }
+    if s.current == 0u64 {
+        return Passive.Unavailable { error: CallError.Unavailable { message: "daemonclient: no daemon connection is available" } }
+    }
+    if gen_dead(s, s.current) {
+        return Passive.Unavailable { error: CallError.Unavailable { message: "daemonclient: daemon connection is unavailable: ${gen_cause(s, s.current)}" } }
+    }
+    Passive.Ready { gen: s.current }
+}
+
+priv fn decode_bash(reply: Reply) -> gh_copilot_codespace.remote.BashOutput fails { gh_copilot_codespace.remote.RemoteError } {
+    let raw = result_of(reply)?
+    let out = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.RunBashResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_run_bash, bad),
+    }
+    gh_copilot_codespace.remote.BashOutput { stdout: out.stdout.clone(), stderr: out.stderr.clone(), exit_code: out.exit_code }
+}
+
+/// The raw result of a reply, or its error as a RemoteError.
+priv fn result_of(reply: Reply) -> str fails { gh_copilot_codespace.remote.RemoteError } {
+    match reply {
+        Reply.Done { result } => result.clone(),
+        Reply.Failed { error } => fail to_remote(error),
+    }
+}
+
+/// Go: "daemonclient: decode <verb> result: %w".
+priv fn decode_error(verb: str, bad: std.json.Bad) -> gh_copilot_codespace.remote.RemoteError {
+    gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "daemonclient: decode $verb result: ${bad.format()}" }
+}

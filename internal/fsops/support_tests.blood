@@ -1,0 +1,144 @@
+namespace gh_copilot_codespace.fsops
+
+// Shared fixtures for the filesystem tests: real temporary directories, because symlinks, FIFOs,
+// openat confinement and rename-without-replace are not modelled by an in-memory filesystem.
+
+/// Forces the native grep/glob walkers even where `rg`/`fd` are installed.
+priv fn native_tools() -> SearchTools {
+    SearchTools { rg: "", fd: "" }
+}
+
+priv fn put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn put_bytes(path: str, content: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, content)?
+}
+
+priv fn put_in(root: str, rel: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all(dir(path))?
+    std.sys.write_text(path, content)?
+    path
+}
+
+priv fn read_back(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let _ = lstat(path)?
+        true
+    } catch {
+        OsErr { code, .. } => if code == std.os.ENOENT { false } else { true },
+    }
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(path)?
+}
+
+priv fn symlink(target: str, link: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(target, link)?
+}
+
+/// Grows (or shrinks) a file to `len` bytes without writing them: a sparse file on disk.
+priv fn truncate_to(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn chmod(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+/// An executable shell script, used as a fake `rg`/`fd`.
+priv fn put_script(path: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.write_text(path, body)?
+    chmod(path, 0o755u32)?
+}
+
+/// Runs `/bin/sh -c script` (for fixtures std has no direct call for, such as FIFOs).
+priv fn sh(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0u8 }
+    out.stdout
+}
+
+priv fn mode_bits(path: str) -> u32 needs { std.os.Libc } fails { OsErr } {
+    perm_of(lstat(path)?)
+}
+
+/// The error an operation failed with, for assertions on its kind and wording.
+priv fn fs_err(r: std.Result<(), FsError>) -> FsError {
+    match r {
+        .Ok(_) => FsError { kind: .Failed, message: "<no error>" },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    let i = 0u64
+    while i < n {
+        out.push_str(s)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn pad4(n: u64) -> str {
+    let s = "$n"
+    while s.len() < 4u64 {
+        s = "0$s"
+    }
+    s
+}
+
+
+/// Go `os.WriteFile(path, content, mode)` followed by an explicit chmod, so the mode does not
+/// depend on the umask.
+priv fn put_mode(path: str, content: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.write_text(path, content)?
+    chmod(path, mode)?
+}
+
+/// Overwrites `path` in place (same inode), like Go `os.OpenFile(path, O_WRONLY|O_TRUNC)`.
+priv fn overwrite_in_place(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn mkfifo(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = sh("mkfifo '$path'")?
+}
+
+/// The names in `dir` that start with `prefix` and end with `suffix`, sorted.
+priv fn names_like(dir: str, prefix: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(prefix) && entry.name.ends_with(suffix) {
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+/// Go's per-test assertion that no `.copilot-*` staging or recovery file was left behind.
+priv fn assert_no_copy_artifacts(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert names_like(root, ".copilot-", "")? == []
+}
+
+priv fn inode_of(path: str) -> (u64, u64) needs { std.os.Libc } fails { OsErr } {
+    let st = lstat(path)?
+    (st.dev, st.inode)
+}

@@ -1,0 +1,395 @@
+namespace gh_copilot_codespace.extension
+
+// The generated extension is checked statically, against the Go launcher's exact output, and (when
+// node is installed) by running it against mocked SDK and child-process boundaries. No Copilot
+// credentials, approval bypass or model calls are used.
+
+/// SHA-256 of the Go launcher's `extensionSource()`.
+priv const GO_EXTENSION_SOURCE_SHA256: str = "e79c4c8a6fca2a4e79ba6141f7d1c759782f2ee0720f22e79290f8118ed66712"
+
+priv const NODE_TIMEOUT_NS: u64 = 120000000000
+
+priv const NATIVE_JOIN_SESSION_MOCK: str = r#"
+const configs = [];
+const logs = [];
+const optionUpdates = [];
+const liveSnapshot = {installedPlugins:["host-plugin"],mcpServers:["host-mcp"]};
+const contextFields = ["workingDirectory", "cwd", "configDirectory", "configDir", "enableConfigDiscovery", "pluginDirectories"];
+let snapshotRejections = 0;
+function inheritLiveSnapshot(config) {
+  if (contextFields.some(key => key in config)) {
+    snapshotRejections++;
+    throw new Error("Plugin activation snapshot does not match the installed plugin set.");
+  }
+  return liveSnapshot;
+}
+async function joinSession(config) {
+  const snapshot = inheritLiveSnapshot(config);
+  configs.push(config);
+  return {
+    snapshot,
+    log: async (message, options) => logs.push({message, ...options}),
+    rpc: {options:{update:async (options) => {
+      optionUpdates.push(options);
+      inheritLiveSnapshot(options);
+    }}},
+  };
+}"#
+
+priv const NATIVE_SPAWN_MOCK: str = r#"
+import { EventEmitter } from "node:events";
+let fakeHost;
+let patchArgs;
+function spawn() {
+  const host = fakeHost = new EventEmitter();
+  host.stdout = new EventEmitter();
+  host.stdout.setEncoding = () => {};
+  host.stdin = new EventEmitter();
+  host.kill = () => {};
+  host.stdin.write = (line, done) => {
+    const request = JSON.parse(line);
+    if (scenario === "spawnError") {
+      queueMicrotask(() => host.emit("error", new Error("spawn unavailable")));
+    } else if (scenario !== "timeout") {
+      const workspace = {alias:"pinned", repository:"owner/repo", branch:"topic", workdir:"/workspaces/repo", localWorkdir:"/host", artifactDir:"/artifacts"};
+      const tools = [
+        {name:"view", parameters:{type:"object"}, overridesBuiltInTool:true},
+        {name:"apply_patch", parameters:{type:"object", properties:{patch:{type:"string"}}}, overridesBuiltInTool:true},
+        {name:"rg", parameters:{type:"object"}, overridesBuiltInTool:true},
+        {name:"workspace_skill", parameters:{type:"object"}, overridesBuiltInTool:true},
+      ];
+      let result;
+      if (request.method === "list_tools") {
+        result = scenario === "invalidProtocol" ? {tools:[]} : {tools, workspace, systemMessage:{mode:"append",content:"remote only"}};
+      } else {
+        patchArgs = request.args;
+        result = {textResultForLlm:"remote patch applied", resultType:"success"};
+      }
+      const respond = () => host.stdout.emit("data", JSON.stringify({id:request.id,result}) + "\n");
+      if (scenario === "slowBootstrap" && request.method === "list_tools") {
+        setTimeout(respond, 35000);
+      } else {
+        queueMicrotask(respond);
+      }
+    }
+    done?.();
+  };
+  return host;
+}"#
+
+priv const NATIVE_MANIFEST_MOCK: str = r#"
+const manifest = scenario === "missingManifest" ? undefined :
+  {selfBinary:"/self",env:{CODESPACE_WORKSPACE_CONFIG:'{"alias":"pinned"}',COPILOT_HOME:profile}};
+"#
+
+priv const NATIVE_CHECKS: str = r#"
+if (configs.length !== 1) throw new Error("unexpected join count: " + configs.length);
+if (snapshotRejections !== 0) throw new Error("live plugin snapshot was rejected by a context/discovery override");
+for (const options of [...configs, ...optionUpdates]) {
+  if (contextFields.some(key => key in options)) throw new Error("join/options update changed inherited context or discovery");
+}
+if (JSON.stringify(liveSnapshot) !== '{"installedPlugins":["host-plugin"],"mcpServers":["host-mcp"]}') throw new Error("host plugin/MCP snapshot changed");
+const config = configs[0];
+if (scenario === "legacy") {
+  if (JSON.stringify(Object.keys(config).sort()) !== '["systemMessage","tools"]') throw new Error("legacy session options changed");
+  if (config.tools.some(tool => tool.overridesBuiltInTool)) throw new Error("legacy built-in overrides changed");
+  if (logs.length !== 0) throw new Error("legacy native logging enabled");
+} else {
+if (config.enableSkills !== false || config.skipCustomInstructions !== true ||
+    config.enableHostGitOperations !== false || config.enableFileHooks !== false ||
+    config.enableOnDemandInstructionDiscovery !== false) throw new Error("native settings missing");
+if (JSON.stringify(config.availableTools) !== '["custom:*","mcp:*","builtin:task","builtin:ask_user","builtin:task_complete"]') throw new Error("native completion tool unavailable");
+if ("enableConfigDiscovery" in config || "onPermissionRequest" in config) throw new Error("MCP or permissions overridden");
+if (scenario === "ready" || scenario === "slowBootstrap" || scenario === "hostExit") {
+  if (!logs.some(entry => entry.message.includes("LOCAL HOST folder: /host") && entry.message.includes("remote alias: pinned") && entry.message.includes("branch: topic"))) throw new Error("missing source identity status");
+  if (!logs.some(entry => entry.level === "warning" && entry.message.includes("@attachment"))) throw new Error("missing local UI warning");
+  const patch = config.tools.find(tool => tool.name === "apply_patch");
+  const result = await patch.handler("*** Begin Patch\n*** End Patch");
+  if (patchArgs.patch !== "*** Begin Patch\n*** End Patch" || result.resultType !== "success") throw new Error("patch bridge broken");
+  if (!config.tools.find(tool => tool.name === "rg").overridesBuiltInTool) throw new Error("rg not overridden");
+  if (config.tools.find(tool => tool.name === "workspace_skill").overridesBuiltInTool) throw new Error("custom tool override accepted");
+  if (scenario === "hostExit") {
+    fakeHost.emit("exit", 1, null);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const failed = await patch.handler("later patch");
+    if (failed.resultType !== "failure") throw new Error("dead host returned success");
+    if (!logs.some(entry => entry.level === "error" && entry.message.includes("remote-native extension unavailable"))) throw new Error("dead host not visibly reported");
+  }
+} else {
+  if (config.tools.length !== 0 || !logs.some(entry => entry.level === "error" && entry.message.includes("remote-native extension unavailable"))) throw new Error("startup failure not explicit");
+  if (!config.systemMessage.content.includes("STOP repository work")) throw new Error("missing failure instructions");
+}
+}
+"#
+
+priv const NATIVE_PRELUDE_TAIL: str = r#"";
+const profile = "/private/native-session/profile with ' quote";
+process.env.COPILOT_HOME = profile;
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, delay, ...args) => realSetTimeout(callback, delay / 1000, ...args);
+"#
+
+priv const TRUNCATION_CHECKS: str = r#"
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+const truncatedText = normalizeToolResult({
+  textResultForLlm: "one.go\ntwo.go\n",
+  resultType: "success",
+  structuredContent: { truncated: true, limit: 2 },
+});
+assert(truncatedText.resultType === "success", "partial text should preserve success result type");
+assert(truncatedText.textResultForLlm.includes("WARNING"), "partial text should include a warning");
+assert(truncatedText.textResultForLlm.includes("two.go"), "partial text should preserve content");
+
+const mappedText = normalizeToolResult({
+  textResultForLlm: truncatedResultWarning + "\n\none.go\n",
+  resultType: "success",
+  structuredContent: { truncated: true, limit: 1 },
+});
+assert(mappedText.textResultForLlm.split(truncatedResultWarning).length === 2, "warning should not be duplicated");
+
+const truncatedImage = normalizeToolResult({
+  textResultForLlm: "large.png (image/png)",
+  resultType: "success",
+  structuredContent: { kind: "image", truncated: true },
+  binaryResultsForLlm: [{ data: "aW5jb21wbGV0ZQ==", mimeType: "image/png", type: "image" }],
+});
+assert(truncatedImage.resultType === "failure", "truncated image should fail");
+assert(!("binaryResultsForLlm" in truncatedImage), "truncated image binary should be suppressed");
+assert(truncatedImage.textResultForLlm.includes("forceReadLargeFiles"), "truncated image should explain retry");
+
+const completeImage = normalizeToolResult({
+  textResultForLlm: "large.png (image/png)",
+  resultType: "success",
+  structuredContent: { kind: "image" },
+  binaryResultsForLlm: [{ data: "Y29tcGxldGU=", mimeType: "image/png", type: "image" }],
+});
+assert(completeImage.textResultForLlm === "large.png (image/png)", "complete image text should stay compatible");
+assert(completeImage.binaryResultsForLlm.length === 1, "complete image should be delivered exactly once");
+
+const rawMcpImage = normalizeToolResult({
+  content: [
+    { type: "text", text: "large.png (image/png)" },
+    { type: "image", data: "aW5jb21wbGV0ZQ==", mimeType: "image/png" },
+  ],
+  structuredContent: { kind: "image", truncated: true },
+});
+assert(rawMcpImage.resultType === "failure", "raw MCP truncated image should fail");
+assert(!("binaryResultsForLlm" in rawMcpImage), "raw MCP truncated image should be suppressed");
+"#
+
+/// `s` with the first `old` replaced by `new`; fails when `old` is absent, so mocks cannot
+/// silently stop applying.
+priv fn replace_once(s: str, old: str, new: str) -> str fails { NotFound } {
+    let at = s.find(old)?
+    "${s[0..at]}$new${s[at + old.len()..s.len()]}"
+}
+
+/// The text from the first `start` up to the first `end`, which must follow it.
+priv fn section(s: str, start: str, end: str) -> str fails { NotFound } {
+    let from = s.find(start)?
+    let to = s.find(end)?
+    if to <= from {
+        fail NotFound {}
+    }
+    s[from..to].clone()
+}
+
+priv fn assert_source_contains(source: str, wants: Vec<str>) needs { std.test.Asserts } {
+    for want in wants {
+        if !source.contains(want) {
+            std.test.fail_msg("generated extension source missing ${go_quote(want)}")
+        }
+    }
+}
+
+priv fn assert_source_lacks(source: str, unwanted: Vec<str>) needs { std.test.Asserts } {
+    for text in unwanted {
+        if source.contains(text) {
+            std.test.fail_msg("generated extension source should not contain ${go_quote(text)}")
+        }
+    }
+}
+
+/// Writes `script` to `path` and runs it as an ES module, stdout and stderr combined.
+priv fn run_node(node: str, path: str, script: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, script)?
+    let cmd = std.sys.command(node)
+    std.sys.arg(mut cmd, path)
+    cmd.stderr = .MergeStdout
+    cmd.timeout_ns = NODE_TIMEOUT_NS
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn assert_node_ok(label: str, output: std.sys.Output) needs { std.test.Asserts } {
+    let ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        std.test.fail_msg("$label: ${output.status}\n${output.stdout}")
+    }
+}
+
+test "extension source matches the Go launcher byte for byte" {
+    let source = extension_source()
+    assert source.len() == 15205
+    let digest = std.crypto.sha256(std.bytes.of_str(source))
+    let digest_bytes: Vec<u8> = [digest[i] for i in 0..32]
+    assert std.text.to_hex(digest_bytes) == GO_EXTENSION_SOURCE_SHA256
+}
+
+test "extension source includes the host bridge and token gate" {
+    let source = extension_source()
+    assert_source_contains(source, [
+        "joinSession",
+        r#"readFileSync(manifestPath, "utf8")"#,
+        r#"spawn(manifest.selfBinary, ["extension-host"]"#,
+        EXTENSION_TOKEN_ENV,
+        EXTENSION_MANIFEST_ENV,
+        "manifest?.token !== token",
+        "function isMcpCallToolResult",
+        "function convertMcpCallToolResult",
+        "binaryResultsForLlm",
+        r#"case "image":"#,
+        "return convertMcpCallToolResult(result);",
+        "list_tools",
+        "call_tool",
+        r#"resultType: "failure""#,
+        "Array.isArray(bootstrap)",
+        "sessionConfig.systemMessage",
+        "sessionConfig.customAgents",
+    ])
+    assert_source_lacks(source, ["CODESPACE_REGISTRY", "/usr/local/bin/self"])
+}
+
+test "extension source maps tool results to SDK binary results" {
+    let source = extension_source()
+    assert_source_contains(source, [
+        r#"case "image":"#,
+        r#"type: "image""#,
+        "mimeType: entry.mimeType",
+        "binaryResultsForLlm",
+        "normalizeBinaryResults(result.binaryResultsForLlm)",
+        "applyStructuredTruncationPolicy",
+        "forceReadLargeFiles",
+        "delete normalized.binaryResultsForLlm",
+        "Array.isArray(bootstrap)",
+    ])
+    assert_source_lacks(source, [
+        "normalized.structuredContent =",
+        "structuredMetadataText",
+        "textParts.push(metadata)",
+        "normalized.contents",
+        "contents: [...result.content]",
+    ])
+    let converter = section(source, "function convertMcpCallToolResult(result)", "function normalizeToolResult(result)")?
+    let image = section(converter, r#"case "image":"#, r#"case "audio":"#)?
+    assert std.text.count(image, "data: entry.data") == 1
+    assert std.text.count(source, "applyStructuredTruncationPolicy(") == 3
+}
+
+test "extension source is valid JavaScript" {
+    provide { std.sys.Host } {
+        let node = std.sys.which("node", .AllowScripts) ?? ""
+        if node.is_empty() {
+            std.test.skip("node is not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("extension.mjs")?
+        std.sys.write_text(path, extension_source())?
+        let cmd = std.sys.command(node)
+        std.sys.arg(mut cmd, "--check")
+        std.sys.arg(mut cmd, path)
+        cmd.stderr = .MergeStdout
+        cmd.timeout_ns = NODE_TIMEOUT_NS
+        assert_node_ok("node --check", std.sys.Process.run_status(cmd)?)
+    }
+}
+
+test "extension source applies the structured truncation policy" {
+    provide { std.sys.Host } {
+        let node = std.sys.which("node", .AllowScripts) ?? ""
+        if node.is_empty() {
+            std.test.skip("node is not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let helpers = section(extension_source(), "function isToolResultContent(entry)", "if (!manifest)")?
+        let output = run_node(node, dir.join("truncation.mjs")?, "$helpers$TRUNCATION_CHECKS")?
+        assert_node_ok("generated truncation policy", output)
+    }
+}
+
+/// Runs the generated extension for `scenario` with the SDK's `joinSession`, the extension host
+/// process and the manifest mocked, then checks the session it joined.
+priv fn run_native_scenario(scenario: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+    let node = std.sys.which("node", .AllowScripts) ?? ""
+    if node.is_empty() {
+        std.test.skip("node is not installed")
+        return
+    }
+    let source = extension_source()
+    source = replace_once(source, r#"import { joinSession } from "@github/copilot-sdk/extension";"#, NATIVE_JOIN_SESSION_MOCK)?
+    source = replace_once(source, r#"import { spawn } from "node:child_process";"#, NATIVE_SPAWN_MOCK)?
+    source = replace_once(source, "const manifest = loadManifest();", NATIVE_MANIFEST_MOCK)?
+    source = replace_once(source, "const remoteNative = process.env.$REMOTE_NATIVE_ENV === \"1\" || Boolean(manifest?.env?.CODESPACE_WORKSPACE_CONFIG);", r#"const remoteNative = scenario !== "legacy";"#)?
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let script = "const scenario = \"$scenario$NATIVE_PRELUDE_TAIL$source$NATIVE_CHECKS"
+    let output = run_node(node, dir.join("native-$scenario.mjs")?, script)?
+    assert_node_ok("native extension $scenario", output)
+}
+
+test "remote-native extension scenario ready" {
+    provide { std.sys.Host } {
+        run_native_scenario("ready")?
+    }
+}
+
+test "remote-native extension scenario slowBootstrap" {
+    provide { std.sys.Host } {
+        run_native_scenario("slowBootstrap")?
+    }
+}
+
+test "remote-native extension scenario legacy" {
+    provide { std.sys.Host } {
+        run_native_scenario("legacy")?
+    }
+}
+
+test "remote-native extension scenario missingManifest" {
+    provide { std.sys.Host } {
+        run_native_scenario("missingManifest")?
+    }
+}
+
+test "remote-native extension scenario spawnError" {
+    provide { std.sys.Host } {
+        run_native_scenario("spawnError")?
+    }
+}
+
+test "remote-native extension scenario invalidProtocol" {
+    provide { std.sys.Host } {
+        run_native_scenario("invalidProtocol")?
+    }
+}
+
+test "remote-native extension scenario timeout" {
+    provide { std.sys.Host } {
+        run_native_scenario("timeout")?
+    }
+}
+
+test "remote-native extension scenario hostExit" {
+    provide { std.sys.Host } {
+        run_native_scenario("hostExit")?
+    }
+}

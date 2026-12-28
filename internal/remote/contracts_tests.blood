@@ -1,0 +1,82 @@
+namespace gh_copilot_codespace.remote
+
+test "view range keeps only start-end pairs" {
+    let single = ViewRequest { path: "/workspaces/repo/main.go", view_range: [7] }
+    assert single.normalize().view_range.is_empty()
+    let pair = ViewRequest { path: "/workspaces/repo/main.go", view_range: [3, 9] }
+    assert pair.normalize().view_range == [3, 9]
+}
+
+test "grep normalization keeps legacy defaults" {
+    let got = GrepRequest { pattern: "needle" }.normalize()
+    assert got.output_mode == grep_mode_content
+    assert got.paths == ["."]
+    assert got.path == "."
+    assert got.line_numbers == .Some(true)
+
+    let counts = GrepRequest { pattern: "needle", output_mode: grep_mode_count, paths: ["cmd", "internal"] }.normalize()
+    assert counts.line_numbers.is_none()
+    assert counts.path.is_empty()
+    assert counts.paths == ["cmd", "internal"]
+}
+
+test "glob normalization defaults and clamps the limit" {
+    let got = GlobRequest { pattern: "**/*.go" }.normalize()
+    assert got.paths == ["."]
+    assert got.path == "."
+    assert got.limit == .Some(default_glob_limit)
+    assert GlobRequest { pattern: "*", limit: .Some(max_glob_limit + 1) }.normalize().limit == .Some(max_glob_limit)
+    assert GlobRequest { pattern: "*", limit: .Some(0) }.normalize().limit == .Some(default_glob_limit)
+}
+
+test "safety limits stay bounded" {
+    assert max_file_transfer_bytes == 16u64 * 1024u64 * 1024u64
+    assert max_grep_input_bytes == max_file_transfer_bytes
+}
+
+test "glob results are truncated to the limit with the trailing newline kept" {
+    let req = GlobRequest { pattern: "*", path: "src", limit: .Some(2) }
+    let bounded = bound_glob_result(GlobResult { output: "a\nb\nc\n" }, req)
+    assert bounded.output == "a\nb\n"
+    assert bounded.truncated
+    assert bounded.limit == .Some(2)
+    assert bounded.paths == ["src"]
+
+    let fits = bound_glob_result(GlobResult { output: "a\nb" }, req)
+    assert fits.output == "a\nb"
+    assert !fits.truncated
+}
+
+test "grep requests use the historical wire names" {
+    let req = GrepRequest {
+        pattern: "Needle",
+        paths: ["src", "pkg"],
+        glob: "*.tsx",
+        output_mode: grep_mode_content,
+        file_type: "tsx",
+        case_insensitive: true,
+        after_context: .Some(2),
+        before_context: .Some(1),
+        line_numbers: .Some(false),
+        head_limit: .Some(5),
+        cwd: "/workspaces/repo",
+    }
+    let wire = std.json.encode(req)
+    assert wire.contains("\"-i\":true")
+    assert wire.contains("\"-A\":2")
+    assert wire.contains("\"-B\":1")
+    assert wire.contains("\"-n\":false")
+    assert wire.contains("\"head_limit\":5")
+    assert wire.contains("\"type\":\"tsx\"")
+    assert !wire.contains("\"-C\"")
+    assert std.json.decode<GrepRequest>(wire)? == req
+}
+
+test "view requests decode camel-case force flag" {
+    let req = std.json.decode<ViewRequest>("{\"path\":\"/a\",\"view_range\":[1,5],\"forceReadLargeFiles\":true}")?
+    assert req.force_read_large_files
+    assert req.view_range == [1, 5]
+    let minimal = std.json.decode<ViewRequest>("{\"path\":\"/a\"}")?
+    assert !minimal.force_read_large_files
+    assert minimal.view_range.is_empty()
+}

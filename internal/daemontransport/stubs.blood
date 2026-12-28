@@ -1,0 +1,37 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Future seams. Go: internal/daemontransport/devcontainer.go and wsl.go.
+
+/// Reserved for running the daemon inside a local dev container.
+pub layer Transport.DevContainer(container: str): Transport {
+    fn name() -> str { "devcontainer" }
+
+    fn deploy() -> str fails { TransportError } {
+        fail TransportError { message: not_implemented }
+    }
+
+    fn spawn(remote_path: str) -> Stream fails { TransportError } {
+        fail TransportError { message: not_implemented }
+    }
+
+    fn recover() fails { TransportError } {}
+
+    fn close() {}
+}
+
+/// Reserved for running the daemon inside a WSL distribution.
+pub layer Transport.Wsl(distro: str): Transport {
+    fn name() -> str { "wsl" }
+
+    fn deploy() -> str fails { TransportError } {
+        fail TransportError { message: not_implemented }
+    }
+
+    fn spawn(remote_path: str) -> Stream fails { TransportError } {
+        fail TransportError { message: not_implemented }
+    }
+
+    fn recover() fails { TransportError } {}
+
+    fn close() {}
+}

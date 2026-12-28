@@ -1,0 +1,480 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of Codespace selection in cmd/gh-copilot-codespace/main.go: `lookupCodespace`,
+// `selectCodespaces` (gum multi-select or a numbered prompt), `parseSelectionIndices`,
+// `resolveSelectedCodespaces`, and the remote-native `--no-codespace` create flow of
+// `selectLauncherCodespaces`.
+
+/// One entry of `gh codespace list --json name,displayName,repository,state` (Go `codespace`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Codespace {
+    pub name: str = ""
+    @std.Json(rename: "displayName")
+    pub display_name: str = ""
+    pub repository: str = ""
+    pub state: str = ""
+}
+
+/// The result of one `gum` invocation.
+@derive(std.Eq, std.Show)
+pub enum GumOutcome {
+    /// `gum` is not on `PATH`.
+    Missing,
+    /// Exit 0 with the captured stdout.
+    Selected { stdout: str },
+    /// A nonzero exit (130 is a user cancel).
+    Exited { code: i64 },
+    /// The process could not be run.
+    Failed,
+}
+
+/// Runs the `gum` picker with `input` on stdin and the terminal on stderr.
+pub service Gum {
+    fn run(args: Vec<str>, input: str) -> GumOutcome;
+}
+
+pub layer Gum.Live: Gum needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn run(args: Vec<str>, input: str) -> GumOutcome {
+        run_gum_live(args, input)
+    }
+}
+
+priv fn run_gum_live(args: Vec<str>, input: str) -> GumOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.which("gum", .AllowScripts) else {
+        return .Missing
+    }
+    let cmd = std.sys.command(path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    let result = try gh_copilot_codespace.goos.run_with_stdin(cmd, input)
+    match move result {
+        .Ok(output) => match output.status {
+            .Code { code } => if code == 0 { .Selected { stdout: output.stdout.clone() } } else { .Exited { code: code.to_i64() } },
+            _ => .Failed,
+        },
+        .Err(_) => .Failed,
+    }
+}
+
+/// Opening a URL in the user's browser failed.
+@derive(std.Eq, std.Show)
+pub struct BrowserError {
+    pub message: str
+}
+
+/// Opens a URL in the local browser (Go `openBrowserURL`).
+pub service Browser {
+    fn open(url: str) fails { BrowserError };
+}
+
+pub layer Browser.Live: Browser needs { std.sys.Process } {
+    fn open(url: str) fails { BrowserError } {
+        open_browser_live(url)?
+    }
+}
+
+priv fn open_browser_live(url: str) needs { std.sys.Process } fails { BrowserError } {
+    let (program, prefix): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("open", []),
+        .Linux => ("xdg-open", []),
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler"]),
+        os => fail BrowserError { message: "no browser opener for ${std.text.lower("$os")}" },
+    }
+    let cmd = std.sys.command(program)
+    for a in prefix {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, url)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail BrowserError { message: "${output.status}" },
+        std.sys.IoError { path, kind } => fail BrowserError { message: gh_copilot_codespace.gotext.exec_error(program, kind, path) },
+    }
+}
+
+/// Writes `s` to stdout; like Go's `fmt.Printf`, a failed write is ignored.
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(s)).is_ok()
+}
+
+/// Writes `s` to stderr, ignoring failures (Go `fmt.Fprintf(os.Stderr, ...)`).
+priv fn err_out(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes(s)).is_ok()
+}
+
+/// Go `fmt.Sprintf("%2d", n)`.
+priv fn pad2(n: u64) -> str {
+    if n < 10 { " $n" } else { "$n" }
+}
+
+/// Reads one line from stdin, newline included (Go `bufio.Reader.ReadString('\n')`). End of input
+/// before a newline is an error, as in Go.
+pub fn read_line() -> str needs { std.sys.Stdio } fails { LauncherError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let one = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Stdio.read_in_max(mut one, 1)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail launcher_error("reading input: read /dev/stdin: ${gh_copilot_codespace.gotext.io_errno(kind)}"),
+        }
+        if n == 0 {
+            fail launcher_error("reading input: EOF")
+        }
+        let b = one.view_of()[0]
+        buf.push_byte(b)
+        if b == 10u8 {
+            break
+        }
+    }
+    let text = try {
+        buf.to_str()?
+    } catch {
+        _ => fail launcher_error("reading input: invalid UTF-8"),
+    }
+    text
+}
+
+priv fn launcher_error_text(message: str) -> LauncherError {
+    LauncherError { message: message.clone() }
+}
+
+priv const CODESPACE_LIST_ARGS: [str; 6] = ["codespace", "list", "--json", "name,displayName,repository,state", "--limit", "50"]
+
+/// `gh codespace list` decoded (shared by lookup and the picker).
+priv fn list_codespaces() -> Vec<Codespace> needs { gh_copilot_codespace.gh.Gh } fails { LauncherError } {
+    let args: Vec<str> = []
+    for a in CODESPACE_LIST_ARGS {
+        args.push(a.clone())
+    }
+    let out = try {
+        gh_copilot_codespace.gh.Gh.run(args)?
+    } catch {
+        gh_copilot_codespace.gh.GhError { message } => fail launcher_error_text("listing codespaces: $message"),
+    }
+    try {
+        std.json.decode<Vec<Codespace>>(out)?
+    } catch {
+        e => fail launcher_error_text("parsing codespace list: $e"),
+    }
+}
+
+/// Go `lookupCodespace`: an exact name match, else the first name or display-name prefix match.
+pub fn lookup_codespace(name: str) -> Codespace needs { gh_copilot_codespace.gh.Gh } fails { LauncherError } {
+    let codespaces = list_codespaces()?
+    for cs in codespaces {
+        if cs.name == name {
+            return cs.clone()
+        }
+    }
+    for cs in codespaces {
+        if cs.name.starts_with(name) || cs.display_name.starts_with(name) {
+            return cs.clone()
+        }
+    }
+    fail launcher_error_text("codespace ${gh_copilot_codespace.gotext.quote(name)} not found")
+}
+
+priv fn compare_codespaces(a: Codespace, b: Codespace) -> std.Ordering {
+    let a_available = a.state == "Available"
+    let b_available = b.state == "Available"
+    if a_available != b_available {
+        return if a_available { .Less } else { .Greater }
+    }
+    if a.display_name < b.display_name {
+        .Less
+    } else if b.display_name < a.display_name {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Available Codespaces first, then by display name.
+priv fn sort_codespaces(move list: Vec<Codespace>) -> Vec<Codespace> {
+    let sorted = move list
+    sorted.sort_by { a, b => compare_codespaces(a, b) }
+    sorted
+}
+
+/// The picker line `name\ticon repo: display [state]`.
+pub fn picker_line(cs: Codespace) -> str {
+    let icon = if cs.state == "Available" { "🟢" } else { "⏸️" }
+    "${cs.name}\t$icon ${cs.repository}: ${cs.display_name} [${cs.state}]"
+}
+
+/// Go `selectCodespaces`: zero, one or many Codespaces chosen interactively.
+pub fn select_codespaces() -> Vec<Codespace> needs { gh_copilot_codespace.gh.Gh, Gum, std.sys.Stdio } fails { LauncherError } {
+    let codespaces = sort_codespaces(list_codespaces()?)
+    if codespaces.is_empty() {
+        return []
+    }
+    let lines: Vec<str> = []
+    for cs in codespaces {
+        lines.push(picker_line(cs))
+    }
+
+    let outcome = Gum.run(["choose", "--no-limit", "--header", "Choose codespace(s) (Space toggles, Enter submits none)"], std.text.join(lines, "\n"))
+    match outcome {
+        .Selected { stdout } => return resolve_selected_codespaces(stdout.trim().split("\n"), lines, codespaces),
+        .Exited { code } => if code == 130 {
+            fail launcher_error_text("codespace selection canceled")
+        },
+        _ => {},
+    }
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let shown = match cut(lines[i], "\t") {
+            .Some((_, rest)) => rest,
+            .None => lines[i].clone(),
+        }
+        out("  ${pad2(i + 1)}) $shown\n")
+        i += 1
+    }
+    out("\nSelect [1-${codespaces.len()}] (comma-separated, blank for none): ")
+    let input = read_line()?
+    let indices = parse_selection_indices(input, codespaces.len())?
+    let selected: Vec<Codespace> = []
+    for idx in indices {
+        selected.push(codespaces[idx].clone())
+    }
+    selected
+}
+
+/// Go `resolveSelectedCodespaces`: maps picker lines back to Codespaces, skipping blanks,
+/// unknown lines and repeats.
+pub fn resolve_selected_codespaces(selected: Vec<str>, lines: Vec<str>, codespaces: Vec<Codespace>) -> Vec<Codespace> {
+    let result: Vec<Codespace> = []
+    let seen: std.Set<str> = std.Set.new()
+    for raw in selected {
+        let choice = raw.trim()
+        if choice.is_empty() {
+            continue
+        }
+        let i: u64 = 0
+        while i < lines.len() {
+            if lines[i] == choice {
+                let cs = codespaces[i].clone()
+                if !seen.contains(cs.name) {
+                    seen.insert(cs.name.clone())
+                    result.push(move cs)
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    result
+}
+
+/// Go `strconv.Atoi` for the picker: optional sign and decimal digits.
+priv fn atoi(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let neg = false
+    let start: u64 = 0
+    if s.byte(0) == 43u8 || s.byte(0) == 45u8 {
+        neg = s.byte(0) == 45u8
+        start = 1
+    }
+    if start >= s.len() || s.len() - start > 18 {
+        return .None
+    }
+    let n: i64 = 0
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        n = n * 10 + (b - 48u8).to_i64()
+        i += 1
+    }
+    .Some(if neg { -n } else { n })
+}
+
+/// Go `parseSelectionIndices`: 1-based choices separated by commas, spaces or tabs, returned as
+/// unique 0-based indices in input order.
+pub fn parse_selection_indices(input: str, max: u64) -> Vec<u64> fails { LauncherError } {
+    let trimmed = input.trim()
+    let selected: Vec<u64> = []
+    if trimmed.is_empty() {
+        return selected
+    }
+    let parts: Vec<str> = []
+    let current = ""
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        let separator = i == trimmed.len() || trimmed.byte(i) == 44u8 || trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8
+        if separator {
+            if !current.is_empty() {
+                parts.push(current.clone())
+            }
+            current = ""
+        } else {
+            let b = trimmed.byte(i)
+            if b >= 128u8 {
+                fail launcher_error_text("invalid selection")
+            }
+            current.push_byte(b & 127u8)
+        }
+        i += 1
+    }
+    for part in parts {
+        let .Some(n) = atoi(part.trim()) else {
+            fail launcher_error_text("invalid selection")
+        }
+        if n < 1 || n > max.to_i64() {
+            fail launcher_error_text("invalid selection")
+        }
+        let idx = (n - 1).to_u64()
+        if !selected.contains(idx) {
+            selected.push(idx)
+        }
+    }
+    selected
+}
+
+/// Go `codespacePermissionsURL`: the `https://github.com/codespaces/.../permissions` review link
+/// in a `gh codespace create` failure that asks for additional permissions, or "".
+pub fn codespace_permissions_url(stderr: str) -> str {
+    if !std.text.lower(stderr).contains("authorize or deny additional permissions") {
+        return ""
+    }
+    for word in std.text.split_whitespace(stderr) {
+        let candidate = trim_right_chars(word, ".,;:!?)")
+        if is_permissions_review_url(candidate) {
+            return candidate
+        }
+    }
+    ""
+}
+
+priv fn trim_right_chars(s: str, chars: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        let k: u64 = 0
+        let hit = false
+        while k < chars.len() {
+            if chars.byte(k) == b {
+                hit = true
+            }
+            k += 1
+        }
+        if !hit {
+            break
+        }
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_permissions_review_url(candidate: str) -> bool {
+    let prefix = "https://github.com/"
+    if !candidate.starts_with(prefix) {
+        return false
+    }
+    // url.Parse: the path ends at the first query or fragment.
+    let rest = candidate[prefix.len() - 1..].clone()
+    let path = rest.clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == 63u8 || rest.byte(i) == 35u8 {
+            path = rest[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    path.starts_with("/codespaces/") && path.ends_with("/permissions")
+}
+
+priv fn gh_trimmed(args: Vec<str>, context: str) -> str needs { gh_copilot_codespace.gh.Gh } fails { LauncherError } {
+    try {
+        gh_copilot_codespace.gh.Gh.run(args)?.trim()
+    } catch {
+        gh_copilot_codespace.gh.GhError { message } => fail launcher_error_text("$context: $message"),
+    }
+}
+
+/// The remote-native `--no-codespace` flow: creates a Codespace for `create_repo` (or the
+/// current repository) on its default branch, smallest machine and default devcontainer.
+pub fn create_native_codespace(create_repo: str) -> Codespace needs { gh_copilot_codespace.gh.Gh, Browser, std.sys.Stdio } fails { LauncherError } {
+    let repo = create_repo.clone()
+    if repo.is_empty() {
+        repo = gh_trimmed(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], "identifying current GitHub repository for new Codespace")?
+        if repo.is_empty() {
+            fail launcher_error_text("current GitHub repository is empty; launch from a repository checkout")
+        }
+    }
+    let branch = gh_trimmed(["api", "repos/$repo", "--jq", ".default_branch"], "finding default branch for $repo")?
+    if branch.is_empty() || branch == "null" {
+        fail launcher_error_text("no default branch available for $repo")
+    }
+    let machine = gh_trimmed(["api", "repos/$repo/codespaces/machines", "--jq", ".machines | sort_by(.cpus, .memory_in_bytes, .storage_in_bytes) | .[0].name"], "listing Codespace machines for $repo")?
+    if machine.is_empty() || machine == "null" {
+        fail launcher_error_text("no Codespace machines available for $repo")
+    }
+    let devcontainer = gh_trimmed(["api", "repos/$repo/codespaces/new", "--jq", ".defaults.devcontainer_path"], "finding default devcontainer for $repo")?
+    if devcontainer.is_empty() || devcontainer == "null" {
+        devcontainer = gh_trimmed(["api", "repos/$repo/codespaces/devcontainers", "--jq", ".devcontainers | map(.path) | sort | .[0] // empty"], "listing devcontainers for $repo")?
+    }
+    out("Creating new Codespace for $repo (branch: $branch, machine: $machine, devcontainer: $devcontainer)...\n")
+    let create_args: Vec<str> = ["codespace", "create", "-R", repo.clone(), "-b", branch.clone(), "-m", machine.clone()]
+    if !devcontainer.is_empty() {
+        create_args.push("--devcontainer-path")
+        create_args.push(devcontainer.clone())
+    }
+    let result = try gh_copilot_codespace.gh.Gh.run(create_args)
+    let name = match move result {
+        .Ok(stdout) => stdout.trim(),
+        .Err(e) => {
+            let create_err = "creating Codespace for $repo: ${e.message}"
+            let review_url = codespace_permissions_url(e.message)
+            if !review_url.is_empty() {
+                let opened = try Browser.open(review_url)
+                if opened is .Err(open_err) {
+                    fail launcher_error_text("$create_err; could not open permissions review: ${open_err.message}; open $review_url manually, then rerun the command")
+                }
+                fail launcher_error_text("$create_err; review the permissions in your browser, then rerun the command")
+            }
+            fail launcher_error_text(create_err)
+        },
+    }
+    if name.is_empty() {
+        fail launcher_error_text("creating Codespace for $repo returned no name")
+    }
+    out("Created Codespace $name; waiting for SSH readiness...\n")
+    Codespace { name: name.clone(), display_name: name.clone(), repository: repo.clone(), state: "" }
+}
+
+/// Go `selectLauncherCodespaces`.
+pub fn select_launcher_codespaces(opts: LauncherOptions) -> Vec<Codespace> needs { gh_copilot_codespace.gh.Gh, Gum, Browser, std.sys.Stdio } fails { LauncherError } {
+    if !opts.codespace_names.is_empty() {
+        let selected: Vec<Codespace> = []
+        for name in opts.codespace_names {
+            let cs = try {
+                lookup_codespace(name)?
+            } catch {
+                LauncherError { message } => fail launcher_error_text("codespace ${gh_copilot_codespace.gotext.quote(name)}: $message"),
+            }
+            selected.push(cs)
+        }
+        return selected
+    }
+    if opts.remote_native && opts.no_codespace {
+        return [create_native_codespace(opts.create_repo)?]
+    }
+    if opts.no_codespace {
+        return []
+    }
+    select_codespaces()?
+}

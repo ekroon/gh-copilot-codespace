@@ -1,0 +1,1286 @@
+namespace gh_copilot_codespace.fsops
+
+// Grep and glob (Go `daemonGrepFiles`, `daemonGlobFiles` and their helpers): ripgrep/fd fast
+// paths with the same native fallbacks, walking, glob matching and output bounds.
+
+priv const grep_max_line_bytes: u64 = 4u64 * gh_copilot_codespace.remote.max_grep_output_bytes
+priv const grep_buffer_size: u64 = 4096u64
+priv const grep_sample_bytes: u64 = 512u64
+priv const grep_read_all_chunk: u64 = 64u64 * 1024u64
+
+priv fn grep_max_output() -> i64 {
+    gh_copilot_codespace.remote.max_grep_output_bytes.to_i64()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grep
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonGrepFiles`; `rg` names the ripgrep program (empty: always use the fallback).
+priv fn grep_with(req: gh_copilot_codespace.remote.GrepRequest, mut cx: Cx, hook: Ev -> Out, rg: str) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    let r = req.normalize()
+    if r.pattern.is_empty() {
+        fail failed("grep: pattern is required")
+    }
+    check_cancel(cx)?
+    if !rg.is_empty() {
+        match grep_with_rg(r, cx, rg)? {
+            .Some(result) => return result,
+            .None => {},
+        }
+    }
+    grep_fallback(r, mut cx, hook)?
+}
+
+priv fn grep_rg_args(r: gh_copilot_codespace.remote.GrepRequest) -> Vec<str> {
+    let args: Vec<str> = ["--color=never", "--no-heading", "--with-filename"]
+    if r.output_mode == gh_copilot_codespace.remote.grep_mode_files_with_matches {
+        args.push("-l")
+    } else if r.output_mode == gh_copilot_codespace.remote.grep_mode_count {
+        args.push("-c")
+    } else if r.line_numbers is .Some(false) {
+        args.push("--no-line-number")
+    } else {
+        args.push("-n")
+    }
+    if r.case_insensitive {
+        args.push("-i")
+    }
+    let context = r.context ?? 0i64
+    let before = r.before_context ?? 0i64
+    let after = r.after_context ?? 0i64
+    if context > 0i64 {
+        args.push("-C")
+        args.push("$context")
+    } else {
+        if before > 0i64 {
+            args.push("-B")
+            args.push("$before")
+        }
+        if after > 0i64 {
+            args.push("-A")
+            args.push("$after")
+        }
+    }
+    if r.multiline {
+        args.push("--multiline")
+    }
+    if !r.glob.is_empty() {
+        args.push("--glob")
+        args.push(r.glob.clone())
+    }
+    if !r.file_type.is_empty() {
+        args.push("--type")
+        args.push(normalize_search_type(r.file_type))
+    }
+    args.push("--")
+    args.push(r.pattern.clone())
+    for p in r.paths {
+        args.push(p.clone())
+    }
+    args
+}
+
+/// Go `daemonGrepWithRG`; `.None` when ripgrep is not installed.
+priv fn grep_with_rg(r: gh_copilot_codespace.remote.GrepRequest, cx: Cx, rg: str) -> Option<gh_copilot_codespace.remote.GrepResult> needs { std.sys.Process } fails { FsError } {
+    let args = grep_rg_args(r)
+    let ran = try {
+        run_process_with_limits(cx, r.cwd, r.head_limit ?? 0i64, grep_max_output(), rg, args)?
+    } catch {
+        FsError { kind, message } => fail wrap("grep", FsError { kind, message }),
+    }
+    let out = match ran {
+        .Missing => return .None,
+        .Ran { out } => out,
+    }
+    if out.exit_code > 1i64 {
+        fail format_command_failure("grep", out.exit_code, out.stderr)
+    }
+    .Some(gh_copilot_codespace.remote.GrepResult {
+        output: out.stdout.clone(),
+        output_mode: r.output_mode.clone(),
+        paths: r.paths.clone(),
+        truncated: out.truncated,
+        limit: .Some(grep_max_output()),
+        byte_limit: .Some(grep_max_output()),
+    })
+}
+
+/// Go `daemonGrepOutputCollector`.
+priv struct Collector {
+    limit: i64
+    byte_limit: i64
+    units: i64 = 0
+    skipped_files: i64 = 0
+    truncated: bool = false
+    out: std.bytes.Bytes
+}
+
+/// Adds one output line; true when the output limit is reached and the search must stop.
+priv fn add_line(mut c: Collector, line: [u8]) -> bool {
+    let used = c.out.len().to_i64()
+    if (c.limit > 0i64 && c.units >= c.limit) || (c.byte_limit > 0i64 && used >= c.byte_limit) {
+        c.truncated = true
+        return true
+    }
+    let n = line.len().to_i64()
+    if c.byte_limit > 0i64 && used + n + 1i64 > c.byte_limit {
+        let remaining = c.byte_limit - used
+        if remaining > 0i64 {
+            if remaining <= n {
+                c.out.push_bytes(line[0u64..remaining.to_u64()])
+            } else {
+                c.out.push_bytes(line)
+                c.out.push_byte('\n')
+            }
+        }
+        trim_bytes_to_valid_utf8(mut c.out)
+        c.truncated = true
+        return true
+    }
+    c.out.push_bytes(line)
+    c.out.push_byte('\n')
+    c.units += 1i64
+    false
+}
+
+/// Adds every line of `text` (Go `addText`).
+priv fn add_text(mut c: Collector, text: [u8]) -> bool {
+    let start = 0u64
+    let n = text.len()
+    while start < n {
+        let i = std.bytes.find_byte(text, start, n, '\n')
+        if i >= n {
+            return add_line(mut c, text[start..n])
+        }
+        if add_line(mut c, text[start..i]) {
+            return true
+        }
+        start = i + 1u64
+    }
+    false
+}
+
+/// Go `daemonCompileSearchRegexp`. The message follows Go's `regexp/syntax.Error` layout; the
+/// reason text is the `regex` package's own.
+priv fn compile_search_regexp(pattern: str, case_insensitive: bool) -> regex.Matcher fails { FsError } {
+    let full = if case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+    try {
+        regex.Matcher.compile(full, regex.CompileOptions {})?
+    } catch {
+        e => {
+            let bytes = std.bytes.of_str(full)
+            let to = std.num.min(e.to, bytes.len())
+            let from = std.num.min(e.from, to)
+            let fragment = if from < to { std.text.from_utf8_lossy(bytes[from..to]) } else { full.clone() }
+            fail failed("error parsing regexp: ${e.why}: `$fragment`")
+        },
+    }
+}
+
+/// Go `daemonGrepFilesFallbackWithHooks`.
+priv fn grep_fallback(r: gh_copilot_codespace.remote.GrepRequest, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.GrepResult needs { std.os.Libc } fails { FsError } {
+    let re = try {
+        compile_search_regexp(r.pattern, r.case_insensitive)?
+    } catch {
+        FsError { kind, message } => fail wrap("grep", FsError { kind, message }),
+    }
+    let collector = Collector { limit: r.head_limit ?? 0i64, byte_limit: grep_max_output(), out: std.bytes.Bytes.new() }
+    let walker = new_walker(move resolve_search_roots(r.paths, r.cwd), false)
+    loop {
+        let stop = try {
+            match walker_next(mut walker, cx)? {
+                .None => true,
+                .Some(file) => grep_visit_file(r, re, file, mut collector, mut cx, hook)?,
+            }
+        } catch {
+            FsError { kind, message } => fail wrap("grep", FsError { kind, message }),
+        }
+        if stop {
+            break
+        }
+    }
+    gh_copilot_codespace.remote.GrepResult {
+        output: std.text.from_utf8_lossy(collector.out.view_of()),
+        output_mode: r.output_mode.clone(),
+        paths: r.paths.clone(),
+        truncated: collector.truncated,
+        limit: .Some(grep_max_output()),
+        byte_limit: .Some(grep_max_output()),
+        skipped_files: if collector.skipped_files == 0i64 { .None } else { .Some(collector.skipped_files) },
+        input_byte_limit: .Some(gh_copilot_codespace.remote.max_grep_input_bytes.to_i64()),
+    }
+}
+
+/// The per-file visitor of the fallback; true when the output limit stops the walk.
+priv fn grep_visit_file(r: gh_copilot_codespace.remote.GrepRequest, re: regex.Matcher, file: SearchFile, mut c: Collector, mut cx: Cx, hook: Ev -> Out) -> bool needs { std.os.Libc } fails { FsError } {
+    fire(mut cx, hook, .GrepBeforeFile { resolved: file.resolved.clone(), display: file.display.clone(), rel: file.rel.clone() })?
+    if !search_file_matches(r.glob, r.file_type, file.rel) {
+        return false
+    }
+    let fd = try {
+        open_read_nofollow(file.resolved)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    defer std.os.close_quiet(move fd)
+    let info = try {
+        fstat(fd, file.resolved)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    if !is_regular(info) {
+        return false
+    }
+    if info.len > gh_copilot_codespace.remote.max_grep_input_bytes {
+        c.skipped_files += 1i64
+        c.truncated = true
+        return false
+    }
+
+    let sample = std.bytes.Bytes.with_capacity(grep_sample_bytes)
+    let (_, sample_err) = grep_read(mut sample, fd, file.resolved, grep_sample_bytes, mut cx, hook)
+    match sample_err {
+        .Canceled => fail canceled(),
+        .Io { message } => fail failed(message),
+        _ => {},
+    }
+    if looks_binary(sample.view_of(), detect_mime(file.resolved, sample.view_of())) {
+        return false
+    }
+    try {
+        seek_start(fd, file.resolved)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let src = GrepSrc { buf: line_buf(grep_buffer_size), remaining: gh_copilot_codespace.remote.max_grep_input_bytes }
+
+    if r.multiline {
+        let data = match grep_read_all(mut src, fd, file.resolved, mut cx, hook)? {
+            .Some(d) => d,
+            .None => {
+                c.skipped_files += 1i64
+                c.truncated = true
+                return false
+            },
+        }
+        let text = replace_crlf(data.view_of())
+        if re.find_bytes_at(text.view_of(), 0u64) is .None {
+            return false
+        }
+        if r.output_mode == gh_copilot_codespace.remote.grep_mode_files_with_matches {
+            return add_line(mut c, file.display)
+        }
+        if r.output_mode == gh_copilot_codespace.remote.grep_mode_count {
+            return add_line(mut c, "${file.display}:${count_regexp_matches(re, text.view_of())}")
+        }
+        let n = text.len()
+        let offset = 0u64
+        while offset <= n {
+            let found = re.find_bytes_at(text.view_range(offset, n), 0u64)
+            let span = match found {
+                .None => break,
+                .Some(s) => s,
+            }
+            let start = offset + span.lo
+            let end = offset + span.hi
+            let rendered = std.bytes.Bytes.new()
+            rendered.push_str(file.display)
+            rendered.push_byte(':')
+            rendered.push_bytes(text.view_range(start, end))
+            rendered.push_byte('\n')
+            if add_text(mut c, rendered.view_of()) {
+                return true
+            }
+            offset = if end > offset { end } else { offset + 1u64 }
+        }
+        return false
+    }
+
+    if r.output_mode == gh_copilot_codespace.remote.grep_mode_files_with_matches {
+        let (matched, incomplete) = search_reader_has_match(mut src, fd, file.resolved, re, mut cx, hook)?
+        if incomplete {
+            c.skipped_files += 1i64
+        }
+        c.truncated = c.truncated || incomplete
+        return matched && add_line(mut c, file.display)
+    }
+    if r.output_mode == gh_copilot_codespace.remote.grep_mode_count {
+        let (count, incomplete) = count_reader_matches(mut src, fd, file.resolved, re, mut cx, hook)?
+        if incomplete {
+            c.skipped_files += 1i64
+        }
+        c.truncated = c.truncated || incomplete
+        return count > 0i64 && add_line(mut c, "${file.display}:$count")
+    }
+    collect_grep_content(mut src, fd, file.resolved, file.display, re, r, mut c, mut cx, hook)?
+}
+
+priv fn replace_crlf(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let n = data.len()
+    let start = 0u64
+    while start < n {
+        let i = std.bytes.find_byte(data, start, n, '\r')
+        if i >= n {
+            out.push_bytes(data[start..n])
+            break
+        }
+        if i + 1u64 < n && data[i + 1u64] == '\n' {
+            out.push_bytes(data[start..i])
+            out.push_byte('\n')
+            start = i + 2u64
+        } else {
+            out.push_bytes(data[start..i + 1u64])
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+/// Go `daemonCountRegexpMatches`.
+priv fn count_regexp_matches(re: regex.Matcher, text: [u8]) -> i64 {
+    let count = 0i64
+    let n = text.len()
+    let offset = 0u64
+    while offset <= n {
+        let span = match re.find_bytes_at(text[offset..n], 0u64) {
+            .None => return count,
+            .Some(s) => s,
+        }
+        count += 1i64
+        let end = offset + span.hi
+        offset = if end > offset { end } else { offset + 1u64 }
+    }
+    count
+}
+
+// --- Readers ---------------------------------------------------------------------------------
+
+/// The fallback's file reader: Go's `daemonGrepInputReader` (an input budget with a one-byte
+/// overflow probe) over `daemonGrepReader`, buffered like `bufio.NewReader`.
+priv struct GrepSrc {
+    buf: LineBuf
+    remaining: u64
+}
+
+/// One `daemonGrepReader.Read` appended to `into`: the byte count and `.None`, `.Eof`,
+/// `.Canceled` or `.Io`.
+priv fn grep_read(mut into: std.bytes.Bytes, fd: std.os.Fd, path: str, max: u64, mut cx: Cx, hook: Ev -> Out) -> (u64, RdErr) needs { std.os.Libc } {
+    if is_cancelled(cx) {
+        return (0u64, .Canceled)
+    }
+    match read_some(mut into, fd, max) {
+        .Err(code) => {
+            if is_cancelled(cx) {
+                return (0u64, .Canceled)
+            }
+            (0u64, .Io { message: os_err("read", path, code).message })
+        },
+        .Ok(n) => {
+            if n > 0u64 {
+                notify(mut cx, hook, .GrepRead)
+            }
+            if is_cancelled(cx) {
+                return (n, .Canceled)
+            }
+            if n == 0u64 {
+                return (0u64, .Eof)
+            }
+            (n, .None)
+        },
+    }
+}
+
+/// One `daemonGrepInputReader.Read` appended to `into`; `remaining` is the input budget.
+priv fn grep_input_read(mut remaining: u64, mut into: std.bytes.Bytes, fd: std.os.Fd, path: str, max: u64, mut cx: Cx, hook: Ev -> Out) -> RdErr needs { std.os.Libc } {
+    if remaining > 0u64 {
+        let (n, e) = grep_read(mut into, fd, path, std.num.min(max, remaining), mut cx, hook)
+        remaining -= n
+        return e
+    }
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    let (n, e) = grep_read(mut probe, fd, path, 1u64, mut cx, hook)
+    match e {
+        .Canceled => .Canceled,
+        .Io { message } => .Io { message },
+        _ => if n > 0u64 { .InputLimit } else { .Eof },
+    }
+}
+
+priv fn grep_read_slice(mut src: GrepSrc, fd: std.os.Fd, path: str, mut cx: Cx, hook: Ev -> Out) -> Frag needs { std.os.Libc } {
+    loop {
+        if take_slice(mut src.buf) is .Some(frag) {
+            return frag
+        }
+        let room = spare(src.buf)
+        let e = grep_input_read(mut src.remaining, mut src.buf.data, fd, path, room, mut cx, hook)
+        if !(e is .None) {
+            src.buf.err = e
+        }
+    }
+}
+
+/// `io.ReadAll` of the bounded reader; `.None` when the input limit is exceeded.
+priv fn grep_read_all(mut src: GrepSrc, fd: std.os.Fd, path: str, mut cx: Cx, hook: Ev -> Out) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { FsError } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        match grep_input_read(mut src.remaining, mut data, fd, path, grep_read_all_chunk, mut cx, hook) {
+            .None => {},
+            .Eof => return .Some(data),
+            .InputLimit => return .None,
+            other => fail read_failure(other),
+        }
+    }
+}
+
+priv fn read_failure(e: RdErr) -> FsError {
+    match e {
+        .Canceled => canceled(),
+        .Io { message } => failed(message),
+        _ => failed("unexpected read state"),
+    }
+}
+
+/// One line of Go `daemonReadSearchLine`.
+priv struct SearchLine {
+    text: std.bytes.Bytes
+    eof: bool
+    has_line: bool
+    oversized: bool
+}
+
+/// Go `daemonReadSearchLine`: lines above 4 MiB are reported as oversized without their text.
+priv fn read_search_line(mut src: GrepSrc, fd: std.os.Fd, path: str, mut cx: Cx, hook: Ev -> Out) -> std.Result<SearchLine, RdErr> needs { std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    let oversized = false
+    loop {
+        let frag = grep_read_slice(mut src, fd, path, mut cx, hook)
+        let flen = frag.bytes.len()
+        if flen > 0u64 && !oversized {
+            if line.len() + flen > grep_max_line_bytes {
+                line.clear()
+                oversized = true
+            } else {
+                line.push_bytes(frag.bytes.view_of())
+            }
+        }
+        match frag.err {
+            .None => {
+                if oversized {
+                    return .Ok(SearchLine { text: std.bytes.Bytes.new(), eof: false, has_line: true, oversized: true })
+                }
+                trim_line_end(mut line, true)
+                return .Ok(SearchLine { text: line, eof: false, has_line: true, oversized: false })
+            },
+            .Full => {},
+            .Eof => {
+                if oversized {
+                    return .Ok(SearchLine { text: std.bytes.Bytes.new(), eof: true, has_line: true, oversized: true })
+                }
+                if line.len() == 0u64 {
+                    return .Ok(SearchLine { text: line, eof: true, has_line: false, oversized: false })
+                }
+                trim_line_end(mut line, false)
+                return .Ok(SearchLine { text: line, eof: true, has_line: true, oversized: false })
+            },
+            other => return .Err(other),
+        }
+    }
+}
+
+/// `strings.TrimSuffix(value, "\n")` (when `newline`) then `strings.TrimSuffix(value, "\r")`.
+priv fn trim_line_end(mut line: std.bytes.Bytes, newline: bool) {
+    let n = line.len()
+    if newline && n > 0u64 && line.byte(n - 1u64) == '\n' {
+        line.truncate(n - 1u64)
+    }
+    let m = line.len()
+    if m > 0u64 && line.byte(m - 1u64) == '\r' {
+        line.truncate(m - 1u64)
+    }
+}
+
+/// Go `daemonSearchReaderHasMatch`: (matched, incomplete).
+priv fn search_reader_has_match(mut src: GrepSrc, fd: std.os.Fd, path: str, re: regex.Matcher, mut cx: Cx, hook: Ev -> Out) -> (bool, bool) needs { std.os.Libc } fails { FsError } {
+    let incomplete = false
+    loop {
+        let line = match read_search_line(mut src, fd, path, mut cx, hook) {
+            .Ok(l) => l,
+            .Err(e) => {
+                if e is .InputLimit {
+                    return (false, true)
+                }
+                fail read_failure(e)
+            },
+        }
+        if !line.has_line {
+            return (false, incomplete)
+        }
+        if line.oversized {
+            incomplete = true
+        } else if re.is_match_bytes_at(line.text.view_of(), 0u64) {
+            return (true, incomplete)
+        }
+        if line.eof {
+            return (false, incomplete)
+        }
+    }
+}
+
+/// Go `daemonCountReaderMatches`: (count, incomplete).
+priv fn count_reader_matches(mut src: GrepSrc, fd: std.os.Fd, path: str, re: regex.Matcher, mut cx: Cx, hook: Ev -> Out) -> (i64, bool) needs { std.os.Libc } fails { FsError } {
+    let count = 0i64
+    let incomplete = false
+    loop {
+        let line = match read_search_line(mut src, fd, path, mut cx, hook) {
+            .Ok(l) => l,
+            .Err(e) => {
+                if e is .InputLimit {
+                    return (count, true)
+                }
+                fail read_failure(e)
+            },
+        }
+        if !line.has_line {
+            return (count, incomplete)
+        }
+        if line.oversized {
+            incomplete = true
+        } else if re.is_match_bytes_at(line.text.view_of(), 0u64) {
+            count += 1i64
+        }
+        if line.eof {
+            return (count, incomplete)
+        }
+    }
+}
+
+priv struct PriorLine {
+    index: i64
+    text: std.bytes.Bytes
+}
+
+/// Rendering state of Go `daemonCollectGrepContent`.
+priv struct ContentState {
+    display: str
+    line_numbers: bool
+    last_emitted: i64 = -1
+    incomplete: bool = false
+}
+
+priv fn emit_content_line(mut st: ContentState, mut c: Collector, index: i64, text: [u8], matched: bool) -> bool {
+    let separator: u8 = if matched { ':' } else { '-' }
+    let rendered = std.bytes.Bytes.new()
+    rendered.push_str(st.display)
+    rendered.push_byte(separator)
+    if st.line_numbers {
+        rendered.push_str("${index + 1i64}")
+        rendered.push_byte(separator)
+    }
+    rendered.push_bytes(text)
+    if add_line(mut c, rendered.view_of()) {
+        return true
+    }
+    st.last_emitted = index
+    false
+}
+
+priv fn mark_incomplete(mut st: ContentState, mut c: Collector) {
+    if !st.incomplete {
+        c.skipped_files += 1i64
+        st.incomplete = true
+    }
+    c.truncated = true
+}
+
+/// Go `daemonCollectGrepContent`: matching lines with before/after context, groups separated by
+/// `--`; true when the output limit is reached.
+priv fn collect_grep_content(mut src: GrepSrc, fd: std.os.Fd, path: str, display: str, re: regex.Matcher, r: gh_copilot_codespace.remote.GrepRequest, mut c: Collector, mut cx: Cx, hook: Ev -> Out) -> bool needs { std.os.Libc } fails { FsError } {
+    let before = r.before_context ?? 0i64
+    let after = r.after_context ?? 0i64
+    let context = r.context ?? 0i64
+    if context > 0i64 {
+        before = context
+        after = context
+    }
+    if before < 0i64 {
+        before = 0i64
+    }
+    if after < 0i64 {
+        after = 0i64
+    }
+    if c.byte_limit > 0i64 {
+        if before > c.byte_limit {
+            before = c.byte_limit
+        }
+        if after > c.byte_limit {
+            after = c.byte_limit
+        }
+    }
+    let st = ContentState { display: display.clone(), line_numbers: !(r.line_numbers is .Some(false)) }
+    let previous = std.VecDeque<PriorLine>.with_capacity(std.num.min(before, 1024i64).to_u64())
+    let had_group = false
+    let window_end = -1i64
+    let line_index = 0i64
+
+    loop {
+        let line = match read_search_line(mut src, fd, path, mut cx, hook) {
+            .Ok(l) => l,
+            .Err(e) => {
+                if e is .InputLimit {
+                    mark_incomplete(mut st, mut c)
+                    return false
+                }
+                fail read_failure(e)
+            },
+        }
+        if !line.has_line {
+            return false
+        }
+        if line.oversized {
+            mark_incomplete(mut st, mut c)
+            previous.clear()
+            line_index += 1i64
+            if line.eof {
+                return false
+            }
+            continue
+        }
+        let matched = re.is_match_bytes_at(line.text.view_of(), 0u64)
+        if matched {
+            let window_start = if line_index - before < 0i64 { 0i64 } else { line_index - before }
+            let new_group = !had_group || window_start > window_end + 1i64
+            if new_group && had_group {
+                if add_line(mut c, "--") {
+                    return true
+                }
+            }
+            let i = 0u64
+            while i < previous.len() {
+                if previous.get(i) is .Some(prior) {
+                    if prior.index >= window_start && prior.index > st.last_emitted {
+                        if emit_content_line(mut st, mut c, prior.index, prior.text.view_of(), false) {
+                            return true
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            if emit_content_line(mut st, mut c, line_index, line.text.view_of(), true) {
+                return true
+            }
+            if line_index + after > window_end || new_group {
+                window_end = line_index + after
+            }
+            had_group = true
+        } else if had_group && line_index <= window_end && line_index > st.last_emitted {
+            if emit_content_line(mut st, mut c, line_index, line.text.view_of(), false) {
+                return true
+            }
+        }
+
+        let eof = line.eof
+        if before > 0i64 {
+            previous.push_back(PriorLine { index: line_index, text: line.text })
+            while previous.len().to_i64() > before {
+                let _ = previous.pop_front()
+            }
+        }
+        line_index += 1i64
+        if eof {
+            return false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glob
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonGlobFiles`; `fd` names the fd program (empty: always use the fallback).
+priv fn glob_with(req: gh_copilot_codespace.remote.GlobRequest, cx: Cx, fd: str) -> gh_copilot_codespace.remote.GlobResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    let r = req.normalize()
+    if r.pattern.is_empty() {
+        fail failed("glob: pattern is required")
+    }
+    check_cancel(cx)?
+    let limit = r.effective_limit()
+    if !fd.is_empty() {
+        match glob_with_fd(r, limit, cx, fd)? {
+            .Some(result) => return result,
+            .None => {},
+        }
+    }
+    glob_fallback(r, limit, cx)?
+}
+
+/// Go `daemonGlobWithFD`; `.None` when fd is not installed.
+priv fn glob_with_fd(r: gh_copilot_codespace.remote.GlobRequest, limit: i64, cx: Cx, fd: str) -> Option<gh_copilot_codespace.remote.GlobResult> needs { std.sys.Process } fails { FsError } {
+    let args: Vec<str> = ["--type", "f", "--color", "never", "--hidden", "--no-ignore", "--glob", "--exclude", ".git", "--", r.pattern.clone()]
+    for p in r.paths {
+        args.push(p.clone())
+    }
+    let ran = try {
+        run_process_with_limits(cx, r.cwd, limit + 1i64, 0i64, fd, args)?
+    } catch {
+        FsError { kind, message } => fail wrap("glob", FsError { kind, message }),
+    }
+    let out = match ran {
+        .Missing => return .None,
+        .Ran { out } => out,
+    }
+    if out.exit_code > 1i64 {
+        fail format_command_failure("glob", out.exit_code, out.stderr)
+    }
+    let lines = split_text_lines(out.stdout)
+    let truncated = lines.len().to_i64() > limit
+    if truncated {
+        lines.truncate(limit.to_u64())
+    }
+    .Some(gh_copilot_codespace.remote.GlobResult { output: join_lines(lines), paths: r.paths.clone(), truncated, limit: .Some(limit) })
+}
+
+/// Go `daemonGlobFilesFallback`.
+priv fn glob_fallback(r: gh_copilot_codespace.remote.GlobRequest, limit: i64, cx: Cx) -> gh_copilot_codespace.remote.GlobResult needs { std.os.Libc } fails { FsError } {
+    let walker = new_walker(move resolve_search_roots(r.paths, r.cwd), true)
+    let lines: Vec<str> = []
+    let truncated = false
+    loop {
+        let next = try {
+            walker_next(mut walker, cx)?
+        } catch {
+            FsError { kind, message } => fail wrap("glob", FsError { kind, message }),
+        }
+        let file = match next {
+            .None => break,
+            .Some(f) => f,
+        }
+        if match_glob_pattern(r.pattern, file.rel) {
+            if lines.len().to_i64() >= limit {
+                truncated = true
+                break
+            }
+            lines.push(file.display.clone())
+        }
+    }
+    gh_copilot_codespace.remote.GlobResult { output: join_lines(lines), paths: r.paths.clone(), truncated, limit: .Some(limit) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Walking
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct SearchRoot {
+    original: str
+    resolved: str
+}
+
+@derive(std.Eq, std.Show)
+priv struct SearchFile {
+    resolved: str
+    display: str
+    rel: str
+}
+
+priv struct WalkFrame {
+    path: str
+    rel: str
+    entries: Vec<std.sys.DirEntry>
+    next: u64 = 0
+}
+
+/// Go `daemonWalkSearchFiles` as a pull iterator: roots in order, each directory root walked
+/// like `filepath.WalkDir` (lexical, depth first), yielding regular files only.
+priv struct Walker {
+    roots: Vec<SearchRoot>
+    next_root: u64 = 0
+    include_hidden: bool
+    root_original: str = ""
+    stack: Vec<WalkFrame> = []
+}
+
+priv fn new_walker(move roots: Vec<SearchRoot>, include_hidden: bool) -> Walker {
+    Walker { roots, include_hidden }
+}
+
+/// Go `daemonResolveSearchRoots`.
+priv fn resolve_search_roots(paths: Vec<str>, cwd: str) -> Vec<SearchRoot> {
+    let roots: Vec<SearchRoot> = []
+    for p in paths {
+        let original = if p.is_empty() { "." } else { p.clone() }
+        roots.push(SearchRoot { original: original.clone(), resolved: resolve_path(cwd, original) })
+    }
+    roots
+}
+
+/// Go `daemonShouldSkipSearchEntry`.
+priv fn should_skip_search_entry(name: str, include_hidden: bool) -> bool {
+    name == ".git" || (!include_hidden && is_hidden_search_entry(name))
+}
+
+priv fn walk_frame(path: str, rel: str) -> WalkFrame needs { std.os.Libc } fails { FsError } {
+    let entries = try {
+        list_names(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    WalkFrame { path: path.clone(), rel: rel.clone(), entries }
+}
+
+priv fn walk_lstat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { FsError } {
+    try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+}
+
+/// The next regular file, or `.None` when every root has been walked. Errors are Go's raw walk
+/// errors (the callers add their `grep:`/`glob:` prefix).
+priv fn walker_next(mut w: Walker, cx: Cx) -> Option<SearchFile> needs { std.os.Libc } fails { FsError } {
+    loop {
+        let depth = w.stack.len()
+        if depth == 0u64 {
+            if w.next_root >= w.roots.len() {
+                return .None
+            }
+            let root = w.roots[w.next_root].clone()
+            w.next_root += 1u64
+            check_cancel(cx)?
+            let info = walk_lstat(root.resolved)?
+            if !(info.kind is .Dir) {
+                if !is_regular(info) {
+                    continue
+                }
+                let rel = if std.path.is_abs(root.original) { base(root.resolved) } else { base(root.original) }
+                if rel == "." || rel.is_empty() {
+                    rel = base(root.resolved)
+                }
+                if should_skip_search_entry(base(root.resolved), w.include_hidden) {
+                    continue
+                }
+                return .Some(SearchFile { resolved: root.resolved.clone(), display: display_path(root.original, "."), rel })
+            }
+            check_cancel(cx)?
+            w.root_original = root.original.clone()
+            w.stack.push(walk_frame(root.resolved, "")?)
+            continue
+        }
+        let top = depth - 1u64
+        let next = w.stack[top].next
+        if next >= w.stack[top].entries.len() {
+            w.stack.truncate(top)
+            continue
+        }
+        w.stack[top].next = next + 1u64
+        let entry = w.stack[top].entries[next].clone()
+        let current = join(w.stack[top].path, entry.name)
+        let parent_rel = w.stack[top].rel.clone()
+        let rel = if parent_rel.is_empty() { entry.name.clone() } else { "$parent_rel/${entry.name}" }
+        check_cancel(cx)?
+        if should_skip_search_entry(entry.name, w.include_hidden) {
+            continue
+        }
+        let is_dir = match entry.kind {
+            .Dir => true,
+            .Other => walk_lstat(current)?.kind is .Dir,
+            _ => false,
+        }
+        if is_dir {
+            w.stack.push(walk_frame(current, rel)?)
+            continue
+        }
+        let info = walk_lstat(current)?
+        if !is_regular(info) {
+            continue
+        }
+        return .Some(SearchFile { resolved: current, display: display_path(w.root_original, rel), rel })
+    }
+}
+
+/// Go `daemonDisplayPath`.
+priv fn display_path(root: str, rel: str) -> str {
+    let r = std.path.normalize(root)
+    if rel == "." || rel.is_empty() {
+        return r
+    }
+    if r == "." {
+        return rel.clone()
+    }
+    if r.ends_with("/") {
+        return "${r[0u64..r.len() - 1u64]}/$rel"
+    }
+    "$r/$rel"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filters and glob matching
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonSearchFileMatches`.
+priv fn search_file_matches(glob_pattern: str, file_type: str, rel: str) -> bool {
+    if !glob_pattern.is_empty() && !match_glob_pattern(glob_pattern, rel) {
+        return false
+    }
+    match_type(file_type, rel)
+}
+
+/// Go `daemonNormalizeSearchType`.
+priv fn normalize_search_type(file_type: str) -> str {
+    let lower = std.text.lower(file_type)
+    if lower == "tsx" {
+        return "ts"
+    }
+    if lower == "jsx" {
+        return "js"
+    }
+    lower
+}
+
+/// Go `daemonMatchType`.
+priv fn match_type(file_type: str, rel: str) -> bool {
+    if file_type.is_empty() {
+        return true
+    }
+    let normalized = normalize_search_type(file_type)
+    let e = std.text.lower(ext(rel))
+    if normalized == "go" {
+        return e == ".go"
+    }
+    if normalized == "js" {
+        return e == ".js" || e == ".jsx" || e == ".mjs" || e == ".cjs"
+    }
+    if normalized == "ts" {
+        return e == ".ts" || e == ".tsx" || e == ".mts" || e == ".cts"
+    }
+    if normalized == "py" {
+        return e == ".py"
+    }
+    if normalized == "rust" {
+        return e == ".rs"
+    }
+    if normalized == "java" {
+        return e == ".java"
+    }
+    e == ".$normalized"
+}
+
+priv fn trim_dot_slash(s: str) -> str {
+    if s.starts_with("./") {
+        return s[2u64..s.len()].clone()
+    }
+    s.clone()
+}
+
+/// Go `daemonMatchGlobPattern`: a pattern without `/` matches the base name; otherwise segments
+/// are matched with `**` spanning any number of directories.
+priv fn match_glob_pattern(pattern: str, rel: str) -> bool {
+    if pattern.is_empty() {
+        return true
+    }
+    let r = trim_dot_slash(rel)
+    for expanded in expand_braces(pattern) {
+        let e = trim_dot_slash(expanded)
+        if !std.text.contains(e, "/") {
+            if path_match(e, base(r)) {
+                return true
+            }
+            continue
+        }
+        if match_glob_segments(std.text.split(e, "/"), std.text.split(r, "/"), 0u64, 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+/// Go `daemonMatchGlobSegments`.
+priv fn match_glob_segments(pattern: Vec<str>, path: Vec<str>, pattern_index: u64, path_index: u64) -> bool {
+    let pi = pattern_index
+    let xi = path_index
+    while pi < pattern.len() {
+        let segment = pattern[pi].clone()
+        if segment == "**" {
+            if pi == pattern.len() - 1u64 {
+                return true
+            }
+            let next = xi
+            while next <= path.len() {
+                if match_glob_segments(pattern, path, pi + 1u64, next) {
+                    return true
+                }
+                next += 1u64
+            }
+            return false
+        }
+        if xi >= path.len() {
+            return false
+        }
+        if !path_match(segment, path[xi]) {
+            return false
+        }
+        pi += 1u64
+        xi += 1u64
+    }
+    xi == path.len()
+}
+
+/// Go `daemonExpandBraces`.
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let n = pattern.len()
+    let start = std.text.find_byte_in(pattern, 0u64, n, '{')
+    if start >= n {
+        return [pattern.clone()]
+    }
+    let depth = 0i64
+    let end = n
+    let i = start
+    while i < n {
+        let c = pattern.byte(i)
+        if c == '{' {
+            depth += 1i64
+        } else if c == '}' {
+            depth -= 1i64
+            if depth == 0i64 {
+                end = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    if end >= n {
+        return [pattern.clone()]
+    }
+    let prefix = pattern[0u64..start].clone()
+    let suffix = pattern[end + 1u64..n].clone()
+    let results: Vec<str> = []
+    for part in split_brace_alternatives(pattern[start + 1u64..end].clone()) {
+        for expanded_suffix in expand_braces(suffix) {
+            results.push("$prefix$part$expanded_suffix")
+        }
+    }
+    results
+}
+
+/// Go `daemonSplitBraceAlternatives`.
+priv fn split_brace_alternatives(value: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth = 0i64
+    let start = 0u64
+    let n = value.len()
+    let i = 0u64
+    while i < n {
+        let c = value.byte(i)
+        if c == '{' {
+            depth += 1i64
+        } else if c == '}' {
+            depth -= 1i64
+        } else if c == ',' && depth == 0i64 {
+            parts.push(value[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(value[start..n].clone())
+    parts
+}
+
+// --- Go `path.Match` -------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ChunkMatch {
+    ok: bool
+    rest: u64 = 0
+    bad: bool = false
+}
+
+@derive(Copy)
+priv struct Esc {
+    r: u32 = 0
+    next: u64 = 0
+    bad: bool = false
+}
+
+/// Go `path.Match`. A malformed pattern never matches, which is how every caller treats
+/// `path.ErrBadPattern`.
+priv fn path_match(pattern: str, name: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let s = std.bytes.of_str(name)
+    let pn = p.len()
+    let sn = s.len()
+    let pi = 0u64
+    let si = 0u64
+    while pi < pn {
+        let star = false
+        while pi < pn && p[pi] == '*' {
+            pi += 1u64
+            star = true
+        }
+        let chunk_start = pi
+        let in_range = false
+        let i = pi
+        while i < pn {
+            let c = p[i]
+            if c == '*' && !in_range {
+                break
+            }
+            if c == '\\' {
+                if i + 1u64 < pn {
+                    i += 1u64
+                }
+            } else if c == '[' {
+                in_range = true
+            } else if c == ']' {
+                in_range = false
+            }
+            i += 1u64
+        }
+        let chunk_end = i
+        pi = i
+        if star && chunk_start == chunk_end {
+            return std.bytes.find_byte(s, si, sn, '/') == sn
+        }
+        let m = match_chunk(p, chunk_start, chunk_end, s, si)
+        if m.ok && (m.rest == sn || pi < pn) {
+            si = m.rest
+            continue
+        }
+        if m.bad {
+            return false
+        }
+        let advanced = false
+        if star {
+            let k = si
+            while k < sn && s[k] != '/' {
+                let t = match_chunk(p, chunk_start, chunk_end, s, k + 1u64)
+                if t.ok {
+                    if pi >= pn && t.rest < sn {
+                        k += 1u64
+                        continue
+                    }
+                    si = t.rest
+                    advanced = true
+                    break
+                }
+                if t.bad {
+                    return false
+                }
+                k += 1u64
+            }
+        }
+        if !advanced {
+            return false
+        }
+    }
+    si == sn
+}
+
+/// Go `path.matchChunk` on `p[cs..ce]` against `s[start..]`.
+priv fn match_chunk(p: [u8], cs: u64, ce: u64, s: [u8], start: u64) -> ChunkMatch {
+    let sn = s.len()
+    let ci = cs
+    let si = start
+    let failed = false
+    while ci < ce {
+        if !failed && si >= sn {
+            failed = true
+        }
+        let c = p[ci]
+        if c == '[' {
+            let r = 0u32
+            if !failed {
+                let (value, width) = rune_at(s, si, sn)
+                r = value
+                si += width
+            }
+            ci += 1u64
+            let negated = false
+            if ci < ce && p[ci] == '^' {
+                negated = true
+                ci += 1u64
+            }
+            let matched = false
+            let nrange = 0u64
+            loop {
+                if ci < ce && p[ci] == ']' && nrange > 0u64 {
+                    ci += 1u64
+                    break
+                }
+                let lo = get_esc(p, ci, ce)
+                if lo.bad {
+                    return ChunkMatch { ok: false, bad: true }
+                }
+                ci = lo.next
+                let hi = lo.r
+                if p[ci] == '-' {
+                    let h = get_esc(p, ci + 1u64, ce)
+                    if h.bad {
+                        return ChunkMatch { ok: false, bad: true }
+                    }
+                    hi = h.r
+                    ci = h.next
+                }
+                if lo.r <= r && r <= hi {
+                    matched = true
+                }
+                nrange += 1u64
+            }
+            if matched == negated {
+                failed = true
+            }
+        } else if c == '?' {
+            if !failed {
+                if s[si] == '/' {
+                    failed = true
+                }
+                let (_, width) = rune_at(s, si, sn)
+                si += width
+            }
+            ci += 1u64
+        } else {
+            if c == '\\' {
+                ci += 1u64
+                if ci >= ce {
+                    return ChunkMatch { ok: false, bad: true }
+                }
+            }
+            if !failed {
+                if p[ci] != s[si] {
+                    failed = true
+                }
+                si += 1u64
+            }
+            ci += 1u64
+        }
+    }
+    if failed {
+        return ChunkMatch { ok: false }
+    }
+    ChunkMatch { ok: true, rest: si }
+}
+
+/// Go `path.getEsc` on `p[ci..ce]`.
+priv fn get_esc(p: [u8], ci: u64, ce: u64) -> Esc {
+    let i = ci
+    if i >= ce || p[i] == '-' || p[i] == ']' {
+        return Esc { bad: true }
+    }
+    if p[i] == '\\' {
+        i += 1u64
+        if i >= ce {
+            return Esc { bad: true }
+        }
+    }
+    let (r, width) = rune_at(p, i, ce)
+    if r == 0xFFFDu32 && width == 1u64 {
+        return Esc { bad: true }
+    }
+    let next = i + width
+    if next >= ce {
+        return Esc { bad: true }
+    }
+    Esc { r, next }
+}

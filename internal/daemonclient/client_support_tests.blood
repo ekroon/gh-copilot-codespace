@@ -1,0 +1,27 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Test-only constructors and inspectors; production code never builds these.
+
+pub fn Client.timeouts(c: Client) -> Timeouts {
+    c.state.with_mutex { s => s.timeouts }
+}
+
+pub fn Client.set_timeouts(c: Client, t: Timeouts) {
+    c.state.with_mutex { mut s => s.timeouts = t }
+}
+
+/// The published generation's ID, 0 when there is none.
+pub fn Client.generation(c: Client) -> u64 {
+    c.state.with_mutex { s => s.current }
+}
+
+/// Checks liveness; `timeout_ns` (0 for none) bounds the whole call like a context deadline.
+pub fn Client.ping(c: Client, timeout_ns: u64) -> gh_copilot_codespace.daemonproto.PingResult needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let deadline = if timeout_ns == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ns }
+    let raw = result_of(call(c.state, gh_copilot_codespace.daemonproto.verb_ping, "{}", deadline))?
+    try {
+        std.json.decode<gh_copilot_codespace.daemonproto.PingResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_ping, bad),
+    }
+}

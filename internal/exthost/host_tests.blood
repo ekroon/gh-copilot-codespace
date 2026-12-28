@@ -1,0 +1,333 @@
+namespace gh_copilot_codespace.exthost
+
+// End-to-end host tests (`main_test.go` TestRunExtensionHostIO*, the native-status wiring of
+// `native_status_test.go`, and the in-process form of `extension_host_subprocess_test.go`): the
+// real environment parsing, registry and tool runtime behind `HostIo.Channels`, with scripted
+// Codespaces and no gh, SSH or terminal access.
+
+priv layer gh_copilot_codespace.gh.Gh.Refuse: gh_copilot_codespace.gh.Gh {
+    fn run(args: Vec<str>) -> str fails { gh_copilot_codespace.gh.GhError } {
+        fail gh_copilot_codespace.gh.GhError { message: "gh is not available in tests" }
+    }
+}
+
+priv layer gh_copilot_codespace.mcp.CodespaceConnector.Refuse: gh_copilot_codespace.mcp.CodespaceConnector {
+    fn connect(req: gh_copilot_codespace.transport.ConnectRequest) -> gh_copilot_codespace.registry.Backend fails { gh_copilot_codespace.remote.RemoteError } {
+        fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: "no connections in tests" }
+    }
+}
+
+priv layer gh_copilot_codespace.mcp.TerminalLauncher.Refuse: gh_copilot_codespace.mcp.TerminalLauncher {
+    fn open(command: str, title: str) fails { gh_copilot_codespace.mcp.TerminalError } {
+        fail gh_copilot_codespace.mcp.TerminalError { message: "no terminals in tests" }
+    }
+}
+
+/// Registers each entry as a scripted Codespace, recording `alias name workdir single`.
+priv layer CodespaceDialer.Recorded(fake: view gh_copilot_codespace.remote.Fake, dialed: std.sync.Channel<str>): CodespaceDialer {
+    fn dial(entry: gh_copilot_codespace.registry.Entry, single: bool) -> gh_copilot_codespace.registry.ManagedCodespace fails { HostSetupError } {
+        let _ = dialed.send("${entry.alias} ${entry.name} ${entry.workdir} $single")
+        gh_copilot_codespace.registry.ManagedCodespace.fake(entry.info(), fake)
+    }
+}
+
+/// Answers every status probe as unsupported, so the sampler never blocks.
+priv layer StatusProbe.Unsupported: StatusProbe needs { std.sys.Process } {
+    fn probe(move target: gh_copilot_codespace.registry.ManagedCodespace, command: str, cwd: str, timeout_ns: u64) -> ProbeOutcome {
+        target.release()
+        .Unsupported { reason: "probe unsupported in tests" }
+    }
+}
+
+priv fn host_outcome(parent: view std.sync.WaitFlag) -> str needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.Log,
+    std.tasks.Tasks,
+    HostIo,
+    CodespaceDialer,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    StatusProbe,
+} {
+    try {
+        run_host(parent)?
+        ""
+    } catch {
+        HostSetupError { message } => message,
+    }
+}
+
+/// Runs the host against a scripted client (end of input cancels calls still in flight, as in
+/// Go, so the client waits for each answer). Returns the response lines and the
+/// setup or serve error ("" on success).
+priv fn host_session(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, requests: Vec<str>) -> (Vec<str>, str) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.Log,
+    std.tasks.Tasks,
+    HostIo,
+    CodespaceDialer,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    StatusProbe,
+} {
+    let parent = std.sync.WaitFlag.new()
+    let (lines, error) = scope {
+        let client = fork { exchange(input, output, requests) }
+        let error = host_outcome(parent)
+        (client.join_ok(), error)
+    }
+    parent.close()
+    (lines, error)
+}
+
+/// The client side: each request goes out only after the previous one is answered; then input ends.
+priv fn exchange(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, requests: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for request in requests {
+        let _ = input.send(std.bytes.of_str("$request\n"))
+        lines.push(output.recv_timeout(10000000000).unwrap_or("<timeout>"))
+    }
+    input.close()
+    lines
+}
+
+priv fn result_of(line: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(line)?.get("result")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Str { value: "<malformed: $line>" },
+        NotFound { .. } => std.json.Value.Str { value: "<no result: $line>" },
+    }
+}
+
+priv fn strings_of(list: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < 4096 {
+        let item = try { list.at(i)? } catch { NotFound { .. } => break }
+        let text = if key.is_empty() {
+            std.json.Value.as_str(item) ?? "<not a string>"
+        } else {
+            try { std.json.Value.as_str(item.get(key)?) ?? "" }.unwrap_or("")
+        }
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+priv fn tool_names(payload: view std.json.Value) -> Vec<str> {
+    strings_of(try { payload.get("tools")? }.unwrap_or(std.json.Value.Null), "name")
+}
+
+priv fn str_at(v: view std.json.Value, a: str, b: str) -> str {
+    try {
+        std.json.Value.as_str(v.get(a)?.get(b)?) ?? "<$a.$b is not a string>"
+    } catch {
+        NotFound { .. } => "<missing $a.$b>",
+    }
+}
+
+priv const registry_one: str = "[{\"alias\":\"github\",\"name\":\"cs-abc\",\"workdir\":\"/workspaces/github\"}]"
+
+test "list_tools and call_tool over the real runtime with no Codespaces" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, "[]")
+            let (lines, error) = host_session(input, output, ["{\"id\":1,\"method\":\"list_tools\"}", "{\"id\":2,\"method\":\"call_tool\",\"tool\":\"list_codespaces\",\"args\":{}}"])
+            assert error == ""
+            assert lines.len() == 2
+            let payload = result_of(lines[0])
+            assert tool_names(payload).contains("remote_apply_patch")
+            assert str_at(payload, "systemMessage", "mode") == "append"
+            assert str_at(payload, "systemMessage", "content").contains("list_available_codespaces")
+            // Zero Codespaces: the explorer agent's tools would not work, so it is not offered.
+            assert try { payload.get("customAgents")? }.is_err()
+            let call = result_of(lines[1])
+            assert try { std.json.Value.as_str(call.get("resultType")?) } == .Ok(.Some("success"))
+            assert try { std.json.Value.as_str(call.get("textResultForLlm")?) ?? "" }.unwrap_or("").contains("No codespaces connected")
+            assert dialed.try_recv().is_err()
+        }
+    }
+}
+
+test "a connected Codespace advertises the inline remote explorer" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, registry_one)
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.EXTENSION_MODE_ENV, "mirror")
+            let (lines, error) = host_session(input, output, ["{\"id\":1,\"method\":\"list_tools\"}"])
+            assert error == ""
+            assert lines.len() == 1
+            let agents = try { result_of(lines[0]).get("customAgents")? }.unwrap_or(std.json.Value.Null)
+            let agent = try { agents.at(0)? }.unwrap_or(std.json.Value.Null)
+            assert try { std.json.Value.as_str(agent.get("name")?) } == .Ok(.Some("remote-explorer"))
+            assert try { std.json.Value.as_str(agent.get("prompt")?) ?? "" }.unwrap_or("").contains("remote_grep")
+            let tools = strings_of(try { agent.get("tools")? }.unwrap_or(std.json.Value.Null), "")
+            // Bare extension tool names, never the `codespace/` MCP namespace.
+            assert tools == gh_copilot_codespace.extension.remote_explorer_tools()
+            assert dialed.try_recv() == .Ok("github cs-abc /workspaces/github false")
+        }
+    }
+}
+
+test "selected-only sessions omit the lifecycle tools" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, registry_one)
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.LIFECYCLE_CONFIG_ENV, gh_copilot_codespace.mcp.marshal_lifecycle_config_data(gh_copilot_codespace.mcp.LifecycleConfig {
+                access_policy: gh_copilot_codespace.mcp.CodespaceAccessPolicy { selected_only: true, allowed_codespace_names: ["cs-abc"] },
+            }))
+            let (lines, error) = host_session(input, output, ["{\"id\":1,\"method\":\"list_tools\"}"])
+            assert error == ""
+            let payload = result_of(lines[0])
+            let names = tool_names(payload)
+            for want in ["remote_bash", "remote_view", "list_codespaces"] {
+                assert names.contains(want)
+            }
+            for forbidden in ["list_available_codespaces", "get_codespace_options", "create_codespace", "connect_codespace", "delete_codespace"] {
+                assert !names.contains(forbidden)
+            }
+            assert str_at(payload, "systemMessage", "content").contains("limited to the codespaces connected at startup")
+        }
+    }
+}
+
+test "setup failures end the host before serving" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, registry_one)
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV, "1")
+            let (lines, error) = host_session(input, output, [])
+            assert error == "remote-native requires CODESPACE_WORKSPACE_CONFIG; refusing legacy fallback"
+            assert lines.is_empty()
+        }
+    }
+}
+
+test "an unknown native alias fails workspace initialization" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, registry_one)
+            std.sys.Env.Test.set(WORKSPACE_CONFIG_ENV, "{\"alias\":\"other\"}")
+            let (_, error) = host_session(input, output, [])
+            assert error.starts_with("initializing native workspace: ")
+        }
+    }
+}
+
+test "a native session serves the workspace bootstrap and samples status until input ends" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), CodespaceDialer.Recorded(fake, dialed), gh_copilot_codespace.gh.Gh.Refuse, gh_copilot_codespace.mcp.CodespaceConnector.Refuse, gh_copilot_codespace.mcp.TerminalLauncher.Refuse, StatusProbe.Unsupported } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, registry_one)
+            std.sys.Env.Test.set(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV, "1")
+            std.sys.Env.Test.set(WORKSPACE_CONFIG_ENV, "{\"alias\":\"github\"}")
+            std.sys.Env.Test.set(STATUS_FILE_ENV, path)
+            let (lines, error) = host_session(input, output, ["{\"id\":1,\"method\":\"list_tools\"}"])
+            assert error == ""
+            assert lines.len() == 1
+            let payload = result_of(lines[0])
+            assert str_at(payload, "workspace", "alias") == "github"
+            assert str_at(payload, "workspace", "workdir") == "/workspaces/github"
+            assert str_at(payload, "systemMessage", "content").starts_with("# Remote-native Codespace workspace")
+            assert tool_names(payload).contains("bash")
+        }
+        let cache = read_status_cache(path)
+        assert cache.reason == "" && cache.status.error == "disconnected: extension host exited" && cache.status.cwd == "/workspaces/github"
+    }
+}
+
+test "native-status prints the cached line or a usage error" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"statusline\":\"payload\"}")
+            assert run_native_status([path]) == 0u8
+            assert std.sys.Stdio.Capture.stdin_left() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "remote unavailable | branch: unknown (cache unavailable; initializing or host unavailable) | checked unknown | cwd: unknown\n"
+            assert run_native_status(["relative.json"]) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()? == "native-status: usage: native-status ABS_PATH\n"
+        }
+    }
+}

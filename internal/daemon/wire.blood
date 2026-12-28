@@ -1,0 +1,13 @@
+namespace gh_copilot_codespace.daemon
+
+/// The user-facing opt-out of the persistent daemon transport (`daemon_wire.go`).
+pub const daemon_disabled_env: str = "COPILOT_CODESPACE_NO_DAEMON"
+
+/// `daemonDisabled`: true when the user opted out of the daemon transport.
+pub fn daemon_disabled() -> bool needs { std.sys.Env } {
+    daemon_disabled_value(std.sys.Env.var(daemon_disabled_env) ?? "")
+}
+
+pub fn daemon_disabled_value(value: str) -> bool {
+    value == "1" || value == "true" || value == "yes"
+}

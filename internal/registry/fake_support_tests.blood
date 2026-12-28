@@ -1,0 +1,10 @@
+namespace gh_copilot_codespace.registry
+
+// Test-only constructors and inspectors; production code never builds these.
+
+/// A Codespace served by a scripted fake (tests). Its default working directory starts at
+/// `info.workdir`.
+pub fn ManagedCodespace.fake(info: CodespaceInfo, fake: view gh_copilot_codespace.remote.Fake) -> ManagedCodespace {
+    let cwd = info.workdir.clone()
+    ManagedCodespace { info: info.clone(), cwd: std.sync.Shared.new_mutex<str>(cwd), backend: .Fake { fake: fake.share() }, instance: 0 }
+}

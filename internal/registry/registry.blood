@@ -1,0 +1,315 @@
+namespace gh_copilot_codespace.registry
+
+/// Descriptive metadata for one managed Codespace.
+@derive(std.Eq, std.Show)
+pub struct CodespaceInfo {
+    pub alias: str
+    /// gh codespace name (e.g. "fluffy-spoon-abc123").
+    pub name: str
+    /// e.g. "github/github".
+    pub repository: str = ""
+    pub branch: str = ""
+    /// Detected workspace directory on the Codespace.
+    pub workdir: str = ""
+    /// Verified remote helper path; empty when none was deployed.
+    pub helper_path: str = ""
+}
+
+/// How tool calls reach a Codespace: a live transport connection, or a scripted fake in tests.
+pub enum Backend {
+    Live { conn: gh_copilot_codespace.transport.Conn },
+    Fake { fake: gh_copilot_codespace.remote.Fake },
+}
+
+pub fn Backend.share(b: view Backend) -> Backend {
+    match b {
+        .Live { conn } => .Live { conn: conn.share() },
+        .Fake { fake } => .Fake { fake: fake.share() },
+    }
+}
+
+pub fn Backend.release(move b: Backend) needs { std.sys.Process } {
+    match move b {
+        .Live { conn } => conn.release(),
+        .Fake { fake } => fake.release(),
+    }
+}
+
+/// A connected Codespace. Linear: `share()` for each concurrent user and `release()` every
+/// handle; the backend connection closes when its last handle is released.
+pub struct ManagedCodespace {
+    pub info: CodespaceInfo,
+    /// Default working directory for calls that omit cwd (changed by remote_cd).
+    cwd: std.sync.Shared<std.sync.Mutex<str>>,
+    pub backend: Backend,
+    /// Registration identity: unique per registry entry, 0 before registration.
+    instance: u64,
+}
+
+/// A Codespace served by a live transport connection. Its default working directory starts at
+/// `info.workdir`.
+pub fn ManagedCodespace.live(info: CodespaceInfo, move conn: gh_copilot_codespace.transport.Conn) -> ManagedCodespace {
+    let cwd = info.workdir.clone()
+    ManagedCodespace { info: info.clone(), cwd: std.sync.Shared.new_mutex<str>(cwd), backend: .Live { conn }, instance: 0 }
+}
+
+/// A Codespace served by `backend` (as returned by a connector). Its default working directory
+/// starts at `info.workdir`.
+pub fn ManagedCodespace.with_backend(info: CodespaceInfo, move backend: Backend) -> ManagedCodespace {
+    let cwd = info.workdir.clone()
+    ManagedCodespace { info: info.clone(), cwd: std.sync.Shared.new_mutex<str>(cwd), backend, instance: 0 }
+}
+
+pub fn ManagedCodespace.share(cs: view ManagedCodespace) -> ManagedCodespace {
+    ManagedCodespace { info: cs.info.clone(), cwd: cs.cwd.share(), backend: cs.backend.share(), instance: cs.instance }
+}
+
+pub fn ManagedCodespace.release(move cs: ManagedCodespace) needs { std.sys.Process } {
+    let ManagedCodespace { info: _, cwd, backend, instance: _ } = move cs
+    cwd.release_mutex()
+    backend.release()
+}
+
+/// The default working directory used when a call omits cwd.
+pub fn ManagedCodespace.current_dir(cs: view ManagedCodespace) -> str {
+    cs.cwd.with_mutex { d => d.clone() }
+}
+
+pub fn ManagedCodespace.set_current_dir(cs: view ManagedCodespace, dir: str) {
+    cs.cwd.with_mutex { d => d = dir.clone() }
+}
+
+/// Identifies the registration this handle was shared from: handles of the same registry entry
+/// compare equal, while a re-registered Codespace under the same alias gets a new identity.
+pub fn ManagedCodespace.instance(cs: view ManagedCodespace) -> u64 {
+    cs.instance
+}
+
+/// A registry operation failed; `message` matches the Go registry's error text.
+@derive(std.Eq, std.Show)
+pub struct RegistryError {
+    pub message: str
+}
+
+priv struct RegistryState {
+    entries: Vec<ManagedCodespace>,
+    next_instance: u64,
+}
+
+/// Managed Codespaces keyed by alias, shared across concurrent tool calls. Linear: `share()` for
+/// each holder and `release()` every handle. Never call a Codespace while holding the lock:
+/// `resolve` shares a handle out instead.
+pub struct Registry {
+    state: std.sync.Shared<std.sync.Mutex<RegistryState>>,
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { state: std.sync.Shared.new_mutex<RegistryState>(RegistryState { entries: Vec.new_linear<ManagedCodespace>(), next_instance: 1 }) }
+}
+
+pub fn Registry.share(r: view Registry) -> Registry {
+    Registry { state: r.state.share() }
+}
+
+pub fn Registry.release(move r: Registry) needs { std.sys.Process } {
+    let Registry { state } = move r
+    state.release_mutex_with { move s => release_state(move s) }
+}
+
+priv fn release_state(move s: RegistryState) needs { std.sys.Process } {
+    let RegistryState { entries, next_instance: _ } = move s
+    entries.drain_with { move cs => cs.release() }
+}
+
+/// Adds `cs`. Fails, releasing `cs`, when its alias is taken or its Codespace is already connected
+/// under another alias.
+pub fn Registry.register(r: view Registry, move cs: ManagedCodespace) needs { std.sys.Process } fails { RegistryError } {
+    let conflict: Option<RegistryError> = r.state.with_mutex { s => register_locked(mut s, move cs) }
+    if conflict is .Some(e) {
+        fail e
+    }
+}
+
+priv fn register_locked(mut s: RegistryState, move cs: ManagedCodespace) -> Option<RegistryError> needs { std.sys.Process } {
+    let alias = cs.info.alias.clone()
+    let name = cs.info.name.clone()
+    let conflict: Option<RegistryError> = .None
+    for existing in s.entries {
+        if existing.info.alias == alias {
+            conflict = .Some(RegistryError { message: "alias ${gh_copilot_codespace.gotext.quote(alias)} already registered" })
+        }
+    }
+    if conflict is .None && name != "" {
+        for existing in s.entries {
+            if existing.info.name == name {
+                conflict = .Some(RegistryError { message: "codespace ${gh_copilot_codespace.gotext.quote(name)} already connected as alias ${gh_copilot_codespace.gotext.quote(existing.info.alias)}" })
+            }
+        }
+    }
+    if conflict is .Some(_) {
+        cs.release()
+        return conflict
+    }
+    cs.instance = s.next_instance
+    s.next_instance = s.next_instance + 1
+    s.entries.push_linear(move cs)
+    .None
+}
+
+/// Removes and returns the Codespace registered under `alias`; the caller releases it.
+pub fn Registry.deregister(r: view Registry, alias: str) -> Option<ManagedCodespace> {
+    r.state.with_mutex { s => deregister_locked(mut s, alias) }
+}
+
+priv fn deregister_locked(mut s: RegistryState, alias: str) -> Option<ManagedCodespace> {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    for existing in s.entries {
+        if existing.info.alias == alias {
+            at = .Some(i)
+        }
+        i = i + 1
+    }
+    let .Some(index) = at else { return .None }
+    let removed = s.entries.remove(index) ?? return .None
+    .Some(removed)
+}
+
+/// Finds a Codespace by alias and shares a handle out; the caller releases it. An empty alias
+/// resolves the only registered Codespace.
+pub fn Registry.resolve(r: view Registry, alias: str) -> ManagedCodespace fails { RegistryError } {
+    let found: Result<ManagedCodespace, RegistryError> = r.state.with_mutex { s => resolve_locked(s, alias) }
+    match move found {
+        .Ok(cs) => cs,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn resolve_locked(s: view RegistryState, alias: str) -> Result<ManagedCodespace, RegistryError> {
+    if alias == "" {
+        if s.entries.len_linear() == 0 {
+            return .Err(RegistryError { message: "no codespaces connected; use create_codespace or connect_codespace first" })
+        }
+        if s.entries.len_linear() == 1 {
+            for only in s.entries {
+                return .Ok(only.share())
+            }
+        }
+        return .Err(RegistryError { message: "multiple codespaces connected — specify which one: ${std.text.join(aliases_locked(s), ", ")}" })
+    }
+    for existing in s.entries {
+        if existing.info.alias == alias {
+            return .Ok(existing.share())
+        }
+    }
+    .Err(RegistryError { message: "codespace ${gh_copilot_codespace.gotext.quote(alias)} not found; available: ${std.text.join(aliases_locked(s), ", ")}" })
+}
+
+priv fn aliases_locked(s: view RegistryState) -> Vec<str> {
+    let out: Vec<str> = []
+    for existing in s.entries {
+        out.push(existing.info.alias.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Registered aliases, sorted.
+pub fn Registry.aliases(r: view Registry) -> Vec<str> {
+    r.state.with_mutex { s => aliases_locked(s) }
+}
+
+/// The Codespace registered with codespace name `name`, shared out; the caller releases it.
+pub fn Registry.find_by_name(r: view Registry, name: str) -> Option<ManagedCodespace> {
+    r.state.with_mutex { s => find_by_name_locked(s, name) }
+}
+
+priv fn find_by_name_locked(s: view RegistryState, name: str) -> Option<ManagedCodespace> {
+    if name == "" {
+        return .None
+    }
+    for existing in s.entries {
+        if existing.info.name == name {
+            return .Some(existing.share())
+        }
+    }
+    .None
+}
+
+/// Metadata of every registered Codespace, sorted by alias.
+pub fn Registry.all(r: view Registry) -> Vec<CodespaceInfo> {
+    r.state.with_mutex { s => all_locked(s) }
+}
+
+priv fn all_locked(s: view RegistryState) -> Vec<CodespaceInfo> {
+    let out: Vec<CodespaceInfo> = []
+    for existing in s.entries {
+        out.push(existing.info.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a.alias, b.alias) }
+    out
+}
+
+/// Number of registered Codespaces.
+pub fn Registry.len(r: view Registry) -> u64 {
+    r.state.with_mutex { s => s.entries.len_linear() }
+}
+
+pub const max_alias_length: u64 = 128
+
+/// Reports whether `alias` is a bounded, explicit workspace identifier
+/// (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`, at most 128 bytes).
+pub fn valid_alias(alias: str) -> bool {
+    if alias.len() == 0 || alias.len() > max_alias_length {
+        return false
+    }
+    if !std.text.is_ascii_alnum(alias.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < alias.len() {
+        if !alias_byte(alias.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn alias_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 46 || b == 95 || b == 45
+}
+
+/// Derives a valid alias from a repository name ("github/github" → "github"), appending a numeric
+/// suffix when it conflicts with `existing`.
+pub fn default_alias(repository: str, existing: Vec<str>) -> str {
+    let start = try { repository.rfind("/")? + 1 } catch { NotFound {} => 0 }
+    let base = repository[start..repository.len()]
+    let mapped = ""
+    for c in base.chars() {
+        let code: u32 = c
+        if code < 128 && alias_byte(code.to_u8()) {
+            mapped.push_scalar(code)
+        } else {
+            mapped.push("-")
+        }
+    }
+    let skip = std.text.skip_bytes(mapped, 0) { b => b == 46 || b == 95 || b == 45 }
+    let trimmed = mapped[skip..mapped.len()]
+    let full = if trimmed == "" { "codespace" } else { trimmed }
+    let stem = full[0..std.num.min(full.len(), max_alias_length)]
+    if !existing.contains(stem) {
+        return stem.clone()
+    }
+    loop(n: u64 = 2) {
+        let suffix = "-$n"
+        let keep = std.num.min(stem.len(), max_alias_length - suffix.len())
+        let head = stem[0..keep].clone()
+        let candidate = "$head$suffix"
+        if !existing.contains(candidate) {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+

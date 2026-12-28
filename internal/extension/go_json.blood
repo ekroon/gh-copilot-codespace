@@ -1,0 +1,219 @@
+namespace gh_copilot_codespace.extension
+
+// Copilot, the generated extension and the Go launcher all read the files written here, so these
+// helpers reproduce Go `encoding/json` output byte for byte: `Marshal` string escaping (HTML-safe,
+// `\u2028`/`\u2029`), map keys sorted bytewise, `json.RawMessage` compaction and `MarshalIndent`
+// with an empty prefix and two-space indent.
+
+/// Go's `json.Unmarshal` into a `map[string]json.RawMessage`: an object's members (decoded keys,
+/// compacted raw values, last duplicate wins), a `null` that leaves the map nil, or a document
+/// that is not a JSON object at all.
+priv enum GoObject {
+    Members { members: std.Map<str, str> },
+    Null,
+    Invalid,
+}
+
+/// Go's JSON nesting limit (`encoding/json` `maxNestingDepth`).
+priv const GO_MAX_DEPTH: u64 = 10000
+
+/// Quotes `s` like Go's `json.Marshal` of a string.
+pub fn go_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 || b == '<' || b == '>' || b == '&' {
+            push_unicode_escape(mut out, b)
+        } else if is_js_line_separator(s, i) {
+            out.push_str("\\u202")
+            out.push_byte(std.enc.hex_digit_lower((s.byte(i + 2) & 15u8).to_u64()))
+            i = i + 2
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// Compacts valid JSON like Go's `json.Compact` with HTML escaping, which `json.Marshal` applies
+/// to every `json.RawMessage` it writes.
+pub fn go_compact(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '<' || b == '>' || b == '&' {
+            push_unicode_escape(mut out, b)
+        } else if is_js_line_separator(raw, i) {
+            out.push_str("\\u202")
+            out.push_byte(std.enc.hex_digit_lower((raw.byte(i + 2) & 15u8).to_u64()))
+            i = i + 2
+        } else if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            // Insignificant whitespace between tokens.
+        } else {
+            out.push_byte(b)
+            if b == '"' {
+                in_string = true
+            }
+        }
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+/// Re-indents compact JSON like Go's `json.MarshalIndent(v, "", "  ")`.
+pub fn go_indent(compact: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(compact.len() * 2)
+    let depth: u64 = 0
+    let need_indent = false
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < compact.len() {
+        let b = compact.byte(i)
+        i = i + 1
+        if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if need_indent && b != '}' && b != ']' {
+            need_indent = false
+            depth = depth + 1
+            push_newline(mut out, depth)
+        }
+        if b == '{' || b == '[' {
+            need_indent = true
+            out.push_byte(b)
+        } else if b == ',' {
+            out.push_byte(b)
+            push_newline(mut out, depth)
+        } else if b == ':' {
+            out.push_str(": ")
+        } else if b == '}' || b == ']' {
+            if need_indent {
+                need_indent = false
+            } else {
+                depth = depth - 1
+                push_newline(mut out, depth)
+            }
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+            if b == '"' {
+                in_string = true
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Encodes members like Go's `json.Marshal` of a map whose values are already JSON: keys sorted
+/// bytewise and quoted, values compacted.
+pub fn go_object(members: std.Map<str, str>) -> str {
+    let keys = members.keys()
+    keys.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for key in keys {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(go_quote(key))
+        out.push_byte(':')
+        out.push_str(go_compact(members.get_cloned_str(key) ?? "null"))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes a string map like Go's `json.Marshal(map[string]string)`.
+pub fn go_string_map(values: std.Map<str, str>) -> str {
+    let members: std.Map<str, str> = std.Map.new()
+    for (key, value) in move values.entries() {
+        members.insert(move key, go_quote(value))
+    }
+    go_object(members)
+}
+
+/// Decodes `data` like Go's `json.Unmarshal` into `map[string]json.RawMessage`.
+priv fn parse_go_object(data: [u8]) -> GoObject {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(data, std.json.ParseOptions { max_depth: GO_MAX_DEPTH })?
+    } catch {
+        std.json.Bad { .. } => return GoObject.Invalid,
+    }
+    let root = doc.root()
+    if root.is_null() {
+        return GoObject.Null
+    }
+    if !root.is_object() {
+        return GoObject.Invalid
+    }
+    let members: std.Map<str, str> = std.Map.new()
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            .Some(field) => {
+                let raw = std.text.from_utf8_lossy(field.value.raw_bytes())
+                members.insert(field.key_str(), raw)
+            },
+            .None => break,
+        }
+    }
+    GoObject.Members { members }
+}
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\u00")
+    out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+}
+
+/// Whether `s` holds U+2028 or U+2029 (`E2 80 A8`/`E2 80 A9`) at byte `i`.
+priv fn is_js_line_separator(s: str, i: u64) -> bool {
+    i + 2 < s.len() && s.byte(i) == 226u8 && s.byte(i + 1) == 128u8 && (s.byte(i + 2) == 168u8 || s.byte(i + 2) == 169u8)
+}
+
+priv fn push_newline(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}

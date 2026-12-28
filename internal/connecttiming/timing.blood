@@ -1,0 +1,73 @@
+namespace gh_copilot_codespace.connecttiming
+
+pub const stage_repository_lookup: str = "repository lookup"
+pub const stage_ssh_multiplexing: str = "ssh multiplexing"
+pub const stage_helper_deployment: str = "helper deployment"
+pub const stage_workdir_detection: str = "workdir detection"
+pub const stage_branch_detection: str = "branch detection"
+pub const stage_executor_setup: str = "executor setup"
+pub const stage_provisioning: str = "provisioning"
+
+/// Enables timing output when set to anything but empty, `0`, `false`, `no` or `off`.
+pub const timings_env: str = "COPILOT_CODESPACE_TIMINGS"
+
+/// Emits connection step timings to stderr when enabled. Steps are measured with
+/// `begin` and reported with `completed`, `failed` or `skip`; `finish` reports the total.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    label: str,
+    enabled: bool,
+    started: u64,
+}
+
+pub fn Session.new(label: str, enabled: bool) -> Session needs { std.sys.Clock } {
+    Session { label: label.clone(), enabled: enabled, started: std.sys.Clock.now() }
+}
+
+/// A session enabled by `COPILOT_CODESPACE_TIMINGS`.
+pub fn Session.from_env(label: str) -> Session needs { std.sys.Env, std.sys.Clock } {
+    Session.new(label, enabled_from_env())
+}
+
+pub fn enabled_from_env() -> bool needs { std.sys.Env } {
+    let value = (std.sys.Env.var(timings_env) ?? "").trim()
+    if value.is_empty() {
+        return false
+    }
+    let lowered = std.text.lower(value)
+    !(lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off")
+}
+
+/// Starts measuring a step; pass the result to `completed` or `failed`.
+pub fn Session.begin(s: view Session) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn Session.completed(s: view Session, label: str, start: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if !s.enabled {
+        return
+    }
+    let took = gh_copilot_codespace.gotext.duration(elapsed_since(start))
+    std.sys.Stdio.eprintln("  ✓ $label completed in $took")
+}
+
+pub fn Session.failed(s: view Session, label: str, start: u64, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if !s.enabled {
+        return
+    }
+    let took = gh_copilot_codespace.gotext.duration(elapsed_since(start))
+    std.sys.Stdio.eprintln("  ⚠ $label failed after $took: $message")
+}
+
+pub fn Session.finish(s: view Session) needs { std.sys.Clock, std.sys.Stdio } {
+    if !s.enabled {
+        return
+    }
+    let total = gh_copilot_codespace.gotext.duration(elapsed_since(s.started))
+    std.sys.Stdio.eprintln("  • ${s.label} total: $total")
+}
+
+priv fn elapsed_since(start: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > start { now - start } else { 0 }
+}

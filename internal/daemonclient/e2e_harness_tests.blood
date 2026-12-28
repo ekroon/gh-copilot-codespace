@@ -1,0 +1,401 @@
+namespace gh_copilot_codespace.daemonclient
+
+// End-to-end harness: the real daemon (`gh_copilot_codespace.daemon.serve` with the live
+// filesystem verbs and real processes) runs in-process behind an in-memory pipe. Go built the
+// helper binary and dialed it with daemontransport.NewLocalTransport; here a supervisor task
+// hosts one real daemon per spawned stream, so the client code path is identical and "killing"
+// a daemon is closing its end of the pipe.
+
+/// Transport name reported in terminal errors of in-process daemons.
+priv const e2e_transport_name: str = "in-process"
+
+/// First pid handed to an in-process daemon; each spawn gets the next one, so a reconnect is
+/// visible as a pid change in `ping`.
+priv const e2e_first_pid: u32 = 7001
+
+/// One spawned daemon.
+priv struct E2eSlot {
+    /// The daemon end of the pipe until its host task adopts it.
+    end: Option<gh_copilot_codespace.daemontransport.PipeEnd>,
+    pid: u32,
+    adopted: bool,
+    /// The test asked for this daemon to die.
+    kill: bool,
+    /// The daemon's `serve` returned.
+    served: bool,
+    /// Its host task finished: pipe closed and `serve` joined.
+    finished: bool,
+}
+
+priv struct E2eHub {
+    slots: Vec<E2eSlot>,
+    deploys: u64,
+    spawns: u64,
+    recovers: u64,
+    closes: u64,
+    /// Advertise and serve daemon-managed process sessions.
+    process_sessions: bool,
+    secrets_path: str,
+    /// The environment every daemon starts from, captured on the test thread (std.sys.Env is not
+    /// shareable with the host tasks).
+    env: gh_copilot_codespace.daemon.ProcessEnv,
+    stop: bool,
+}
+
+priv fn new_hub(process_sessions: bool) -> std.sync.Shared<std.sync.Mutex<E2eHub>> needs { std.sys.Env } {
+    std.sync.Shared.new_mutex(E2eHub {
+        slots: Vec.new<E2eSlot>(),
+        deploys: 0u64,
+        spawns: 0u64,
+        recovers: 0u64,
+        closes: 0u64,
+        process_sessions: process_sessions,
+        secrets_path: "",
+        env: gh_copilot_codespace.daemon.ProcessEnv.current(),
+        stop: false,
+    })
+}
+
+priv fn release_hub(move h: std.sync.Shared<std.sync.Mutex<E2eHub>>) {
+    h.release_mutex_with { move hub => {
+        let E2eHub { slots, .. } = move hub
+        slots.drain_with { move s => {
+            let E2eSlot { end, .. } = move s
+            match move end {
+                .Some(e) => e.close(),
+                .None => {},
+            }
+        } }
+    } }
+}
+
+/// Hands every spawn a fresh pipe whose daemon end `run_hosts` serves with the real daemon.
+pub layer gh_copilot_codespace.daemontransport.Transport.InProcess(move hub: std.sync.Shared<std.sync.Mutex<E2eHub>>): gh_copilot_codespace.daemontransport.Transport {
+    defer release_hub(hub)
+
+    fn name() -> str { e2e_transport_name }
+
+    fn deploy() -> str fails { gh_copilot_codespace.daemontransport.TransportError } {
+        hub_count_deploy(hub)
+        "/in-process/gh-copilot-codespace"
+    }
+
+    fn spawn(remote_path: str) -> gh_copilot_codespace.daemontransport.Stream fails { gh_copilot_codespace.daemontransport.TransportError } {
+        hub_spawn(hub)?
+    }
+
+    fn recover() fails { gh_copilot_codespace.daemontransport.TransportError } {
+        hub_count_recover(hub)
+    }
+
+    fn close() {
+        hub_count_close(hub)
+    }
+}
+
+priv fn hub_count_deploy(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) {
+    h.with_mutex { mut s => s.deploys = s.deploys + 1u64 }
+}
+
+priv fn hub_count_recover(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) {
+    h.with_mutex { mut s => s.recovers = s.recovers + 1u64 }
+}
+
+priv fn hub_count_close(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) {
+    h.with_mutex { mut s => s.closes = s.closes + 1u64 }
+}
+
+priv fn hub_spawn(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) -> gh_copilot_codespace.daemontransport.Stream fails { gh_copilot_codespace.daemontransport.TransportError } {
+    let stopped = h.with_mutex { s => s.stop }
+    if stopped {
+        fail gh_copilot_codespace.daemontransport.TransportError { message: "in-process transport: stopped" }
+    }
+    let gh_copilot_codespace.daemontransport.PipePair { client, daemon } = gh_copilot_codespace.daemontransport.pipe_pair(e2e_transport_name)
+    h.with_mutex { mut s => push_slot(mut s, move daemon) }
+    client
+}
+
+priv fn push_slot(mut s: E2eHub, move end: gh_copilot_codespace.daemontransport.PipeEnd) {
+    let pid = e2e_first_pid + s.spawns.to_u32()
+    s.spawns = s.spawns + 1u64
+    s.slots.push(E2eSlot { end: .Some(move end), pid: pid, adopted: false, kill: false, served: false, finished: false })
+}
+
+/// Hosts every spawned daemon until `stop_hosts`; run it in a fork beside the client.
+priv fn run_hosts(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
+    scope {
+        let hosts = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let (next, stop) = h.with_mutex { mut s => adopt_next(mut s) }
+            match next {
+                .Some(i) => hosts.push(fork { host_daemon(h, i) }),
+                .None => {
+                    if stop {
+                        break
+                    }
+                    e2e_sleep_ms(1u64)
+                },
+            }
+        }
+        hosts.drain_with { move t => t.join_ok() }
+    }
+}
+
+priv fn adopt_next(mut s: E2eHub) -> (Option<u64>, bool) {
+    for i in 0u64..s.slots.len() {
+        if !s.slots[i].adopted {
+            s.slots[i].adopted = true
+            return (.Some(i), s.stop)
+        }
+    }
+    (.None, s.stop)
+}
+
+/// Runs daemon `i`: the real `serve` over `DaemonIo.Channels`, plus a pump between its channels
+/// and the pipe. Returns once the pipe is closed and `serve` has finished.
+priv fn host_daemon(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, i: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
+    let taken = h.with_mutex { mut s => std.mem.replace(mut s.slots[i].end, .None) }
+    let .Some(end) = move taken else { return }
+    let (pid, secrets, sessions, env) = h.with_mutex { s => (s.slots[i].pid, s.secrets_path.clone(), s.process_sessions, s.env.clone()) }
+    let input = std.sync.Channel.unbounded<Vec<u8>>()
+    let output = std.sync.Channel.unbounded<str>()
+    let logs = std.sync.Channel.unbounded<str>()
+    let config = gh_copilot_codespace.daemon.DaemonConfig {
+        secrets_path: secrets,
+        cgroup_root: "",
+        pid: pid,
+        started_at: gh_copilot_codespace.daemon.rfc3339_now(),
+        env: env,
+    }
+    provide { gh_copilot_codespace.daemon.DaemonIo.Channels(input, output, logs), gh_copilot_codespace.daemon.FsVerbs.Live } {
+        scope {
+            let server = fork {
+                serve_quietly(config.clone(), sessions)
+                h.with_mutex { mut s => s.slots[i].served = true }
+            }
+            pump(h, i, move end, input, output)
+            server.join_ok()
+        }
+    }
+    input.release()
+    output.close_drain { move _ => {} }
+    logs.close_drain { move _ => {} }
+    h.with_mutex { mut s => s.slots[i].finished = true }
+}
+
+priv fn serve_quietly(move config: gh_copilot_codespace.daemon.DaemonConfig, sessions: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, gh_copilot_codespace.daemon.DaemonIo, gh_copilot_codespace.daemon.FsVerbs } {
+    let _ = try {
+        gh_copilot_codespace.daemon.serve(config, sessions)?
+        ""
+    } catch {
+        gh_copilot_codespace.daemon.DaemonIoError { message } => message.clone(),
+    }
+}
+
+/// Moves pipe chunks to the daemon's input and its output lines to the pipe until the client
+/// closes the pipe, the test kills the daemon, the daemon exits or the hub stops. Always ends by
+/// closing the pipe and the daemon's input (end of input for `serve`).
+priv fn pump(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, i: u64, move end: gh_copilot_codespace.daemontransport.PipeEnd, input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>) {
+    loop {
+        forward_output(end, output)
+        let (kill, served, stop) = h.with_mutex { s => (s.slots[i].kill, s.slots[i].served, s.stop) }
+        if kill {
+            end.set_terminal(gh_copilot_codespace.daemontransport.TerminalProcessError {
+                transport: e2e_transport_name,
+                wait_error: "signal: killed",
+                exit_code: .Some(-1),
+                stderr: "",
+            })
+            break
+        }
+        if served || stop {
+            break
+        }
+        match end.recv_within(1000000u64) {
+            gh_copilot_codespace.daemontransport.PipeRecv.Data { text } => {
+                let _ = input.send(std.bytes.of_str(text))
+            },
+            gh_copilot_codespace.daemontransport.PipeRecv.Timeout => {},
+            gh_copilot_codespace.daemontransport.PipeRecv.Closed => break,
+        }
+    }
+    end.close()
+    input.close()
+}
+
+priv fn forward_output(end: gh_copilot_codespace.daemontransport.PipeEnd, output: std.sync.Channel<str>) {
+    loop {
+        match output.try_recv() {
+            .Ok(line) => {
+                let _ = end.send(line)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn stop_hosts(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) {
+    h.with_mutex { mut s => s.stop = true }
+}
+
+/// Kills daemon `i` (0-based spawn order) like `kill -9`: its pipe closes with a "signal: killed"
+/// terminal error and the daemon sees end of input.
+priv fn kill_host(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, i: u64) {
+    h.with_mutex { mut s => s.slots[i].kill = true }
+}
+
+/// Waits up to ten seconds for daemon `i`'s host (pipe and `serve`) to finish.
+priv fn await_host_finished(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, i: u64) -> bool needs { std.sys.Clock } {
+    e2e_await(10000u64) { => h.with_mutex { s => i < s.slots.len() && s.slots[i].finished } }
+}
+
+priv fn hub_spawns(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) -> u64 {
+    h.with_mutex { s => s.spawns }
+}
+
+priv fn hub_recovers(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) -> u64 {
+    h.with_mutex { s => s.recovers }
+}
+
+priv fn hub_closes(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>) -> u64 {
+    h.with_mutex { s => s.closes }
+}
+
+/// Go dialDaemonForE2E's tuning: real-daemon defaults with fast reconnect cooldowns.
+priv fn e2e_timeouts() -> Timeouts {
+    Timeouts {
+        hello_ns: 10000000000,
+        reconnect_ns: 30000000000,
+        reconnect_cooldown_ns: 10000000,
+        max_cooldown_ns: 10000000,
+        idle_probe_after_ns: 5000000000,
+        in_flight_probe_after_ns: 10000000000,
+        probe_timeout_ns: 5000000000,
+    }
+}
+
+/// Hosts daemons from `h` in a fork, dials with `workdir` as the client's working directory, runs
+/// `body` and closes everything. Returns the dial failure, "" when `body` ran.
+@inline
+priv fn with_daemon(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, workdir: str, body: Client -> () from { body }) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.Log } {
+    scope {
+        let hosts = fork { run_hosts(h) }
+        let failure = match move dial_scripted(e2e_timeouts()) {
+            Dialed.Ok { client } => {
+                client.set_workdir(workdir)
+                body(client)
+                client.close()
+                client.release()
+                ""
+            },
+            Dialed.Err { message } => message,
+        }
+        stop_hosts(h)
+        hosts.join_ok()
+        failure
+    }
+}
+
+/// Dials another client through the same transport (another, independent daemon).
+priv fn dial_more(workdir: str) -> Dialed needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    match move dial_scripted(e2e_timeouts()) {
+        Dialed.Ok { client } => {
+            client.set_workdir(workdir)
+            Dialed.Ok { client }
+        },
+        Dialed.Err { message } => Dialed.Err { message },
+    }
+}
+
+/// Polls `ready` every millisecond for up to `ms` milliseconds.
+@inline
+priv fn e2e_await(ms: u64, ready: () -> bool from { ready }) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1000000u64
+    loop {
+        if ready() {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        e2e_sleep_ms(1u64)
+    }
+}
+
+priv fn e2e_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000u64).to_i64() })
+}
+
+/// The pid the live daemon reports; a failed ping fails the test.
+priv fn daemon_pid(c: Client) -> i64 needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log, std.test.Asserts } {
+    try {
+        let result = c.ping(10000000000u64)?
+        if result.pong { result.pid ?? 0 } else { 0 }
+    } catch {
+        e => {
+            std.test.fail_msg("ping: ${e.message()}")
+            0
+        },
+    }
+}
+
+/// Kills daemon `i` and waits until the client has observed generation `gen` as dead, so later
+/// assertions never race the death. Go: killDaemon.
+priv fn kill_and_wait(h: view std.sync.Shared<std.sync.Mutex<E2eHub>>, c: Client, i: u64, gen: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.Log } {
+    kill_host(h, i)
+    await_host_finished(h, i) && wait_dead(c, gen)
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "<missing>",
+        std.Malformed { .. } => "<malformed>",
+    }
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_quote_for_test(s: str) -> str {
+    "'${std.text.replace(s, "'", "'\\''")}'"
+}
+
+/// Whether process `pid` still exists (signal 0 succeeds).
+priv fn e2e_process_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn parse_pid(text: str) -> i64 {
+    gh_copilot_codespace.daemon.parse_int(std.text.trim(text)) ?? 0
+}
+
+priv fn tmux_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("tmux")
+    std.sys.arg(mut cmd, "-V")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let _ = out
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}

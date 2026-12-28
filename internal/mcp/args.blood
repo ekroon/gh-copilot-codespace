@@ -1,0 +1,133 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of the argument helpers in internal/mcp/server.go (requiredString .. toInt). Arguments
+// arrive as one JSON object; a missing or non-object payload reads as "no arguments".
+
+/// An invalid tool argument; `message` matches the Go helper's error text.
+@derive(std.Eq, std.Show)
+pub struct ArgError {
+    pub message: str
+}
+
+priv fn arg(args: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if !args.is_object() {
+        return .None
+    }
+    match args.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn required_string(args: view std.json.Value, key: str) -> str fails { ArgError } {
+    let .Some(v) = arg(args, key) else { fail ArgError { message: "missing required parameter: $key" } }
+    let .Some(s) = v.as_str() else { fail ArgError { message: "parameter $key must be a string" } }
+    s
+}
+
+/// A string argument, or "" when missing or not a string.
+pub fn optional_string(args: view std.json.Value, key: str) -> str {
+    let .Some(v) = arg(args, key) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// A number argument, or `default` when missing or not a number.
+pub fn optional_float(args: view std.json.Value, key: str, default: f64) -> f64 {
+    let .Some(v) = arg(args, key) else { return default }
+    if !v.is_number() {
+        return default
+    }
+    v.as_f64() ?? default
+}
+
+/// Go `optionalBoolArg`: lenient, `default` when missing or not a boolean.
+pub fn optional_bool(args: view std.json.Value, key: str, default: bool) -> bool {
+    let .Some(v) = arg(args, key) else { return default }
+    v.as_bool() ?? default
+}
+
+/// Go `optionalBoolArgStrict`: false when missing, an error when not a boolean.
+pub fn optional_bool_strict(args: view std.json.Value, key: str) -> bool fails { ArgError } {
+    optional_bool_opt(args, key)? ?? false
+}
+
+/// Go `optionalBoolPtrArg`.
+pub fn optional_bool_opt(args: view std.json.Value, key: str) -> Option<bool> fails { ArgError } {
+    let .Some(v) = arg(args, key) else { return .None }
+    let .Some(b) = v.as_bool() else { fail ArgError { message: "parameter $key must be a boolean" } }
+    .Some(b)
+}
+
+/// Go `optionalIntArg`: 0 when missing; JSON numbers truncate toward zero like `int(float64)`.
+pub fn optional_int(args: view std.json.Value, key: str) -> i64 fails { ArgError } {
+    let .Some(v) = arg(args, key) else { return 0 }
+    let .Some(n) = to_int(v) else { fail ArgError { message: "parameter $key must be an integer" } }
+    n
+}
+
+/// Go `toInt`: numbers convert (fractions truncate); anything else is rejected.
+pub fn to_int(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() {
+        return .None
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    match v.as_f64() {
+        .Some(f) => .Some(std.f64.trunc(f).to_i64()),
+        .None => .None,
+    }
+}
+
+/// Go `optionalViewRangeArg`: empty when missing, else a validated `[start, end]` pair.
+pub fn optional_view_range(args: view std.json.Value) -> Vec<i64> fails { ArgError } {
+    let .Some(v) = arg(args, "view_range") else { return [] }
+    let range = int_slice_arg("view_range", v)?
+    if range.len() != 2 {
+        fail ArgError { message: "view_range must contain exactly 2 integers" }
+    }
+    let start = range[0]
+    let end = range[1]
+    if start < 1 {
+        fail ArgError { message: "view_range start_line must be >= 1" }
+    }
+    if end != -1 && end < start {
+        fail ArgError { message: "view_range end_line must be -1 or >= start_line" }
+    }
+    range
+}
+
+priv fn int_slice_arg(key: str, value: std.json.Value) -> Vec<i64> fails { ArgError } {
+    let std.json.Value.List { items } = value else { fail ArgError { message: "parameter $key must be an array of integers" } }
+    let out: Vec<i64> = []
+    for i in 0..std.buf.len(items) {
+        let .Some(n) = to_int(std.buf.get(items, i)) else { fail ArgError { message: "parameter $key[$i] must be an integer" } }
+        out.push(n)
+    }
+    out
+}
+
+/// Go `optionalPathsArg`: a string or an array of strings; empty when missing.
+pub fn optional_paths(args: view std.json.Value, key: str) -> Vec<str> fails { ArgError } {
+    let .Some(v) = arg(args, key) else { return [] }
+    if v.as_str() is .Some(s) {
+        return [s.clone()]
+    }
+    let std.json.Value.List { items } = v else { fail ArgError { message: "parameter $key must be a string or array of strings" } }
+    let out: Vec<str> = []
+    for i in 0..std.buf.len(items) {
+        let .Some(s) = std.buf.get(items, i).as_str() else { fail ArgError { message: "parameter $key[$i] must be a string" } }
+        out.push(s)
+    }
+    out
+}
+
+/// Go `optionalGrepOutputModeArg`.
+pub fn optional_grep_output_mode(args: view std.json.Value, key: str) -> str fails { ArgError } {
+    let mode = optional_string(args, key)
+    if mode.is_empty() || mode == gh_copilot_codespace.remote.grep_mode_content || mode == gh_copilot_codespace.remote.grep_mode_files_with_matches
+        || mode == gh_copilot_codespace.remote.grep_mode_count {
+        return mode
+    }
+    fail ArgError { message: "parameter $key must be one of: content, files_with_matches, count" }
+}

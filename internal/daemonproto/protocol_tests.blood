@@ -1,0 +1,75 @@
+namespace gh_copilot_codespace.daemonproto
+
+test "request frame embeds params and survives an NDJSON round trip" {
+    let frame = Frame.request(42, verb_view_file, "{\"path\":\"/etc/hosts\"}", "key-abc")?
+    let lines = encode_line(frame)
+    assert lines == "{\"type\":\"req\",\"id\":42,\"verb\":\"view_file\",\"params\":{\"path\":\"/etc/hosts\"},\"idempotency_key\":\"key-abc\"}\n"
+
+    let decoded = decode_frames(lines)?
+    assert decoded.len() == 1
+    let got = decoded[0]
+    assert got.frame_type == type_request
+    assert got.id == .Some(42)
+    assert got.verb == verb_view_file
+    assert got.params == "{\"path\":\"/etc/hosts\"}"
+    assert got.idempotency_key == "key-abc"
+}
+
+test "error response omits result and preserves the error payload" {
+    let line = encode_line(Frame.error_response(11, err_code_bad_request, "missing path"))
+    assert line == "{\"type\":\"resp\",\"id\":11,\"error\":{\"code\":\"BAD_REQUEST\",\"message\":\"missing path\"}}\n"
+
+    let decoded = decode_frames(line)?
+    assert decoded.len() == 1
+    if decoded[0].error is .Some(error) {
+        assert error.code == err_code_bad_request
+        assert error.message == "missing path"
+    } else {
+        assert false
+    }
+    assert decoded[0].result.is_empty()
+}
+
+test "NDJSON decoder handles multiple frames and mutating verbs" {
+    let stream = encode_line(Frame.cancel(7))
+    stream.push(encode_line(Frame.hello(protocol_version, all_verbs())))
+    let decoded = decode_frames(stream)?
+    assert decoded.len() == 2
+    assert decoded[0].frame_type == type_cancel
+    assert decoded[0].id == .Some(7)
+    assert decoded[1].frame_type == type_hello
+    assert decoded[1].version == protocol_version
+    assert decoded[1].verbs.len() == 17
+    assert filesystem_verbs().len() == 6
+}
+
+test "request params must be a JSON object" {
+    assert request_rejected("[]")
+    assert request_rejected("{")
+    assert request_rejected("{} {}")
+}
+
+test "response result must be one valid JSON value" {
+    assert response_rejected("{")
+    assert response_rejected("1 2")
+}
+
+fn request_rejected(params_json: str) -> bool {
+    try {
+        let _ = Frame.request(1, verb_ping, params_json, "")?
+        false
+    } catch {
+        ProtocolError.InvalidParams => true,
+        ProtocolError.InvalidResult => false
+    }
+}
+
+fn response_rejected(result_json: str) -> bool {
+    try {
+        let _ = Frame.response(1, result_json)?
+        false
+    } catch {
+        ProtocolError.InvalidParams => false,
+        ProtocolError.InvalidResult => true
+    }
+}

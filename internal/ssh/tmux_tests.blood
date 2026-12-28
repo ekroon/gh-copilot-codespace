@@ -1,0 +1,61 @@
+namespace gh_copilot_codespace.ssh
+
+priv fn tmux_argv(command: str) -> Vec<str> {
+    ["gh", "codespace", "ssh", "-c", "demo", "--", "${gh_copilot_codespace.codespaceenv.build_shell_bootstrap()} && ${gh_copilot_codespace.tmux.mise_path} && $command"]
+}
+
+test "start_session bootstraps auth inside the tmux command" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        let c = Client.scripted("demo", [ExecReply { stdout: "/usr/bin/tmux\n" }, ExecReply {}])
+        defer c.release()
+        c.start_session("session-1", "git fetch origin", "/workspaces/repo")?
+
+        let name = std.os.shell_quote("copilot-session-1")
+        let session_command = "${gh_copilot_codespace.codespaceenv.build_shell_bootstrap()} && cd '/workspaces/repo' && git fetch origin"
+        let tmux_command = "tmux new-session -d -s $name -x 200 -y 50 ${std.os.shell_quote(session_command)} && tmux set-option -t $name remain-on-exit on"
+        let want: Vec<Vec<str>> = [tmux_argv("command -v tmux"), tmux_argv(tmux_command)]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "start_session reports a failing tmux command" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        let c = Client.scripted("demo", [ExecReply {}, ExecReply { stderr: "duplicate session\n", exit_code: 1 }])
+        defer c.release()
+        let message = try { c.start_session("s", "ls", "")?; "" } catch { SshError { message } => message.clone() }
+        assert message == "start session failed (exit 1): duplicate session"
+    }
+}
+
+test "ensure_tmux install failure returns an actionable message without raw stderr" {
+    provide { std.sys.Process.Test } {
+        let c = Client.scripted("demo", [
+            ExecReply { exit_code: 1 },
+            ExecReply { stderr: "curl: (6) Could not resolve host: mise.jdx.dev\n", exit_code: 2 },
+        ])
+        defer c.release()
+        let message = try { ensure_tmux(c)?; "" } catch { SshError { message } => message.clone() }
+        assert message == "failed to install tmux via mise (exit 2); verify that the codespace can run `mise use -g tmux`"
+        assert !message.contains("Could not resolve host")
+        assert c.exec_calls().len() == 2
+        assert c.take_logs() == [
+            "codespace-mcp: tmux not found, installing via mise...",
+            "codespace-mcp: tmux install via mise failed: curl: (6) Could not resolve host: mise.jdx.dev",
+        ]
+    }
+}
+
+test "ensure_tmux verification explains a shim PATH problem" {
+    provide { std.sys.Process.Test } {
+        let c = Client.scripted("demo", [
+            ExecReply { exit_code: 1 },
+            ExecReply {},
+            ExecReply { stderr: "tmux shim exists but is not on PATH\n", exit_code: 1 },
+        ])
+        defer c.release()
+        let message = try { ensure_tmux(c)?; "" } catch { SshError { message } => message.clone() }
+        assert message.starts_with("tmux installation completed but tmux is still unavailable")
+        assert message.contains("`$$HOME/.local/share/mise/shims` is not on PATH")
+        assert c.exec_calls().len() == 3
+    }
+}

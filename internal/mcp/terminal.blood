@@ -1,0 +1,131 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of open_shell's terminal launching (internal/mcp/server.go:1684-1790). The launcher is a
+// service so tests record requests instead of opening terminal tabs.
+
+@derive(std.Eq, std.Show)
+pub struct TerminalError {
+    pub message: str
+}
+
+/// Opens a local terminal tab running `command`.
+pub service TerminalLauncher {
+    fn open(command: str, title: str) fails { TerminalError };
+}
+
+/// Go `openTerminalTab`: COPILOT_TERMINAL selects cmux, ghostty, iterm2, macos or a custom
+/// `{}` template; unset auto-detects installed terminals.
+pub layer TerminalLauncher.Live: TerminalLauncher needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn open(command: str, title: str) fails { TerminalError } {
+        open_terminal_tab(command, title)?
+    }
+}
+
+pub const cmux_cli_path: str = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+
+/// The terminal kind `open_terminal_tab` uses: COPILOT_TERMINAL, else auto-detection.
+pub fn selected_terminal() -> str needs { std.sys.Fs, std.sys.Env } {
+    let terminal = std.sys.Env.var("COPILOT_TERMINAL") ?? ""
+    if !terminal.is_empty() {
+        return terminal
+    }
+    if (std.sys.Fs.exists(cmux_cli_path) ?? false) {
+        return "cmux"
+    }
+    if (std.sys.Fs.exists("/Applications/Ghostty.app") ?? false) {
+        return "ghostty"
+    }
+    if (std.sys.Fs.exists("/Applications/iTerm.app") ?? false) {
+        return "iterm2"
+    }
+    "macos"
+}
+
+priv fn open_terminal_tab(command: str, title: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TerminalError } {
+    let terminal = selected_terminal()
+    match terminal {
+        "cmux" => open_cmux_tab(command, title)?,
+        "ghostty" => run_command(["open", "-na", "Ghostty", "--args", "-e", command.clone()])?,
+        "iterm2" => run_command(["osascript", "-e", iterm2_script(command)])?,
+        "macos" => run_command(["osascript", "-e", macos_terminal_script(command)])?,
+        _ => run_command(["sh", "-c", std.text.replace(terminal, "{}", command)])?,
+    }
+}
+
+/// Go `openMacOSTab`'s AppleScript.
+pub fn macos_terminal_script(command: str) -> str {
+    "tell application \"Terminal\"\n\tactivate\n\tdo script \"${std.text.replace(command, "\"", "\\\"")}\"\nend tell"
+}
+
+/// Go `openITerm2Tab`'s AppleScript (quotes are escaped before backslashes, like Go).
+pub fn iterm2_script(command: str) -> str {
+    let escaped = std.text.replace(std.text.replace(command, "\"", "\\\""), "\\", "\\\\")
+    "tell application \"iTerm2\"\n\tactivate\n\ttell current window\n\t\tcreate tab with default profile command \"$escaped\"\n\tend tell\nend tell"
+}
+
+/// The first `surface:` field of `cmux new-surface` output (e.g. "OK surface:18 pane:5").
+pub fn cmux_surface_ref(output: str) -> str {
+    for field in std.text.split_whitespace(output) {
+        if field.starts_with("surface:") {
+            return field.clone()
+        }
+    }
+    ""
+}
+
+priv fn open_cmux_tab(command: str, title: str) needs { std.sys.Process, std.sys.Fs } fails { TerminalError } {
+    if !(std.sys.Fs.exists(cmux_cli_path) ?? false) {
+        fail TerminalError { message: "cmux CLI not found" }
+    }
+    let out = try {
+        std.sys.Process.run(std.sys.argv_command([cmux_cli_path, "new-surface", "--type", "terminal"]))?
+    } catch {
+        std.sys.Nonzero { output } => fail TerminalError { message: "cmux new-surface: ${exit_message(output.status)}" },
+        std.sys.IoError { kind, path } => fail TerminalError { message: "cmux new-surface: ${launch_message(kind, path)}" },
+    }
+    let surface = cmux_surface_ref(out.stdout)
+    if surface.is_empty() {
+        return
+    }
+    run_ignored([cmux_cli_path, "send", "--surface", surface.clone(), command.clone()])
+    run_ignored([cmux_cli_path, "send-key", "--surface", surface.clone(), "Enter"])
+    run_ignored([cmux_cli_path, "tab-action", "--action", "rename", "--tab", surface, "--title", title.clone()])
+}
+
+/// Runs a best-effort command whose failure Go ignores.
+priv fn run_ignored(argv: Vec<str>) needs { std.sys.Process } {
+    let _: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(argv))
+}
+
+priv fn run_command(argv: Vec<str>) needs { std.sys.Process } fails { TerminalError } {
+    try {
+        let _ = std.sys.Process.run(std.sys.argv_command(argv))?
+    } catch {
+        std.sys.Nonzero { output } => fail TerminalError { message: exit_message(output.status) },
+        std.sys.IoError { kind, path } => fail TerminalError { message: launch_message(kind, path) },
+    }
+}
+
+/// Renders a nonzero exit like Go's `*exec.ExitError` ("exit status N").
+priv fn exit_message(status: std.sys.Exit) -> str {
+    match status {
+        std.sys.Exit.Code { code } => "exit status $code",
+        std.sys.Exit.Signal { number } => "signal: $number",
+        std.sys.Exit.Unknown => "exit status unknown",
+    }
+}
+
+priv fn launch_message(kind: std.sys.IoKind, path: str) -> str {
+    gh_copilot_codespace.gotext.exec_error(path, kind, path)
+}
+
+/// Go `openShellHandler`.
+pub fn open_shell_handler(codespace_name: str) -> ToolResult needs { TerminalLauncher } {
+    let command = "gh codespace ssh -c $codespace_name"
+    try {
+        TerminalLauncher.open(command, "codespace: $codespace_name")?
+    } catch {
+        e => return tool_error("Failed to open shell: ${e.message}"),
+    }
+    tool_success("Opened SSH shell to codespace in a new terminal tab.")
+}

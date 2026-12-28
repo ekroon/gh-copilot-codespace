@@ -1,0 +1,326 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of cmd/gh-copilot-codespace/ide.go: forwards the Codespace's IDE (VS Code) sockets over SSH
+// and writes local lock files so Copilot CLI auto-connects.
+
+/// A lock file an IDE extension writes in `~/.copilot/ide/` (Go `ideLockFile`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct IdeLockFile {
+    @std.Json(rename: "socketPath")
+    pub socket_path: str = ""
+    pub scheme: str = ""
+    pub headers: Option<std.Map<str, str>> = .None
+    pub pid: i64 = 0
+    @std.Json(rename: "ideName")
+    pub ide_name: str = ""
+    pub timestamp: i64 = 0
+    @std.Json(rename: "workspaceFolders")
+    pub workspace_folders: Option<Vec<str>> = .None
+    @std.Json(rename: "isTrusted")
+    pub is_trusted: bool = false
+}
+
+/// One parsed remote lock file, keyed by its file name.
+pub struct IdeLock {
+    pub name: str,
+    pub lock: IdeLockFile,
+}
+
+pub const IDE_LOCK_BOUNDARY: str = "===IDE_LOCK_BOUNDARY==="
+pub const FORWARDED_LOCK_PREFIX: str = "copilot-codespace-"
+
+priv const FETCH_LOCKS_SCRIPT: str = r#"
+SEP="===IDE_LOCK_BOUNDARY==="
+DIR="$HOME/.copilot/ide"
+if [ -d "$DIR" ]; then
+  for f in "$DIR"/*.lock; do
+    [ -f "$f" ] || continue
+    echo "$SEP"
+    basename "$f"
+    cat "$f"
+  done
+  echo "$SEP"
+fi
+"#
+
+/// The remote batch-read script (Go `fetchIDELockFiles`).
+pub fn fetch_locks_script() -> str {
+    FETCH_LOCKS_SCRIPT.clone()
+}
+
+/// Go `shortHash`: the first 8 bytes of SHA-256, as lowercase hex.
+pub fn short_hash(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s))
+    let head: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 {
+        head.push(digest[i])
+        i += 1
+    }
+    std.text.to_hex(head)
+}
+
+priv fn workspace_folder_count(lock: view IdeLockFile) -> u64 {
+    match lock.workspace_folders {
+        .Some(folders) => folders.len(),
+        .None => 0,
+    }
+}
+
+/// Parses the boundary-separated script output into usable lock files, before the liveness check:
+/// each block's first line names the file and the rest is its JSON.
+pub fn parse_ide_lock_blocks(stdout: str) -> Vec<IdeLock> {
+    let result: Vec<IdeLock> = []
+    for part in stdout.split(IDE_LOCK_BOUNDARY) {
+        let block = part.trim()
+        if block.is_empty() {
+            continue
+        }
+        let .Some(pair) = cut(block, "\n") else {
+            continue
+        }
+        let name = pair.0.trim()
+        let content = pair.1.trim()
+        let decoded = try std.json.decode<IdeLockFile>(content)
+        let .Ok(lock) = decoded else {
+            continue
+        }
+        if lock.socket_path.is_empty() || lock.ide_name.is_empty() || workspace_folder_count(lock) == 0 {
+            continue
+        }
+        result.push(IdeLock { name, lock })
+    }
+    result
+}
+
+/// Go `fetchIDELockFiles`: the live lock files on the Codespace, sorted by file name.
+pub fn fetch_ide_lock_files(client: view gh_copilot_codespace.ssh.Client) -> Vec<IdeLock> needs { std.sys.Process } fails { LauncherError } {
+    let output = try {
+        client.exec(FETCH_LOCKS_SCRIPT)?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail LauncherError { message: "exec: $message" },
+    }
+    if output.exit_code != 0 {
+        fail LauncherError { message: "exit ${output.exit_code}: ${output.stderr.trim()}" }
+    }
+    if output.stdout.trim().is_empty() {
+        return []
+    }
+    let live: Vec<IdeLock> = []
+    for candidate in parse_ide_lock_blocks(output.stdout) {
+        let check = try client.exec("kill -0 ${candidate.lock.pid} 2>/dev/null && echo alive")
+        let alive = match move check {
+            .Ok(out) => out.stdout.contains("alive"),
+            .Err(_) => false,
+        }
+        if !alive {
+            continue
+        }
+        // Go keeps the last block of a repeated name in its map.
+        let kept: Vec<IdeLock> = []
+        for existing in live {
+            if existing.name != candidate.name {
+                kept.push(IdeLock { name: existing.name.clone(), lock: existing.lock.clone() })
+            }
+        }
+        kept.push(IdeLock { name: candidate.name.clone(), lock: candidate.lock.clone() })
+        live = kept
+    }
+    live.sort_by { a, b => if a.name < b.name { .Less } else if b.name < a.name { .Greater } else { .Equal } }
+    live
+}
+
+priv fn find_lock(locks: view Vec<IdeLock>, name: str) -> Option<IdeLockFile> {
+    for l in locks {
+        if l.name == name {
+            return .Some(l.lock.clone())
+        }
+    }
+    .None
+}
+
+/// Go `isLocalPIDRunning`.
+pub fn is_local_pid_running(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 {
+        return false
+    }
+    (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok()
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Go `cleanStaleIDEForwards`: removes forwarded lock files (and sockets) of dead launchers.
+pub fn clean_stale_ide_forwards(ide_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let listed = try std.sys.Fs.list(ide_dir)
+    let .Ok(entries) = listed else {
+        return
+    }
+    for entry in entries {
+        if !entry.name.starts_with(FORWARDED_LOCK_PREFIX) {
+            continue
+        }
+        let lock_path = std.path.join(ide_dir, entry.name)
+        let read: Option<str> = try std.sys.Fs.read_text(lock_path)
+        let .Some(data) = read else {
+            continue
+        }
+        let decoded = try std.json.decode<IdeLockFile>(data)
+        match move decoded {
+            .Err(_) => remove_quiet(lock_path),
+            .Ok(lock) => if !is_local_pid_running(lock.pid) {
+                remove_quiet(lock_path)
+                remove_quiet(lock.socket_path)
+            },
+        }
+    }
+}
+
+/// Go `probeSocket`: whether the Unix socket accepts a connection.
+pub fn probe_socket(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let connected = try std.sys.Unix.connect(path)
+    match move connected {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn forward_ok(client: view gh_copilot_codespace.ssh.Client, local: str, remote: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let forwarded = try client.forward_socket(local, remote)
+    if forwarded is .Err(_) {
+        return false
+    }
+    probe_socket(local)
+}
+
+priv fn write_mode_644(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o644)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    if written is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// The forwarded lock file Copilot reads: the local socket, our pid (Copilot's after exec), the
+/// current time and the remote workdir as the only workspace folder.
+pub fn forwarded_lock(remote: view IdeLockFile, local_socket: str, pid: i64, now_ms: i64, remote_workdir: str) -> IdeLockFile {
+    IdeLockFile {
+        socket_path: local_socket.clone(),
+        scheme: remote.scheme.clone(),
+        headers: remote.headers.clone(),
+        pid,
+        ide_name: remote.ide_name.clone(),
+        timestamp: now_ms,
+        workspace_folders: .Some([remote_workdir.clone()]),
+        is_trusted: remote.is_trusted,
+    }
+}
+
+/// Go `forwardIDEConnections`; returns how many IDE connections were forwarded.
+pub fn forward_ide_connections(client: view gh_copilot_codespace.ssh.Client, codespace_name: str, remote_workdir: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { LauncherError } {
+    if client.ssh_config_path().is_empty() {
+        return 0
+    }
+    let .Some(home) = std.sys.home_dir() else {
+        fail LauncherError { message: "getting home dir: $$HOME is not defined" }
+    }
+    let ide_dir = std.path.join(std.path.join(home, ".copilot"), "ide")
+    try {
+        std.sys.Fs.make_dir_all(ide_dir)?
+    } catch {
+        e => fail LauncherError { message: "creating IDE lock dir: ${io_text(e)}" },
+    }
+    clean_stale_ide_forwards(ide_dir)
+    let locks = try {
+        fetch_ide_lock_files(client)?
+    } catch {
+        LauncherError { message } => fail LauncherError { message: "fetching IDE lock files: $message" },
+    }
+    if locks.is_empty() {
+        return 0
+    }
+    let forwarded: u64 = 0
+    for entry in locks {
+        let name = entry.name.clone()
+        let lf = entry.lock.clone()
+        let hash = short_hash("$codespace_name:$name")
+        let local_socket = std.path.join(std.sys.temp_dir(), "copilot-ide-fwd-$hash.sock")
+
+        let first = try client.forward_socket(local_socket, lf.socket_path)
+        if first is .Err(e) {
+            err_out("  ⚠ IDE forward failed for ${lf.ide_name}: ${e.message}\n")
+            continue
+        }
+        if !probe_socket(local_socket) {
+            err_out("  ⚠ IDE socket for ${lf.ide_name} not responding, retrying...\n")
+            client.cancel_forward(local_socket, lf.socket_path)
+            remove_quiet(local_socket)
+            let refetched = try fetch_ide_lock_files(client)
+            let .Ok(fresh_locks) = refetched else {
+                err_out("  ⚠ IDE ${lf.ide_name}: could not re-fetch lock files, skipping\n")
+                continue
+            }
+            let fresh = find_lock(fresh_locks, name)
+            let changed: Option<IdeLockFile> = match fresh {
+                .Some(f) => if f.socket_path != lf.socket_path { .Some(f.clone()) } else { .None },
+                .None => .None,
+            }
+            match move changed {
+                .Some(fresh_lf) => {
+                    if forward_ok(client, local_socket, fresh_lf.socket_path) {
+                        lf = fresh_lf
+                        err_out("  ✓ IDE socket for ${lf.ide_name} recovered (new remote socket)\n")
+                    } else {
+                        remove_quiet(local_socket)
+                        err_out("  ⚠ IDE ${lf.ide_name}: retry failed, skipping\n")
+                        continue
+                    }
+                },
+                .None => {
+                    if forward_ok(client, local_socket, lf.socket_path) {
+                        if fresh is .Some(f) {
+                            lf = f.clone()
+                        }
+                        err_out("  ✓ IDE socket for ${lf.ide_name} recovered (re-forwarded)\n")
+                    } else {
+                        remove_quiet(local_socket)
+                        err_out("  ⚠ IDE ${lf.ide_name}: retry failed, skipping\n")
+                        continue
+                    }
+                },
+            }
+        } else {
+            // The socket answers, but VS Code may have restarted with a new nonce: refresh headers.
+            let refetched = try fetch_ide_lock_files(client)
+            if refetched is .Ok(fresh_locks) {
+                if find_lock(fresh_locks, name) is .Some(f) {
+                    lf.headers = f.headers.clone()
+                    lf.timestamp = f.timestamp
+                }
+            }
+        }
+
+        let pid = std.sys.Process.pid().to_i64()
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        let local = forwarded_lock(lf, local_socket, pid, now_ms, remote_workdir)
+        let data = std.json.encode_pretty(local)
+        let lock_path = std.path.join(ide_dir, "$FORWARDED_LOCK_PREFIX$hash.lock")
+        let written = try write_mode_644(lock_path, data)
+        if written is .Err(e) {
+            err_out("  ⚠ Failed to write IDE lock file: ${io_text(e)}\n")
+            continue
+        }
+        out("  ✓ IDE: ${lf.ide_name} (forwarded over SSH)\n")
+        forwarded += 1
+    }
+    forwarded
+}

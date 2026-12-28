@@ -1,0 +1,243 @@
+namespace gh_copilot_codespace.remote
+
+/// Bounds raw copy payloads before JSON/base64 amplification.
+pub const max_file_transfer_bytes: u64 = 16 * 1024 * 1024
+/// Bounds non-forced file and directory view content.
+pub const max_view_bytes: u64 = 20 * 1024
+/// Bounds a directory view across its entire traversal.
+pub const max_directory_entries: u64 = 1000
+/// Bounds grep output independently of its line limit.
+pub const max_grep_output_bytes: u64 = 1024 * 1024
+/// Bounds each file read by grep.
+pub const max_grep_input_bytes: u64 = max_file_transfer_bytes
+/// Bounds callers that do not provide a glob limit.
+pub const default_glob_limit: i64 = 1000
+/// Prevents callers from requesting an unbounded glob result.
+pub const max_glob_limit: i64 = 10000
+
+pub const view_kind_file: str = "file"
+pub const view_kind_directory: str = "directory"
+pub const view_kind_image: str = "image"
+
+pub const grep_mode_content: str = "content"
+pub const grep_mode_files_with_matches: str = "files_with_matches"
+pub const grep_mode_count: str = "count"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ViewRequest {
+    pub path: str = ""
+    @std.Json(rename: "view_range", omit_empty)
+    pub view_range: Vec<i64> = []
+    @std.Json(rename: "forceReadLargeFiles")
+    pub force_read_large_files: bool = false
+}
+
+/// Keeps `view_range` only when it is a `[start, end]` pair.
+pub fn ViewRequest.normalize(r: ViewRequest) -> ViewRequest {
+    let out = r.clone()
+    if out.view_range.len() != 2 {
+        out.view_range = []
+    }
+    out
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ViewResult {
+    @std.Json(omit_empty)
+    pub kind: str = ""
+    @std.Json(omit_empty)
+    pub content: str = ""
+    @std.Json(omit_empty)
+    pub entries: Vec<str> = []
+    pub truncated: bool = false
+    @std.Json(omit_empty)
+    pub limit: Option<i64> = .None
+    @std.Json(rename: "byte_limit", omit_empty)
+    pub byte_limit: Option<i64> = .None
+    @std.Json(rename: "mime_type", omit_empty)
+    pub mime_type: str = ""
+    @std.Json(rename: "base64_data", omit_empty)
+    pub base64_data: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrepRequest {
+    pub pattern: str = ""
+    @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub paths: Vec<str> = []
+    @std.Json(omit_empty)
+    pub glob: str = ""
+    @std.Json(rename: "output_mode", omit_empty)
+    pub output_mode: str = ""
+    @std.Json(rename: "type", omit_empty)
+    pub file_type: str = ""
+    @std.Json(rename: "-i")
+    pub case_insensitive: bool = false
+    @std.Json(rename: "-A", omit_empty)
+    pub after_context: Option<i64> = .None
+    @std.Json(rename: "-B", omit_empty)
+    pub before_context: Option<i64> = .None
+    @std.Json(rename: "-C", omit_empty)
+    pub context: Option<i64> = .None
+    @std.Json(rename: "-n", omit_empty)
+    pub line_numbers: Option<bool> = .None
+    @std.Json(rename: "head_limit", omit_empty)
+    pub head_limit: Option<i64> = .None
+    pub multiline: bool = false
+    @std.Json(omit_empty)
+    pub cwd: str = ""
+}
+
+/// Resolves `path`/`paths`, defaults the output mode to `content`, and line numbers to on for
+/// content output.
+pub fn GrepRequest.normalize(r: GrepRequest) -> GrepRequest {
+    let out = r.clone()
+    out.paths = search_paths(r.path, r.paths)
+    if out.path.is_empty() && out.paths.len() == 1 {
+        out.path = out.paths[0].clone()
+    }
+    if out.output_mode.is_empty() {
+        out.output_mode = grep_mode_content
+    }
+    if out.line_numbers.is_none() && out.output_mode == grep_mode_content {
+        out.line_numbers = .Some(true)
+    }
+    out
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrepResult {
+    @std.Json(omit_empty)
+    pub output: str = ""
+    @std.Json(rename: "output_mode", omit_empty)
+    pub output_mode: str = ""
+    @std.Json(omit_empty)
+    pub paths: Vec<str> = []
+    pub truncated: bool = false
+    @std.Json(omit_empty)
+    pub limit: Option<i64> = .None
+    @std.Json(rename: "byte_limit", omit_empty)
+    pub byte_limit: Option<i64> = .None
+    @std.Json(rename: "skipped_files", omit_empty)
+    pub skipped_files: Option<i64> = .None
+    @std.Json(rename: "input_byte_limit", omit_empty)
+    pub input_byte_limit: Option<i64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GlobRequest {
+    pub pattern: str = ""
+    @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub paths: Vec<str> = []
+    @std.Json(omit_empty)
+    pub cwd: str = ""
+    @std.Json(omit_empty)
+    pub limit: Option<i64> = .None
+}
+
+/// Resolves `path`/`paths` and clamps `limit` into `1..=max_glob_limit`, defaulting to
+/// `default_glob_limit`.
+pub fn GlobRequest.normalize(r: GlobRequest) -> GlobRequest {
+    let out = r.clone()
+    out.paths = search_paths(r.path, r.paths)
+    if out.path.is_empty() && out.paths.len() == 1 {
+        out.path = out.paths[0].clone()
+    }
+    out.limit = .Some(effective_glob_limit(r.limit))
+    out
+}
+
+pub fn GlobRequest.effective_limit(r: GlobRequest) -> i64 {
+    effective_glob_limit(r.limit)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GlobResult {
+    @std.Json(omit_empty)
+    pub output: str = ""
+    @std.Json(omit_empty)
+    pub paths: Vec<str> = []
+    pub truncated: bool = false
+    @std.Json(omit_empty)
+    pub limit: Option<i64> = .None
+}
+
+/// Fills default paths, records the effective limit, and truncates output to that many lines,
+/// preserving a trailing newline.
+pub fn bound_glob_result(result: GlobResult, req: GlobRequest) -> GlobResult {
+    let n = req.normalize()
+    let limit = n.effective_limit()
+    let out = result.clone()
+    if out.paths.is_empty() {
+        out.paths = n.paths.clone()
+    }
+    out.limit = .Some(limit)
+    if out.output.is_empty() {
+        return out
+    }
+    let trailing = out.output.ends_with("\n")
+    let body = if trailing { out.output[0..out.output.len() - 1].clone() } else { out.output.clone() }
+    let lines = body.split("\n")
+    if lines.len().to_i64() <= limit {
+        return out
+    }
+    let kept_lines = Vec<str>.new()
+    for line in lines[0..limit.to_u64()] {
+        kept_lines.push(line.clone())
+    }
+    let kept = std.text.join(kept_lines, "\n")
+    out.output = if trailing { "$kept\n" } else { kept }
+    out.truncated = true
+    out
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApplyPatchRequest {
+    pub patch: str = ""
+    @std.Json(omit_empty)
+    pub cwd: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApplyPatchResult {
+    @std.Json(omit_empty)
+    pub output: str = ""
+    @std.Json(rename: "files_changed", omit_empty)
+    pub files_changed: Option<i64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RootedReadRequest {
+    pub path: str = ""
+    pub root: str = ""
+}
+
+/// `data` is standard base64, matching the historical wire format for byte payloads.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RootedWriteRequest {
+    pub path: str = ""
+    pub root: str = ""
+    pub data: str = ""
+    pub overwrite: bool = false
+}
+
+priv fn search_paths(path: str, paths: Vec<str>) -> Vec<str> {
+    if !paths.is_empty() {
+        return paths.clone()
+    }
+    if !path.is_empty() {
+        return [path.clone()]
+    }
+    ["."]
+}
+
+priv fn effective_glob_limit(limit: Option<i64>) -> i64 {
+    match limit {
+        .Some(n) => if n <= 0 { default_glob_limit } else if n > max_glob_limit { max_glob_limit } else { n },
+        .None => default_glob_limit,
+    }
+}

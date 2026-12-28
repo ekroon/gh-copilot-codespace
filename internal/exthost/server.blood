@@ -1,0 +1,320 @@
+namespace gh_copilot_codespace.exthost
+
+// Go `runExtensionHostServer` (extension_host.go:147-337): a reader task decodes requests, the
+// coordinator answers `list_tools` inline and hands each `call_tool` to an elastic worker pool,
+// and one writer task owns the output stream. A host stop flag plays Go's `hostCtx`: it is set
+// by the parent, by a writer failure and at shutdown, and in-flight calls then answer
+// "context canceled". Flags rather than `CancelToken`s carry these signals because a
+// `WaitFlag.wait_cancel` also wakes when a `race` cancels its arm.
+
+priv const response_buffer: u64 = 64
+priv const writer_drain_wait_ns: u64 = 100000000
+
+/// What the reader, the writer and the parent watcher tell the coordinator.
+priv enum Ctl {
+    Request { request: Request },
+    DecodeError { message: str },
+    Eof,
+    Cancelled,
+}
+
+/// One `call_tool` for a worker.
+priv struct Job {
+    id: Option<std.json.Value>,
+    tool: str,
+    args: std.json.Value,
+}
+
+/// The server failed: Go's `decode request: ...` or `encode response: ...`.
+@derive(std.Eq, std.Show)
+pub struct ServeError {
+    pub message: str
+}
+
+/// Serves requests from `HostIo` until end of input, a decode error, a writer failure or until
+/// `parent` is set. `bootstrap` adds the optional `list_tools` members. Setting `parent` is a
+/// clean stop, like Go's `ctx` cancellation.
+pub fn serve(bootstrap: view Option<Bootstrap>, parent: view std.sync.WaitFlag) needs { std.tasks.Tasks, HostIo, HostRuntime } fails { ServeError } {
+    let host = std.sync.WaitFlag.new()
+    defer host.close()
+    let ctl = std.sync.Channel.new<Ctl>(0)
+    defer ctl.release()
+    let responses = std.sync.Channel.new<str>(response_buffer)
+    defer responses.release()
+    let stopped = std.sync.WaitFlag.new()
+    defer stopped.close()
+    let writer_error = std.sync.Shared.new_mutex<Option<str>>(.None)
+    defer writer_error.release_mutex()
+    let decode_error: Option<str> = .None
+    scope {
+        let reader = fork { read_requests(ctl) }
+        let writer = fork {
+            let e = writer_error.share()
+            defer e.release_mutex()
+            write_responses(responses, stopped, e, host)
+        }
+        let watcher = fork { watch_parent(ctl, parent, host) }
+        decode_error = coordinate(ctl, responses, stopped, host, bootstrap)
+        ctl.close()
+        host.notify_all()
+        responses.close()
+        let _ = stopped.wait_timeout(writer_drain_wait_ns)
+        HostIo.close_output()
+        writer.join_ok()
+        watcher.join_ok()
+        std.tasks.Task.cancel(move reader)
+    }
+    if decode_error is .Some(message) {
+        fail ServeError { message }
+    }
+    if (writer_error.with_mutex { e => e.clone() }) is .Some(message) {
+        fail ServeError { message: "encode response: $message" }
+    }
+}
+
+/// The coordinator loop; returns the decode error, if any, after joining every worker.
+priv fn coordinate(ctl: std.sync.Channel<Ctl>, responses: std.sync.Channel<str>, stopped: view std.sync.WaitFlag, host: view std.sync.WaitFlag, bootstrap: view Option<Bootstrap>) -> Option<str> needs { std.tasks.Tasks, HostRuntime } {
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer jobs.release()
+    let idle = std.sync.Shared.new_mutex<u64>(0)
+    defer idle.release_mutex()
+    let decode_error: Option<str> = .None
+    scope {
+        let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let next = try {
+                Option.Some(ctl.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => Option.None<Ctl>,
+            }
+            let .Some(msg) = next else { break }
+            let submit: Option<Job> = .None
+            let stop = false
+            match msg {
+                .Request { request } => submit = route(responses, stopped, host, request.clone(), bootstrap),
+                .DecodeError { message } => {
+                    decode_error = .Some(message.clone())
+                    stop = true
+                },
+                .Eof => stop = true,
+                .Cancelled => stop = true,
+            }
+            if stop {
+                break
+            }
+            if submit is .Some(job) {
+                if !reserve_idle(idle) {
+                    workers.push(fork {
+                        let i = idle.share()
+                        defer i.release_mutex()
+                        run_worker(jobs, responses, stopped, host, i)
+                    })
+                }
+                let _ = jobs.send(job.clone())
+            }
+        }
+        // Go keeps serving in-flight calls until they finish under the cancelled host context.
+        host.notify_all()
+        jobs.close()
+        workers.drain_with { move w => w.join_ok() }
+    }
+    decode_error
+}
+
+/// Answers `list_tools` and protocol errors inline; returns the job for a `call_tool`.
+priv fn route(responses: std.sync.Channel<str>, stopped: view std.sync.WaitFlag, host: view std.sync.WaitFlag, move req: Request, bootstrap: view Option<Bootstrap>) -> Option<Job> needs { std.tasks.Tasks, HostRuntime } {
+    if req.method == "list_tools" {
+        send_response(responses, stopped, host, response_line(req.id, .Result { json: bootstrap_json(HostRuntime.definitions(), bootstrap) }))
+        return .None
+    }
+    if req.method == "call_tool" {
+        if req.tool == "" {
+            send_response(responses, stopped, host, response_line(req.id, .Error { message: "missing tool" }))
+            return .None
+        }
+        let args = req.args ?? empty_args()
+        return .Some(Job { id: req.id, tool: req.tool, args })
+    }
+    send_response(responses, stopped, host, response_line(req.id, .Error { message: "unknown method ${gh_copilot_codespace.gotext.quote(req.method)}" }))
+    .None
+}
+
+priv fn reserve_idle(idle: std.sync.Shared<std.sync.Mutex<u64>>) -> bool {
+    idle.with_mutex { n =>
+        if n > 0 {
+            n -= 1
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A pool worker: runs calls until the job channel closes. Each job sent to the pool has a
+/// worker reserved for it, so calls run concurrently like Go's per-call goroutines.
+priv fn run_worker(jobs: std.sync.Channel<Job>, responses: std.sync.Channel<str>, stopped: view std.sync.WaitFlag, host: view std.sync.WaitFlag, idle: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.tasks.Tasks, HostRuntime } {
+    loop {
+        let next = try {
+            Option.Some(jobs.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None<Job>,
+        }
+        let .Some(job) = next else { break }
+        let payload = run_call(host, job.tool, job.args)
+        send_response(responses, stopped, host, response_line(job.id, payload))
+        idle.with_mutex { n => n += 1 }
+    }
+}
+
+/// Runs one call under the host's cancellation, like Go's `callCtx` derived from `hostCtx`.
+priv fn run_call(host: view std.sync.WaitFlag, tool: str, args: std.json.Value) -> Payload needs { std.tasks.Tasks, HostRuntime } {
+    if host.is_set() {
+        return .Error { message: "context canceled" }
+    }
+    race {
+        call_payload(tool, args),
+        cancelled_payload(host),
+    }
+}
+
+priv fn call_payload(tool: str, args: std.json.Value) -> Payload needs { HostRuntime } {
+    try {
+        .Result { json: call_result_json(HostRuntime.call(tool, args)?) }
+    } catch {
+        HostCallError { message } => .Error { message },
+    }
+}
+
+priv fn cancelled_payload(host: view std.sync.WaitFlag) -> Payload {
+    let _ = host.wait_cancel(.None)
+    .Error { message: "context canceled" }
+}
+
+/// Go `sendResponse`: the non-blocking fast path, then a send that gives up when the writer
+/// stops or the host is cancelled.
+priv fn send_response(responses: std.sync.Channel<str>, stopped: view std.sync.WaitFlag, host: view std.sync.WaitFlag, move line: str) needs { std.tasks.Tasks } {
+    match responses.try_send(line) {
+        .Ok(_) => {},
+        .Err(.Closed { item: _ }) => {},
+        .Err(.Full { item }) => {
+            if stopped.is_set() || host.is_set() {
+                return
+            }
+            race {
+                send_blocking(responses, item.clone()),
+                wait_stopped(host),
+                wait_stopped(stopped),
+            }
+        },
+    }
+}
+
+priv fn send_blocking(responses: std.sync.Channel<str>, move line: str) {
+    let _ = responses.send(line)
+}
+
+priv fn wait_stopped(flag: view std.sync.WaitFlag) {
+    let _ = flag.wait_cancel(.None)
+}
+
+/// The writer task: the single owner of the output stream. A write failure records the error,
+/// stops the host and drains the remaining responses so no worker blocks.
+priv fn write_responses(responses: std.sync.Channel<str>, stopped: view std.sync.WaitFlag, writer_error: std.sync.Shared<std.sync.Mutex<Option<str>>>, host: view std.sync.WaitFlag) needs { HostIo } {
+    let failed = false
+    loop {
+        let next = try {
+            Option.Some(responses.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None<str>,
+        }
+        let .Some(line) = next else { break }
+        if failed {
+            continue
+        }
+        try {
+            HostIo.write_line(line)?
+        } catch {
+            HostIoError { message } => {
+                failed = true
+                writer_error.with_mutex { e => e = .Some(message.clone()) }
+                stopped.notify_all()
+                host.notify_all()
+            },
+        }
+    }
+    stopped.notify_all()
+}
+
+/// Go's `case <-hostCtx.Done()`: stops the coordinator once the parent is cancelled or the
+/// writer has failed.
+priv fn watch_parent(ctl: std.sync.Channel<Ctl>, parent: view std.sync.WaitFlag, host: view std.sync.WaitFlag) needs { std.tasks.Tasks } {
+    race {
+        wait_stopped(parent),
+        wait_stopped(host),
+    }
+    host.notify_all()
+    // Fails harmlessly once the coordinator has finished and closed `ctl`.
+    let _ = ctl.send(Ctl.Cancelled)
+}
+
+/// The reader task: decodes concatenated JSON request values from `HostIo` (Go `json.Decoder`).
+priv fn read_requests(ctl: std.sync.Channel<Ctl>) needs { HostIo } {
+    let pending = Vec.new<u8>()
+    loop {
+        let chunk = try {
+            HostIo.read_chunk()?
+        } catch {
+            HostIoError { message } => {
+                let _ = ctl.send(Ctl.DecodeError { message: "decode request: $message" })
+                return
+            },
+        }
+        let eof = chunk.is_empty()
+        pending.push_bytes(chunk.view_of())
+        if !forward_docs(ctl, mut pending, eof) {
+            return
+        }
+        if eof {
+            let _ = ctl.send(Ctl.Eof)
+            return
+        }
+    }
+}
+
+/// Forwards every complete document in `pending` and drops its bytes; false once a decode
+/// error has been reported.
+priv fn forward_docs(ctl: std.sync.Channel<Ctl>, mut pending: Vec<u8>, eof: bool) -> bool {
+    let consumed: u64 = 0
+    let outcome = try {
+        let cursor = std.json.Cursor.new(pending.view_of())
+        loop {
+            let .Some(doc) = cursor.next_doc()? else { break }
+            consumed = cursor.offset()
+            match decode_request(doc.raw()?) {
+                .Ok { request } => {
+                    let _ = ctl.send(Ctl.Request { request: request.clone() })
+                },
+                .Err { message } => {
+                    let _ = ctl.send(Ctl.DecodeError { message: "decode request: $message" })
+                    return false
+                },
+            }
+        }
+        consumed = pending.len()
+        true
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            if found == std.json.Token.End && !eof {
+                true
+            } else {
+                let message = if found == std.json.Token.End { "unexpected EOF" } else { std.json.Bad { at, field, expected, found }.format_in(pending.view_of()) }
+                let _ = ctl.send(Ctl.DecodeError { message: "decode request: $message" })
+                false
+            }
+        },
+    }
+    if outcome && consumed > 0 {
+        pending.consume(consumed)
+    }
+    outcome
+}

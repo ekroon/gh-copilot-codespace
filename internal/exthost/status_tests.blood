@@ -1,0 +1,484 @@
+namespace gh_copilot_codespace.exthost
+
+// Native status tests (`native_status_test.go`): real temporary cache files, a scripted passive
+// probe in place of Go's `statusExecutor`, and `HostIo.Channels` collecting diagnostics.
+
+priv const probe_wait_ns: u64 = 2000000000
+
+/// Go `statusExecutor.RunBashIfConnected`: each probe reports `cwd timeout_ns git-query?` on
+/// `calls`, then answers the next scripted outcome; it blocks (until cancelled) while none is
+/// queued.
+priv layer StatusProbe.Scripted(outcomes: std.sync.Channel<ProbeOutcome>, calls: std.sync.Channel<str>): StatusProbe needs { std.sys.Process } {
+    fn probe(move target: gh_copilot_codespace.registry.ManagedCodespace, command: str, cwd: str, timeout_ns: u64) -> ProbeOutcome {
+        target.release()
+        let _ = calls.send("$cwd $timeout_ns ${command == STATUS_GIT_QUERY}")
+        try {
+            outcomes.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => ProbeOutcome.Failed { message: "script exhausted" },
+        }
+    }
+}
+
+/// Answers nothing: the host EOF test only needs a server with no calls.
+priv layer HostRuntime.Idle: HostRuntime {
+    fn definitions() -> Vec<gh_copilot_codespace.mcp.ToolDefinition> {
+        []
+    }
+    fn call(name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult fails { HostCallError } {
+        fail HostCallError { message: "unexpected call $name" }
+    }
+}
+
+priv fn fixture_info() -> gh_copilot_codespace.registry.CodespaceInfo {
+    gh_copilot_codespace.registry.CodespaceInfo { alias: "remote-fixture", name: "selected-codespace", workdir: "/workspaces/pinned", branch: "WRONG-startup" }
+}
+
+/// Go `statusFixture`: one registered Codespace pinned at `/workspaces/pinned`.
+priv fn fixture_registry(fake: view gh_copilot_codespace.remote.Fake) -> gh_copilot_codespace.registry.Registry needs { std.sys.Process } fails { gh_copilot_codespace.registry.RegistryError } {
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    let added = try reg.register(gh_copilot_codespace.registry.ManagedCodespace.fake(fixture_info(), fake))
+    if added is .Err(e) {
+        reg.release()
+        fail e
+    }
+    reg
+}
+
+priv fn write_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) {
+        fail e
+    }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Go `readStatus`: the decoded cache, which must be a private file.
+priv fn read_cache(path: str) -> StatusCache needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    assert (st.mode & 511u16) == 384u16
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?
+    decode_status_cache(data.view_of()) ?? StatusCache { error: "<undecodable>" }
+}
+
+priv fn seconds_ago(n: i64) -> std.time.Timestamp needs { std.sys.Clock } {
+    std.time.Timestamp { ns: std.sys.Clock.wall().ns - n * 1000000000 }
+}
+
+priv fn cached_branch(path: str) -> str needs { std.sys.Fs } {
+    match try read_cache(path) {
+        .Ok(c) => c.branch,
+        .Err(_) => "",
+    }
+}
+
+priv fn pause(ns: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ns)
+    never.close()
+}
+
+priv fn drain_count(ch: std.sync.Channel<str>) -> u64 {
+    let n = 0u64
+    while ch.try_recv() is .Ok(_) {
+        n = n + 1
+    }
+    n
+}
+
+priv fn contains_any(text: str, needles: Vec<str>) -> bool {
+    for n in needles {
+        if text.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+test "the renderer reports only a fresh, valid cache as a live branch" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let base = StatusCache { alias: "pinned", name: "remote-name", cwd: "/workspaces/remote", branch: "remote-topic", checked_at: .Some(seconds_ago(3)) }
+        // (name, reason, raw file text; "" means encode the changed record, "-" means no file)
+        let cases: Vec<(str, str, str, StatusCache)> = [
+            ("fresh", "", "", base.clone()),
+            ("missing", "unavailable", "-", base.clone()),
+            ("malformed", "malformed", "{", base.clone()),
+            ("trailing JSON", "malformed", "{} {}", base.clone()),
+            ("stale", "stale", "", StatusCache { checked_at: .Some(seconds_ago(31)), ..base.clone() }),
+            ("future", "future", "", StatusCache { checked_at: .Some(seconds_ago(-60)), ..base.clone() }),
+            ("zero timestamp", "malformed", "", StatusCache { checked_at: .None, ..base.clone() }),
+            ("bad version", "malformed", "", StatusCache { version: 9, ..base.clone() }),
+            ("disconnected clears old branch", "disconnected", "", StatusCache { error: "disconnected", ..base.clone() }),
+            ("empty branch", "unknown", "", StatusCache { branch: "", ..base.clone() }),
+        ]
+        for (name, reason, raw, status) in cases {
+            let _ = try std.sys.Fs.remove(path)
+            if raw.is_empty() {
+                write_mode(path, status.json(), 384u32)?
+            } else if raw != "-" {
+                write_mode(path, raw, 384u32)?
+            }
+            let line = render_status(path)
+            assert line.ends_with("\n") && line.split("\n").len() == 2
+            assert line.contains("checked")
+            if !reason.is_empty() {
+                assert line.contains("branch: unknown") && line.contains(reason) && !line.contains("remote-topic")
+            } else {
+                assert line.contains("pinned") && line.contains("/workspaces/remote") && line.contains("remote-topic") && line.contains("3s ago")
+                // Branch and age stay ahead of long paths on narrow terminals.
+                let cwd_at = line.find("/workspaces/remote") ?? 0
+                assert (line.find("remote-topic") ?? 999) < cwd_at && (line.find("3s ago") ?? 999) < cwd_at
+            }
+        }
+    }
+}
+
+test "the renderer line has Go's exact layout" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let at = seconds_ago(5)
+        write_mode(path, StatusCache { alias: "", name: "remote-name", cwd: "/w", branch: "main", checked_at: .Some(at) }.json(), 384u32)?
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: at.ns - at.ns % 1000000000 })
+        assert render_status(path) == "remote remote-name | branch: main | checked $stamp (5s ago) | cwd: /w\n"
+        let _ = try std.sys.Fs.remove(path)
+        assert render_status(path) == "remote unavailable | branch: unknown (cache unavailable; initializing or host unavailable) | checked unknown | cwd: unknown\n"
+    }
+}
+
+test "native-status requires exactly one absolute path" {
+    let bad: Vec<Vec<str>> = [[], ["relative.json"], ["/a", "/b"]]
+    for args in bad {
+        let r = try status_path_arg(args)
+        assert r == .Err(StatusUsageError { message: "usage: native-status ABS_PATH" })
+    }
+    let one: Vec<str> = ["/tmp/status.json"]
+    assert status_path_arg(one)? == "/tmp/status.json"
+}
+
+test "the cache record encodes like Go's json.Encoder" {
+    let s = StatusCache { alias: "a<b", name: "n", cwd: "/w", checked_at: .Some(std.time.Timestamp { ns: 1700000000123400000 }), branch: "", error: "e" }
+    assert s.json() == "{\"version\":1,\"alias\":\"a\\u003cb\",\"name\":\"n\",\"cwd\":\"/w\",\"checkedAt\":\"2023-11-14T22:13:20.1234Z\",\"error\":\"e\"}\n"
+    assert decode_status_cache(std.bytes.of_str(s.json()).view_of()) == .Some(s)
+    // Go's case-insensitive fields, null leaving a field alone and type errors.
+    assert decode_status_cache(std.bytes.of_str("{\"VERSION\":1,\"version\":null,\"Alias\":\"x\"}").view_of()) == .Some(StatusCache { alias: "x" })
+    assert decode_status_cache(std.bytes.of_str("{\"version\":1.0}").view_of()) == .None
+    assert decode_status_cache(std.bytes.of_str("{\"alias\":7}").view_of()) == .None
+    assert decode_status_cache(std.bytes.of_str("{\"checkedAt\":\"yesterday\"}").view_of()) == .None
+    assert decode_status_cache(std.bytes.of_str("[]").view_of()) == .None
+}
+
+test "status text strips escapes and controls, collapses spaces and truncates" {
+    assert status_text("\u{1b}[31malias\nforged", 64) == "alias forged"
+    assert status_text("/workspaces/\u{1b}]0;title\u{7}foo\rbar", 180) == "/workspaces/foo bar"
+    assert status_text("topic\u{1b}[0m\nother\u{202e}", 96) == "topic other"
+    assert status_text("a\u{9b}1;2mb\u{1b}(Bc\u{1b}]unterminated", 64) == "abcunterminated"
+    assert status_text("  x \t\u{a0} y\u{200b}z  ", 64) == "x yz"
+    assert status_text("héllo wörld", 5) == "héllo…"
+    assert status_text("short", 5) == "short"
+}
+
+test "the renderer neutralizes hostile cache text and requires a private file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let cache = StatusCache { alias: "\u{1b}[31malias\nforged", name: "remote", cwd: "/workspaces/\u{1b}]0;title\u{7}foo\rbar", branch: "topic\u{1b}[0m\nother\u{202e}", checked_at: .Some(seconds_ago(1)) }
+        write_mode(path, cache.json(), 384u32)?
+        let out = render_status(path)
+        assert !contains_any(out, ["\u{1b}", "\r", "\u{7}", "\u{202e}", "[31m"]) && out.split("\n").len() == 2
+        cache.error = "\u{1b}[31merror\n${"x".repeat(1000)}"
+        write_mode(path, cache.json(), 384u32)?
+        out = render_status(path)
+        assert !out.contains("branch: topic") && out.len() <= 500 && !contains_any(out, ["\u{1b}", "\r"])
+        set_mode(path, 420u32)?
+        out = render_status(path)
+        assert out.contains("branch: unknown") && out.contains("private")
+    }
+}
+
+test "each sample clears the previous success and keeps the pinned cwd" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, HostIo.Channels(input, output, logs), StatusProbe.Scripted(outcomes, calls) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let s = StatusSampler.new(reg, "remote-fixture", path)?
+        defer s.release()
+        let initial = read_cache(path)?
+        assert initial.branch == "" && initial.error.contains("initializing") && initial.cwd == "/workspaces/pinned"
+        // remote_cd after pinning must not redirect status.
+        let cs = reg.resolve("remote-fixture")?
+        cs.set_current_dir("/redirected/by/remote_cd")
+        cs.release()
+        let _ = outcomes.send(.Output { stdout: "live-topic\n", stderr: "", code: 0 })
+        let _ = outcomes.send(.Output { stdout: "detached@abc1234\n", stderr: "", code: 0 })
+        let _ = outcomes.send(.Output { stdout: "live-topic\n", stderr: "fatal: not a git repository", code: 128 })
+        let _ = outcomes.send(.Failed { message: "connection lost" })
+        let _ = outcomes.send(.Output { stdout: "", stderr: "cwd missing", code: 1 })
+        let _ = outcomes.send(.Output { stdout: "two\nlines", stderr: "", code: 0 })
+        let want: Vec<(str, str)> = [
+            ("live-topic", ""),
+            ("detached@abc1234", ""),
+            ("", "remote git/cwd exit 128: fatal: not a git repository"),
+            ("", "remote probe failed: connection lost"),
+            ("", "remote git/cwd exit 1: cwd missing"),
+            ("", "remote git returned invalid branch metadata"),
+        ]
+        for (branch, error) in want {
+            let got = s.sample()
+            assert got.branch == branch && got.error == error && got.cwd == "/workspaces/pinned" && got.checked_at is .Some(_)
+            assert calls.try_recv() == .Ok("/workspaces/pinned 2000000000 true")
+            s.publish(got)?
+            assert read_cache(path)?.branch == branch
+        }
+    }
+}
+
+test "a removed or replaced target is never probed, and only a live daemon is" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, HostIo.Channels(input, output, logs) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let s = StatusSampler.new(reg, "remote-fixture", path)?
+        defer s.release()
+        provide { StatusProbe.Scripted(outcomes, calls) } {
+            if reg.deregister("remote-fixture") is .Some(old) {
+                old.release()
+            }
+            let removed = s.sample()
+            assert removed.branch == "" && removed.error.contains("removed")
+            reg.register(gh_copilot_codespace.registry.ManagedCodespace.fake(fixture_info(), fake))?
+            let replaced = s.sample()
+            assert replaced.branch == "" && replaced.error.contains("replaced")
+            assert drain_count(calls) == 0
+        }
+        // The production probe: a scripted backend has no passive query, and a direct-SSH
+        // connection is never polled.
+        provide { std.Log.Null, StatusProbe.Live } {
+            let s2_dir = std.path.join(dir.path(), "fake.json")
+            let reg2 = fixture_registry(fake)?
+            defer reg2.release()
+            let s2 = StatusSampler.new(reg2, "remote-fixture", s2_dir)?
+            defer s2.release()
+            let got = s2.sample()
+            assert got.branch == "" && got.error.contains("passive status")
+            let reg3 = gh_copilot_codespace.registry.Registry.new()
+            defer reg3.release()
+            let conn = gh_copilot_codespace.transport.Conn.direct(gh_copilot_codespace.ssh.Client.new("must-never-connect"))
+            reg3.register(gh_copilot_codespace.registry.ManagedCodespace.live(fixture_info(), conn))?
+            let s3 = StatusSampler.new(reg3, "remote-fixture", std.path.join(dir.path(), "direct.json"))?
+            defer s3.release()
+            let direct = s3.sample()
+            assert direct.branch == "" && direct.error.contains("direct SSH polling disabled")
+        }
+    }
+}
+
+test "stopping the sampler cancels the probe, joins and writes disconnected" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), StatusProbe.Scripted(outcomes, calls) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let s = StatusSampler.new(reg, "remote-fixture", path)?
+        defer s.release()
+        let cs = reg.resolve("remote-fixture")?
+        cs.set_current_dir("/changed")
+        cs.release()
+        scope {
+            let task = fork { s.run(stop) }
+            // The first sample is immediate and blocks in the probe.
+            assert calls.recv_timeout(probe_wait_ns).is_ok()
+            stop.notify_all()
+            task.join_ok()
+        }
+        let got = read_cache(path)?
+        assert got.branch == "" && got.error.contains("disconnected") && got.cwd == "/workspaces/pinned"
+        assert drain_count(calls) == 0
+    }
+}
+
+test "end of host input stops the sampler" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), StatusProbe.Scripted(outcomes, calls), HostRuntime.Idle } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let sampler: Option<StatusSampler> = .Some(StatusSampler.new(reg, "remote-fixture", path)?)
+        input.close()
+        let none: Option<Bootstrap> = .None
+        let served = try serve_with_status(none, parent, sampler)
+        if move sampler is .Some(s) {
+            s.release()
+        }
+        assert served.is_ok()
+        assert !parent.is_set()
+        assert read_cache(path)?.error.contains("disconnected")
+    }
+}
+
+test "polling runs on its own clock, without overlap, independent of painting" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), StatusProbe.Scripted(outcomes, calls) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let s = StatusSampler.new(reg, "remote-fixture", path)?
+        defer s.release()
+        // Only the first probe answers; the second stays in flight until stopped.
+        let _ = outcomes.send(.Output { stdout: "polled-topic", stderr: "", code: 0 })
+        scope {
+            let task = fork { s.run(stop) }
+            assert calls.recv_timeout(probe_wait_ns).is_ok()
+            let until = std.sys.Clock.now() + 1000000000
+            while cached_branch(path) != "polled-topic" {
+                assert std.sys.Clock.now() < until
+                pause(1000000)
+            }
+            for _ in 0..25u64 {
+                assert render_status(path).contains("polled-topic")
+            }
+            // The next tick probes within two seconds, and a slow probe is never overlapped.
+            assert calls.recv_timeout(probe_wait_ns).is_ok()
+            pause(1250000000)
+            assert drain_count(calls) == 0
+            stop.notify_all()
+            task.join_ok()
+        }
+        assert drain_count(calls) == 0
+        assert read_cache(path)?.error.contains("disconnected")
+    }
+}
+
+test "cache write failures are surfaced" {
+    let input = std.sync.Channel.new<Vec<u8>>(1)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let outcomes = std.sync.Channel.new<ProbeOutcome>(0)
+    defer outcomes.release()
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), StatusProbe.Scripted(outcomes, calls) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "status.json")
+        let reg = fixture_registry(fake)?
+        defer reg.release()
+        let missing = try StatusSampler.new(reg, "remote-fixture", std.path.join(path, "missing/status.json"))
+        match move missing {
+            .Ok(s) => {
+                s.release()
+                assert false
+            },
+            .Err(e) => assert e.message.starts_with("initializing native status cache: "),
+        }
+        assert logs.try_recv().unwrap_or("").starts_with("native status cache: ")
+        let rel = try StatusSampler.new(reg, "remote-fixture", "status.json")
+        match move rel {
+            .Ok(s) => {
+                s.release()
+                assert false
+            },
+            .Err(e) => assert e.message == "native status cache must be an absolute path",
+        }
+        let s = StatusSampler.new(reg, "remote-fixture", path)?
+        defer s.release()
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        stop.notify_all()
+        s.run(stop)
+        assert logs.try_recv().unwrap_or("").starts_with("native status cache: ")
+    }
+}

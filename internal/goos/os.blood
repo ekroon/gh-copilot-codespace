@@ -1,0 +1,64 @@
+namespace gh_copilot_codespace.goos
+
+// Go `os` and `os/exec` semantics that std does not offer directly: mode-aware `MkdirAll`,
+// path-based `Chmod`, `ProcessState.ExitCode` and stdin-fed runs that tolerate EPIPE.
+
+/// Go `os.MkdirAll(path, mode)`: every missing directory gets `mode` (less the umask), and an
+/// existing directory, or a link to one, is fine.
+pub fn make_dir_all_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if existing is .Ok(info) {
+        if info.kind is .Dir {
+            return
+        }
+        fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != path {
+        make_dir_all_mode(parent, mode)?
+    }
+    let made = try std.sys.Fs.create_dir_mode(path, mode)
+    if made is .Err(e) {
+        let raced = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if raced is .Ok(info) {
+            if info.kind is .Dir {
+                return
+            }
+        }
+        fail e
+    }
+}
+
+/// Go `os.Chmod`, through a read descriptor because std has no path-based chmod.
+pub fn chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Go `ProcessState.ExitCode`: the exit code, or -1 for a signal or an unknown status.
+pub fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        _ => -1,
+    }
+}
+
+/// Runs `cmd` with `input` on its stdin. Like Go's `exec.Cmd`, a child that exits without reading
+/// all of its input (EPIPE) still reports its own exit status.
+pub fn run_with_stdin(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(cmd)?
+    let write_error: Option<std.sys.IoError> = .None
+    try {
+        child.write_all(input)?
+    } catch {
+        std.sys.IoError { kind, path } => if !(kind is .BrokenPipe) {
+            write_error = .Some(std.sys.IoError { kind, path: path.clone() })
+        },
+    }
+    let output = child.close()?
+    if write_error is .Some(e) {
+        fail e
+    }
+    output
+}

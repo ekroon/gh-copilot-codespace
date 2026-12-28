@@ -1,0 +1,254 @@
+namespace gh_copilot_codespace.mcp
+
+// Tool definitions ported verbatim from internal/mcp/server.go and lifecycle.go (names,
+// descriptions and JSON schemas must match the Go runtime byte for byte).
+
+pub fn remote_view_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("forceReadLargeFiles", prop_bool("When true, bypasses large-file safeguards if the remote executor supports it.")),
+        ("path", prop_string("Path to the file or directory to view")),
+        ("view_range", json_object([
+            ("description", json_str("Optional [start_line, end_line] range. Use -1 for end_line to read to end of file.")),
+            ("items", json_object([
+                ("type", json_str("integer")),
+            ])),
+            ("maxItems", json_int(2)),
+            ("minItems", json_int(2)),
+            ("type", json_str("array")),
+        ])),
+    ]
+    let description = "View a file or directory on the remote codespace. Supports local view-style ranges, large-file overrides, directory listings, and structured image or binary metadata when the executor provides them. Replaces the local 'view' tool."
+    tool_definition("remote_view", description, input_schema(properties, ["path"]))
+}
+
+pub fn remote_edit_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("new_str", prop_string("The replacement string")),
+        ("old_str", prop_string("The exact string to find and replace (must match exactly once)")),
+        ("path", prop_string("Path to the file to edit")),
+    ]
+    let description = "Edit a file on the remote codespace by replacing exactly one occurrence of old_str with new_str. Replaces the local 'edit' tool."
+    tool_definition("remote_edit", description, input_schema(properties, ["path", "old_str", "new_str"]))
+}
+
+pub fn remote_create_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("file_text", prop_string("Content of the file to create")),
+        ("path", prop_string("Path for the new file")),
+    ]
+    let description = "Create a new file on the remote codespace with the given content. Parent directories are created automatically. Replaces the local 'create' tool."
+    tool_definition("remote_create", description, input_schema(properties, ["path", "file_text"]))
+}
+
+pub fn remote_apply_patch_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("cwd", prop_string("Optional working directory for this call.")),
+        ("patch", prop_string("The canonical apply_patch payload beginning with '*** Begin Patch' and ending with '*** End Patch'.")),
+    ]
+    let description = "Apply a canonical apply_patch payload on the remote codespace. Replaces the local 'apply_patch' tool for repository changes that must happen remotely."
+    tool_definition("remote_apply_patch", description, input_schema(properties, ["patch"]))
+}
+
+pub fn remote_bash_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("command", prop_string("The bash command to execute")),
+        ("cwd", prop_string("Optional working directory for this call. Pass it explicitly for parallel-safe remote_bash usage instead of relying on remote_cd ordering.")),
+        ("description", prop_string("A short description of what this command does")),
+        ("initial_wait", prop_number("Seconds to wait for initial output in sync mode (default: 2). If the command hasn't completed, returns partial output and a shellId for follow-up reads with remote_read_bash. Use larger values for builds/tests when you want more inline output before switching to reads.")),
+        ("mode", prop_enum("Execution mode: 'sync' (default) waits briefly for quick completion before returning final output or a shellId, 'async' always returns a shellId for continued interaction", ["sync", "async"])),
+        ("shellId", prop_string("Session identifier for async mode. Auto-generated if not provided.")),
+    ]
+    let description = "Execute a bash command on the remote codespace. By default, it starts one lightweight non-PTY process, waits briefly for quick completion, and retains that same process under a shellId if it is still running. Use mode 'async' for stdin, PTY, or explicitly backgrounded commands. Replaces the local 'bash' tool."
+    tool_definition("remote_bash", description, input_schema(properties, ["command"]))
+}
+
+pub fn remote_grep_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("-A", prop_integer("Lines of context after each match")),
+        ("-B", prop_integer("Lines of context before each match")),
+        ("-C", prop_integer("Lines of context before and after each match")),
+        ("-i", prop_bool("Case insensitive search")),
+        ("-n", prop_bool("Show line numbers")),
+        ("codespace", codespace_param()),
+        ("cwd", prop_string("Optional working directory for this call. Pass it explicitly for parallel-safe remote_grep usage instead of relying on remote_cd ordering.")),
+        ("glob", prop_string("Glob pattern to filter files (e.g., '*.go', '*.ts')")),
+        ("head_limit", prop_integer("Limit output to the first N results")),
+        ("multiline", prop_bool("Enable multiline mode where patterns can span lines")),
+        ("output_mode", prop_enum("Output format", ["content", "files_with_matches", "count"])),
+        ("path", prop_string("Legacy single directory or file to search in (defaults to '.' within cwd)")),
+        ("paths", json_object([
+            ("description", json_str("A single path or multiple paths to search in (defaults to '.' within cwd)")),
+            ("oneOf", json_list([json_object([
+                ("type", json_str("string")),
+            ]), json_object([
+                ("items", json_object([
+                    ("type", json_str("string")),
+                ])),
+                ("type", json_str("array")),
+            ])])),
+        ])),
+        ("pattern", prop_string("The regex pattern to search for")),
+        ("type", prop_string("File type filter (e.g., 'go', 'ts', 'py')")),
+    ]
+    let description = "Search file contents on the remote codespace with local rg-style options. Replaces the local 'rg' tool."
+    tool_definition("remote_grep", description, input_schema(properties, ["pattern"]))
+}
+
+pub fn remote_glob_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("cwd", prop_string("Optional working directory for this call. Pass it explicitly for parallel-safe remote_glob usage instead of relying on remote_cd ordering.")),
+        ("limit", json_object([
+            ("description", json_str("Maximum number of matches to return (defaults to 1000, capped at 10000).")),
+            ("maximum", json_int(10000)),
+            ("minimum", json_int(1)),
+            ("type", json_str("integer")),
+        ])),
+        ("path", prop_string("Legacy single directory to search in (defaults to '.' within cwd)")),
+        ("paths", json_object([
+            ("description", json_str("A single directory or multiple directories to search in (defaults to '.' within cwd)")),
+            ("oneOf", json_list([json_object([
+                ("type", json_str("string")),
+            ]), json_object([
+                ("items", json_object([
+                    ("type", json_str("string")),
+                ])),
+                ("type", json_str("array")),
+            ])])),
+        ])),
+        ("pattern", prop_string("The glob pattern to match files against (e.g., '*.go', '**/*.ts')")),
+    ]
+    let description = "Find files matching a glob pattern on the remote codespace with local glob-style path selection. Replaces the local 'glob' tool."
+    tool_definition("remote_glob", description, input_schema(properties, ["pattern"]))
+}
+
+pub fn remote_write_bash_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("delay", prop_number("Maximum seconds to wait for the session to complete before returning current output (default: 2). Returns sooner when the session completes.")),
+        ("input", prop_string("The input to send. Can include special keys like {enter}, {up}, {down}.")),
+        ("shellId", prop_string("The session ID returned by remote_bash when it keeps a session open")),
+    ]
+    let description = "Send input to an async remote bash session on the codespace, then wait for completion or the requested delay before returning output. Sync process sessions are non-interactive. Supports special keys: {enter}, {up}, {down}, {left}, {right}, {backspace}. Replaces the local 'write_bash' tool."
+    tool_definition("remote_write_bash", description, input_schema(properties, ["shellId"]))
+}
+
+pub fn remote_read_bash_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("delay", prop_number("Maximum seconds to wait for the session to complete before returning current output (default: 2). Returns sooner when the session completes.")),
+        ("shellId", prop_string("The session ID returned by remote_bash when it keeps a session open")),
+    ]
+    let description = "Wait for a remote bash session to complete, then return its last 100 lines of output. If the requested delay expires first, returns current output so the session can be checked again. Replaces the local 'read_bash' tool."
+    tool_definition("remote_read_bash", description, input_schema(properties, ["shellId"]))
+}
+
+pub fn remote_stop_bash_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("shellId", prop_string("The session ID to stop")),
+    ]
+    let description = "Stop a remote bash session on the codespace. Replaces the local 'stop_bash' tool."
+    tool_definition("remote_stop_bash", description, input_schema(properties, ["shellId"]))
+}
+
+pub fn remote_list_bash_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+    ]
+    let description = "List active remote bash sessions on the codespace. Replaces the local 'list_bash' tool."
+    tool_definition("remote_list_bash", description, input_schema(properties, []))
+}
+
+pub fn remote_copy_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("destination", prop_string("Local file path or remote URI like cs://github/src/app.go. One side must be local and the other remote.")),
+        ("overwrite", prop_bool("Overwrite the destination if it already exists (default: false).")),
+        ("source", prop_string("Local file path or remote URI like cs://github/src/app.go. Remote paths are relative to the codespace workdir.")),
+    ]
+    let description = "Copy one file between the local working directory and a connected codespace. Use local paths for local files and cs://<alias>/<path> for remote files under that codespace's workdir (aliases come from list_codespaces). Direction is inferred from source and destination. This is a one-time copy, not synchronization; destination files are not overwritten unless overwrite=true."
+    tool_definition("remote_copy", description, input_schema(properties, ["source", "destination"]))
+}
+
+pub fn open_shell_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+    ]
+    let description = "Open an interactive SSH shell to the codespace in a new terminal tab/window. Use this when the user asks for a shell, terminal, or SSH access to the codespace."
+    tool_definition("open_shell", description, input_schema(properties, []))
+}
+
+pub fn remote_cd_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+        ("path", prop_string("The directory path to change to on the codespace")),
+    ]
+    let description = "Change the default working directory on the remote codespace for later sequential remote_bash, remote_grep, and remote_glob calls that omit cwd. For parallel calls, pass cwd explicitly instead of relying on remote_cd ordering. The directory must exist on the codespace."
+    tool_definition("remote_cd", description, input_schema(properties, ["path"]))
+}
+
+pub fn remote_cwd_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", codespace_param()),
+    ]
+    let description = "Get the current default working directory used by remote_bash, remote_grep, and remote_glob when cwd is not provided."
+    tool_definition("remote_cwd", description, input_schema(properties, []))
+}
+
+pub fn list_codespaces_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = []
+    let description = "List codespaces that are currently connected in this session, with their aliases, repositories, branches, and working directories."
+    tool_definition("list_codespaces", description, input_schema(properties, []))
+}
+
+pub fn list_available_codespaces_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = []
+    let description = "List all GitHub Codespaces available to connect to (runs gh codespace list locally). Use this to discover codespaces before connecting with connect_codespace."
+    tool_definition("list_available_codespaces", description, input_schema(properties, []))
+}
+
+pub fn get_codespace_options_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("repository", prop_string("Repository in owner/repo format (e.g., 'github/github')")),
+    ]
+    let description = "Get available machine types and devcontainer configurations for a repository. Use this before create_codespace to see what options are available."
+    tool_definition("get_codespace_options", description, input_schema(properties, ["repository"]))
+}
+
+pub fn create_codespace_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("alias", prop_string("Local alias for the codespace (optional, derived from repo name)")),
+        ("branch", prop_string("Branch to checkout (optional, uses default branch if omitted)")),
+        ("default_permissions", prop_bool("Use default permissions without authorization prompt (default: false). Set to true only if the user explicitly agrees to skip the permissions review.")),
+        ("devcontainer_path", prop_string("Path to devcontainer.json from get_codespace_options (e.g., '.devcontainer/devcontainer.json')")),
+        ("display_name", prop_string("Display name for the codespace (max 48 chars, defaults to branch name)")),
+        ("machine_type", prop_string("Machine type name from get_codespace_options (e.g., 'xLargePremiumLinux')")),
+        ("repository", prop_string("Repository in owner/repo format (e.g., 'github/github')")),
+    ]
+    let description = "Create a new GitHub Codespace, wait for it to be ready, and connect to it. This operation may take 1-3 minutes. Use get_codespace_options first to see available machine types and devcontainer configs for the repository."
+    tool_definition("create_codespace", description, input_schema(properties, ["repository"]))
+}
+
+pub fn connect_codespace_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("alias", prop_string("Local alias (optional, derived from codespace name)")),
+        ("name", prop_string("Codespace name (from gh codespace list)")),
+    ]
+    let description = "Connect to an existing GitHub Codespace that is not yet in the current session. May take 30-60 seconds for SSH setup and exec agent deployment."
+    tool_definition("connect_codespace", description, input_schema(properties, ["name"]))
+}
+
+pub fn delete_codespace_tool() -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = [
+        ("codespace", prop_string("Codespace alias to disconnect")),
+        ("delete", prop_bool("If true, also delete the codespace from GitHub (default: false, just disconnects)")),
+    ]
+    let description = "Disconnect and optionally delete a codespace from the current session."
+    tool_definition("delete_codespace", description, input_schema(properties, ["codespace"]))
+}
+

@@ -1,0 +1,287 @@
+namespace gh_copilot_codespace.transport
+
+// Go: cmd/gh-copilot-codespace/daemon_wire.go plus the SSH setup and helper deployment steps of
+// internal/mcp/lifecycle.go. One connected Codespace is its SSH client (multiplexing, per-call
+// helper) and, unless the user opted out or the dial failed, a persistent daemon connection.
+
+/// One connected Codespace: the daemon connection when available, else the per-call helper over
+/// SSH. Linear: `share()` for each concurrent user, `release()` every handle.
+pub struct Conn {
+    ssh: gh_copilot_codespace.ssh.Client,
+    daemon: Option<gh_copilot_codespace.daemonclient.Client>,
+}
+
+/// Wraps an SSH client that is already set up (multiplexing, helper) without a daemon.
+pub fn Conn.direct(move ssh: gh_copilot_codespace.ssh.Client) -> Conn {
+    Conn { ssh, daemon: .None }
+}
+
+pub fn Conn.share(c: view Conn) -> Conn {
+    let daemon: Option<gh_copilot_codespace.daemonclient.Client> = match c.daemon {
+        .Some(d) => .Some(d.share()),
+        .None => .None,
+    }
+    Conn { ssh: c.ssh.share(), daemon }
+}
+
+pub fn Conn.release(move c: Conn) needs { std.sys.Process } {
+    let Conn { ssh, daemon } = move c
+    ssh.release()
+    match move daemon {
+        .Some(d) => d.release(),
+        .None => {},
+    }
+}
+
+/// Verified remote helper path; empty before deployment.
+pub fn Conn.helper_path(c: view Conn) -> str {
+    c.ssh.helper_path()
+}
+
+/// Whether operations go over a persistent daemon connection rather than per-call SSH.
+pub fn Conn.uses_daemon(c: view Conn) -> bool {
+    c.daemon is .Some(_)
+}
+
+/// Sets the directory empty working directories and relative paths resolve against, on both
+/// backends.
+pub fn Conn.set_workdir(c: view Conn, dir: str) {
+    c.ssh.set_workdir(dir)
+    match c.daemon {
+        .Some(d) => d.set_workdir(dir),
+        .None => {},
+    }
+}
+
+/// Runs `command` only over an already-live daemon connection: it never wakes the Codespace,
+/// reconnects or replays (native status sampling). Without a daemon it is `Unavailable`.
+pub fn Conn.run_bash_if_connected(c: view Conn, command: str, cwd: str, timeout_ns: u64) -> gh_copilot_codespace.remote.BashOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } fails { gh_copilot_codespace.remote.RemoteError } {
+    let .Some(d) = c.daemon else {
+        fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: "no live daemon connection" }
+    }
+    provide { gh_copilot_codespace.daemontransport.Transport.Ssh(c.ssh) } {
+        d.run_bash_if_connected(command, cwd, timeout_ns)?
+    }
+}
+
+/// Closes the daemon connection (and its transport) for every handle; later operations use SSH.
+pub fn Conn.close(c: view Conn) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    match c.daemon {
+        .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(c.ssh) } { d.close() },
+        .None => {},
+    }
+}
+
+/// Forwards the SSH client's buffered `codespace-mcp:` diagnostics (Go wrote them to stderr).
+pub fn Conn.flush_logs(c: view Conn) needs { std.Log } {
+    forward_logs(c.ssh)
+}
+
+priv fn forward_logs(ssh: view gh_copilot_codespace.ssh.Client) needs { std.Log } {
+    for line in ssh.take_logs() {
+        std.Log.warn(line)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConnectRequest {
+    pub codespace_name: str
+    pub repository: str = ""
+}
+
+/// Establishes connections. Production: `Connector.Live` (SSH setup, helper deploy, daemon dial
+/// with helper-SSH fallback). Tests supply their own layers.
+pub service Connector {
+    fn connect(req: ConnectRequest) -> Conn fails { gh_copilot_codespace.remote.RemoteError };
+}
+
+pub layer Connector.Live: Connector needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    fn connect(req: ConnectRequest) -> Conn fails { gh_copilot_codespace.remote.RemoteError } {
+        connect_live(req)?
+    }
+}
+
+/// Go lifecycle connect: SSH multiplexing (fatal), helper deployment and verification (warned),
+/// then the daemon dial unless `COPILOT_CODESPACE_NO_DAEMON` opts out (failure falls back to SSH).
+pub fn connect_live(req: ConnectRequest) -> Conn needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } fails { gh_copilot_codespace.remote.RemoteError } {
+    connect_client(gh_copilot_codespace.ssh.Client.new(req.codespace_name))?
+}
+
+/// `connect_live` over a given (possibly scripted) SSH client. Client diagnostics are forwarded
+/// after each step so they interleave with the warnings in Go's stderr order.
+pub fn connect_client(move ssh: gh_copilot_codespace.ssh.Client) -> Conn needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } fails { gh_copilot_codespace.remote.RemoteError } {
+    let setup_error = try {
+        ssh.setup_multiplexing()?
+        ""
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => message.clone(),
+    }
+    forward_logs(ssh)
+    if !setup_error.is_empty() {
+        ssh.release()
+        fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: setup_error }
+    }
+    deploy_verified_helper(ssh, ssh.codespace_name())
+    forward_logs(ssh)
+    let conn = dial_daemon(move ssh)
+    conn.flush_logs()
+    conn
+}
+
+/// Deploys the helper and keeps it only when the client selected exactly the deployed path.
+pub fn deploy_verified_helper(ssh: view gh_copilot_codespace.ssh.Client, codespace_name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.Log } {
+    let deployed = try {
+        let path = ssh.deploy_helper()?
+        let selected = ssh.helper_path()
+        if selected.is_empty() || selected != path {
+            std.Log.warn("  ⚠ exec agent deploy returned an unverified helper path ${std.json.encode(path)} for $codespace_name")
+        }
+        path
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => {
+            std.Log.warn("  ⚠ exec agent deploy failed for $codespace_name: $message")
+            ""
+        },
+    }
+    let _ = deployed
+}
+
+/// Go `wrapExecutorWithDaemon`: dials a daemon over `ssh` unless disabled; a failed dial is
+/// logged and leaves the per-call SSH backend in place.
+pub fn dial_daemon(move ssh: gh_copilot_codespace.ssh.Client) -> Conn needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    if gh_copilot_codespace.daemon.daemon_disabled() {
+        return Conn.direct(move ssh)
+    }
+    let dialed = try {
+        let client = provide { gh_copilot_codespace.daemontransport.Transport.Ssh(ssh) } {
+            gh_copilot_codespace.daemonclient.dial(gh_copilot_codespace.daemonclient.Timeouts {})?
+        }
+        Option.Some(client)
+    } catch {
+        gh_copilot_codespace.remote.RemoteError.Failed { code, message } => log_dial_failure(ssh, if code.is_empty() { message.clone() } else { "$code: $message" }),
+        gh_copilot_codespace.remote.RemoteError.Unavailable { message } => log_dial_failure(ssh, message),
+        gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost } => log_dial_failure(ssh, lost.summary()),
+    }
+    match move dialed {
+        .Some(d) => {
+            let workdir = ssh.workdir()
+            if !workdir.is_empty() {
+                d.set_workdir(workdir)
+            }
+            Conn { ssh, daemon: .Some(d) }
+        },
+        .None => Conn.direct(move ssh),
+    }
+}
+
+priv fn log_dial_failure(ssh: view gh_copilot_codespace.ssh.Client, message: str) -> Option<gh_copilot_codespace.daemonclient.Client> needs { std.Log } {
+    std.Log.warn("daemon: dial failed for ${ssh.codespace_name()}, falling back to ssh: $message")
+    .None
+}
+
+/// Routes every Remote op over `conn`: the daemon when connected, else the per-call SSH helper.
+/// The daemon never replays in-flight operations (see `ConnectionLost`).
+pub layer gh_copilot_codespace.remote.Remote.Live(conn: view Conn): gh_copilot_codespace.remote.Remote needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.view(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.view(req)? },
+        }
+    }
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.grep(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.grep(req)? },
+        }
+    }
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.glob(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.glob(req)? },
+        }
+    }
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.apply_patch(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.apply_patch(req)? },
+        }
+    }
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.edit_file(path, old_str, new_str)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.edit_file(path, old_str, new_str)? },
+        }
+    }
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.create_file(path, content, allow_overwrite)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.create_file(path, content, allow_overwrite)? },
+        }
+    }
+    fn read_file_rooted(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.read_file_rooted(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.read_file_rooted(req)? },
+        }
+    }
+    fn write_file_rooted(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.write_file_rooted(req)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.write_file_rooted(req)? },
+        }
+    }
+    fn run_bash(command: str, cwd: str) -> gh_copilot_codespace.remote.BashOutput fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.run_bash(command, cwd)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.run_bash(command, cwd)? },
+        }
+    }
+    fn start_session(session_id: str, command: str, cwd: str, kind: gh_copilot_codespace.remote.SessionKind) fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.start_session(session_id, command, cwd, kind)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.start_session(session_id, command, cwd, kind)? },
+        }
+    }
+    fn write_session(session_id: str, input: str) fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.write_session(session_id, input)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.write_session(session_id, input)? },
+        }
+    }
+    fn read_session(session_id: str) -> str fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.read_session(session_id)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.read_session(session_id)? },
+        }
+    }
+    fn wait_session(session_id: str, timeout_ms: i64) -> gh_copilot_codespace.remote.SessionWait fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.wait_session(session_id, timeout_ms)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.wait_session(session_id, timeout_ms)? },
+        }
+    }
+    fn stop_session(session_id: str) fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.stop_session(session_id)? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.stop_session(session_id)? },
+        }
+    }
+    fn list_sessions() -> str fails { gh_copilot_codespace.remote.RemoteError } {
+        match conn.daemon {
+            .Some(d) => provide { gh_copilot_codespace.daemontransport.Transport.Ssh(conn.ssh) } { d.list_sessions()? },
+            .None => provide { gh_copilot_codespace.remote.Remote.HelperSsh(conn.ssh) } { gh_copilot_codespace.remote.Remote.list_sessions()? },
+        }
+    }
+    fn supports_process_sessions() -> bool {
+        match conn.daemon {
+            .Some(d) => d.supports_process_sessions(),
+            .None => false,
+        }
+    }
+    fn supports_wait_session() -> bool {
+        match conn.daemon {
+            .Some(d) => d.supports_wait_session(),
+            .None => false,
+        }
+    }
+}

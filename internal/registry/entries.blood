@@ -1,0 +1,73 @@
+namespace gh_copilot_codespace.registry
+
+// Go: cmd/gh-copilot-codespace/main.go `registryEntry` / `registryFromJSON` and
+// extension_tools.go `extensionHostEnv`. The launcher hands its connected Codespaces to the
+// extension host as `CODESPACE_REGISTRY`; only this package reads and writes that JSON.
+
+/// The `CODESPACE_REGISTRY` form of one connected Codespace.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Entry {
+    pub alias: str = ""
+    pub name: str = ""
+    pub repository: str = ""
+    pub branch: str = ""
+    pub workdir: str = ""
+    @std.Json(rename: "helperPath", omit_empty)
+    pub helper_path: str = ""
+    /// The helper path under its pre-helper name, still accepted from older launchers.
+    @std.Json(rename: "execAgent", omit_empty)
+    pub legacy_exec_agent: str = ""
+}
+
+/// The remote helper to restore: `helperPath`, else the legacy `execAgent`.
+pub fn Entry.restored_helper_path(e: view Entry) -> str {
+    if e.helper_path.is_empty() { e.legacy_exec_agent.clone() } else { e.helper_path.clone() }
+}
+
+pub fn Entry.info(e: view Entry) -> CodespaceInfo {
+    CodespaceInfo {
+        alias: e.alias.clone(),
+        name: e.name.clone(),
+        repository: e.repository.clone(),
+        branch: e.branch.clone(),
+        workdir: e.workdir.clone(),
+        helper_path: e.restored_helper_path(),
+    }
+}
+
+pub fn entry_of(info: view CodespaceInfo) -> Entry {
+    Entry {
+        alias: info.alias.clone(),
+        name: info.name.clone(),
+        repository: info.repository.clone(),
+        branch: info.branch.clone(),
+        workdir: info.workdir.clone(),
+        helper_path: info.helper_path.clone(),
+    }
+}
+
+/// `CODESPACE_REGISTRY` for every registered Codespace, in alias order; `null` when there are
+/// none (Go marshals the nil slice).
+pub fn Registry.entries_json(r: view Registry) -> str {
+    let entries: Vec<Entry> = []
+    for info in r.all() {
+        entries.push(entry_of(info))
+    }
+    if entries.is_empty() {
+        return "null"
+    }
+    std.json.encode(entries)
+}
+
+/// Parses `CODESPACE_REGISTRY`; `null` or blank is no Codespaces.
+pub fn parse_entries(data: str) -> Vec<Entry> fails { RegistryError } {
+    let trimmed = data.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return []
+    }
+    try {
+        std.json.decode<Vec<Entry>>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail RegistryError { message: "parsing registry: invalid JSON array of codespace entries" },
+    }
+}

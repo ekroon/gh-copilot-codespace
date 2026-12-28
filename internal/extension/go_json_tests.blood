@@ -1,0 +1,55 @@
+namespace gh_copilot_codespace.extension
+
+test "go_quote escapes like Go json.Marshal" {
+    std.test.assert_eq_str("plain", go_quote("abc"), "\"abc\"")
+    std.test.assert_eq_str("quote and backslash", go_quote("a\"b\\c"), "\"a\\\"b\\\\c\"")
+    std.test.assert_eq_str("short escapes", go_quote("\n\r\t\u{8}\u{c}"), "\"\\n\\r\\t\\b\\f\"")
+    std.test.assert_eq_str("control", go_quote("\u{1}\u{1f}"), "\"\\u0001\\u001f\"")
+    std.test.assert_eq_str("html", go_quote("<a href='x'>&</a>"), "\"\\u003ca href='x'\\u003e\\u0026\\u003c/a\\u003e\"")
+    std.test.assert_eq_str("line separators", go_quote("a\u{2028}b\u{2029}c"), "\"a\\u2028b\\u2029c\"")
+    std.test.assert_eq_str("del and unicode stay raw", go_quote("\u{7f}é✓"), "\"\u{7f}é✓\"")
+}
+
+test "go_compact drops whitespace outside strings and escapes HTML" {
+    std.test.assert_eq_str("object", go_compact(" { \"a b\" : [ 1 , 2 ] ,\n\t\"c\":\"<x>\" } "), "{\"a b\":[1,2],\"c\":\"\\u003cx\\u003e\"}")
+    std.test.assert_eq_str("escaped quote", go_compact("\"a\\\" b\""), "\"a\\\" b\"")
+}
+
+test "go_indent matches MarshalIndent with two spaces" {
+    std.test.assert_eq_str("empty containers", go_indent("{\"a\":{},\"b\":[]}"), "{\n  \"a\": {},\n  \"b\": []\n}")
+    std.test.assert_eq_str("nested", go_indent("{\"a\":{\"b\":[1,\"x,y:{\"]}}"), "{\n  \"a\": {\n    \"b\": [\n      1,\n      \"x,y:{\"\n    ]\n  }\n}")
+    std.test.assert_eq_str("scalar", go_indent("null"), "null")
+}
+
+test "go_object sorts keys bytewise and compacts values" {
+    let members: std.Map<str, str> = std.Map.new()
+    members.insert("b", "[ 1 ]")
+    members.insert("B", "true")
+    members.insert("a<", "{ }")
+    std.test.assert_eq_str("object", go_object(members), "{\"B\":true,\"a\\u003c\":{},\"b\":[1]}")
+    std.test.assert_eq_str("empty", go_object(std.Map.new()), "{}")
+}
+
+test "go_string_map quotes values" {
+    let values: std.Map<str, str> = std.Map.new()
+    values.insert("Z", "[{\"alias\":\"cs\"}]")
+    values.insert("A", "x")
+    std.test.assert_eq_str("map", go_string_map(values), "{\"A\":\"x\",\"Z\":\"[{\\\"alias\\\":\\\"cs\\\"}]\"}")
+}
+
+test "parse_go_object reads members like Unmarshal into RawMessage map" {
+    match parse_go_object(" {\"a\": [1, 2 ], \"b\": {\"c\": null}, \"a\": \"last\"} ") {
+        .Members { members } => {
+            assert members.len() == 2
+            std.test.assert_eq_str("last duplicate wins", members.get_cloned_str("a") ?? "", "\"last\"")
+            std.test.assert_eq_str("raw value", members.get_cloned_str("b") ?? "", "{\"c\": null}")
+        },
+        .Null => assert false,
+        .Invalid => assert false,
+    }
+    assert parse_go_object("null") is .Null
+    assert parse_go_object("[1]") is .Invalid
+    assert parse_go_object("{\"a\":1,}") is .Invalid
+    assert parse_go_object("{broken") is .Invalid
+    assert parse_go_object("") is .Invalid
+}

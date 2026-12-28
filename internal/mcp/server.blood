@@ -1,0 +1,521 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of the remote_* handlers in internal/mcp/server.go. Each handler runs with the Codespace's
+// `Remote` layer provided by the runtime dispatch, so handlers reach a Codespace only through
+// `gh_copilot_codespace.remote.Remote`. Operational failures become tool results, never protocol
+// errors.
+//
+// Go's daemon client resolves relative paths and empty working directories against the
+// executor's mutable default directory (internal/daemonclient/executor.go:394-535, 620-627).
+// Blood keeps that directory on the registry entry, so handlers resolve before calling `Remote`.
+
+pub const session_exited_marker: str = "[session exited]"
+pub const default_remote_workdir: str = "/workspaces"
+priv const default_remote_bash_initial_wait: f64 = 2.0
+priv const async_remote_bash_initial_delay_ms: i64 = 1000
+
+/// The default working directory for calls that omit cwd (Go `GetWorkdir`, "/workspaces" when
+/// unset like internal/ssh/client.go:92-102).
+pub fn working_dir(cs: view gh_copilot_codespace.registry.ManagedCodespace) -> str {
+    let d = cs.current_dir()
+    if d.is_empty() { default_remote_workdir } else { d }
+}
+
+/// Go daemonclient `resolvePath`: relative paths join the current default directory.
+pub fn resolve_remote_path(cs: view gh_copilot_codespace.registry.ManagedCodespace, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") {
+        return path.clone()
+    }
+    std.path.normalize(std.path.join(working_dir(cs), path))
+}
+
+/// An omitted cwd defaults to the current default directory.
+pub fn resolve_remote_cwd(cs: view gh_copilot_codespace.registry.ManagedCodespace, cwd: str) -> str {
+    if cwd.is_empty() { working_dir(cs) } else { cwd.clone() }
+}
+
+/// Go `fmt.Sprintf("%-Ns", s)`: pads with spaces to `width` runes.
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, s, width, std.text.Char(32))
+    out
+}
+
+/// Converts a result struct to the JSON Go's `encoding/json` produces for it: every Go field is
+/// `omitempty`, so false, zero, empty and null members are dropped.
+pub fn go_structured<T: std.Json>(x: T) -> std.json.Value {
+    let v = std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..std.buf.len(keys) {
+                let child = std.buf.get(values, i)
+                if !json_is_empty(child) {
+                    out.push(std.buf.get(keys, i), child)
+                }
+            }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn json_is_empty(v: view std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => true,
+        std.json.Value.Bool { value } => !value,
+        std.json.Value.Number { .. } => (v.as_f64() ?? 1.0) == 0.0,
+        std.json.Value.Str { value } => value.is_empty(),
+        std.json.Value.List { items } => std.buf.len(items) == 0,
+        std.json.Value.Object { keys, .. } => std.buf.len(keys) == 0,
+    }
+}
+
+// --- remote_view ---
+
+pub fn view_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let path = try { required_string(args, "path")? } catch { e => return tool_error(e.message) }
+    let view_range = try { optional_view_range(args)? } catch { e => return tool_error(e.message) }
+    let force = try { optional_bool_strict(args, "forceReadLargeFiles")? } catch { e => return tool_error(e.message) }
+    let req = gh_copilot_codespace.remote.ViewRequest { path: resolve_remote_path(cs, path), view_range, force_read_large_files: force }.normalize()
+    let result = try { gh_copilot_codespace.remote.Remote.view(req)? } catch { e => return tool_error_for(e) }
+    view_tool_success(path, result)
+}
+
+/// Go `viewToolSuccess`: image payloads become image content and leave the structured result.
+pub fn view_tool_success(path: str, result: gh_copilot_codespace.remote.ViewResult) -> ToolResult {
+    let content: Vec<Content> = [Content.Text { text: view_result_text(path, result) }]
+    let structured = result.clone()
+    if result.kind == gh_copilot_codespace.remote.view_kind_image {
+        structured.base64_data = ""
+        if !result.base64_data.is_empty() && !result.mime_type.is_empty() {
+            content.push(Content.Image { data: result.base64_data.clone(), mime_type: result.mime_type.clone() })
+        }
+    }
+    ToolResult { content, structured: .Some(go_structured(structured)) }
+}
+
+/// Go `viewResultText`.
+pub fn view_result_text(path: str, result: gh_copilot_codespace.remote.ViewResult) -> str {
+    if !result.content.is_empty() {
+        return result.content.clone()
+    }
+    if result.kind == gh_copilot_codespace.remote.view_kind_directory {
+        return std.text.join(result.entries, "\n")
+    }
+    if result.kind == gh_copilot_codespace.remote.view_kind_image {
+        if !result.mime_type.is_empty() {
+            return "$path (${result.mime_type})"
+        }
+        return path.clone()
+    }
+    if !result.mime_type.is_empty() && (result.truncated || !result.base64_data.is_empty()) {
+        return "$path (${result.mime_type})"
+    }
+    result.content.clone()
+}
+
+// --- remote_edit / remote_create ---
+
+pub fn edit_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let path = try { required_string(args, "path")? } catch { e => return tool_error(e.message) }
+    let old_str = try { required_string(args, "old_str")? } catch { e => return tool_error(e.message) }
+    let new_str = try { required_string(args, "new_str")? } catch { e => return tool_error(e.message) }
+    try {
+        gh_copilot_codespace.remote.Remote.edit_file(resolve_remote_path(cs, path), old_str, new_str)?
+    } catch {
+        e => return tool_error_for(e),
+    }
+    tool_success("Successfully edited $path")
+}
+
+pub fn create_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let path = try { required_string(args, "path")? } catch { e => return tool_error(e.message) }
+    let content = try { required_string(args, "file_text")? } catch { e => return tool_error(e.message) }
+    try {
+        gh_copilot_codespace.remote.Remote.create_file(resolve_remote_path(cs, path), content, false)?
+    } catch {
+        e => return tool_error_for(e),
+    }
+    tool_success("Created $path")
+}
+
+// --- remote_bash and session tools ---
+
+/// Go `remoteShellIDSequence`-based ids: `sh-<unix millis>-<sequence>`.
+pub fn next_shell_id(seq: view std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { std.sys.Clock } {
+    let millis = std.sys.Clock.wall().ns / 1000000
+    let n = seq.with { a => a.fetch_add(1u64, .SeqCst) } + 1u64
+    "sh-$millis-$n"
+}
+
+pub fn bash_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value, seq: view std.sync.Shared<std.sync.Atomic<u64>>) -> ToolResult needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    let command = try { required_string(args, "command")? } catch { e => return tool_error(e.message) }
+    let mode = optional_string(args, "mode")
+    let shell_id = optional_string(args, "shellId")
+    let cwd = resolve_remote_cwd(cs, optional_string(args, "cwd"))
+    if shell_id.is_empty() {
+        shell_id = next_shell_id(seq)
+    }
+
+    if mode == "async" {
+        try {
+            gh_copilot_codespace.remote.Remote.start_session(shell_id, command, cwd, .Terminal)?
+        } catch {
+            e => return tool_error_for(e),
+        }
+        std.sys.Clock.sleep(std.time.millis(async_remote_bash_initial_delay_ms))
+        let output = gh_copilot_codespace.remote.Remote.read_session(shell_id) ?? ""
+        return tool_success("Started async session: $shell_id\n\n$output")
+    }
+
+    let initial_wait = optional_float(args, "initial_wait", default_remote_bash_initial_wait)
+    if gh_copilot_codespace.remote.Remote.supports_process_sessions() {
+        try {
+            gh_copilot_codespace.remote.Remote.start_session(shell_id, command, cwd, .Process)?
+        } catch {
+            e => return tool_error_for(e),
+        }
+    } else {
+        let started: Option<gh_copilot_codespace.remote.RemoteError> = try {
+            gh_copilot_codespace.remote.Remote.start_session(shell_id, command, cwd, .Terminal)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if started is .Some(e) {
+            if connection_lost_guidance(e).is_some() {
+                return tool_error_for(e)
+            }
+            return run_bash_sync_fallback(command, cwd)
+        }
+    }
+
+    let waited = wait_for_remote_session(shell_id, seconds_to_ns(initial_wait))
+    let (output, completed) = match waited {
+        .Ok(w) => w,
+        .Err(e) => {
+            let stop: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                gh_copilot_codespace.remote.Remote.stop_session(shell_id)?
+                .None
+            } catch {
+                stop_err => .Some(stop_err),
+            }
+            if stop is .Some(stop_err) {
+                return tool_error("${tool_error_message(e)}\n\nAdditionally, failed to stop session $shell_id after read failure: ${stop_err.message()}")
+            }
+            return tool_error_for(e)
+        },
+    }
+
+    if completed {
+        let final_output = trim_session_exit_marker(output)
+        let stop: Option<gh_copilot_codespace.remote.RemoteError> = try {
+            gh_copilot_codespace.remote.Remote.stop_session(shell_id)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if stop is .Some(e) {
+            if !final_output.is_empty() {
+                final_output = "$final_output\n"
+            }
+            final_output = "${final_output}[cleanup warning: failed to stop completed session $shell_id: ${e.message()}]"
+        }
+        return tool_success(final_output)
+    }
+
+    tool_success("$output\n\n[shellId: $shell_id — use remote_read_bash to check for more output]")
+}
+
+priv fn seconds_to_ns(secs: f64) -> i64 {
+    std.f64.to_i64(secs * 1000000000.0)
+}
+
+/// Go `runBashSyncFallback`.
+priv fn run_bash_sync_fallback(command: str, cwd: str) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let out = try { gh_copilot_codespace.remote.Remote.run_bash(command, cwd)? } catch { e => return tool_error(tool_error_message(e)) }
+    let b = std.text.Builder.new()
+    if !out.stdout.is_empty() {
+        b.push_str(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        if !out.stdout.is_empty() {
+            b.push_str("\n")
+        }
+        b.push_str("STDERR:\n")
+        b.push_str(out.stderr)
+    }
+    if out.exit_code != 0 {
+        b.push_str("\n[exit code: ${out.exit_code}]")
+    }
+    tool_success(b.finish())
+}
+
+/// Go `waitForRemoteSession`: the daemon waiter when available, else polling for the exit marker.
+/// Returns the output and whether the session completed.
+priv fn wait_for_remote_session(shell_id: str, wait_ns: i64) -> Result<(str, bool), gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    if gh_copilot_codespace.remote.Remote.supports_wait_session() {
+        return try {
+            let w = gh_copilot_codespace.remote.Remote.wait_session(shell_id, wait_ns / 1000000)?
+            .Ok((w.output.clone(), w.completed))
+        } catch {
+            e => .Err(e),
+        }
+    }
+    match wait_for_session_output(shell_id, wait_ns) {
+        .Ok(output) => .Ok((output.clone(), output.contains(session_exited_marker))),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Go `waitForSessionOutput`: polls with doubling delays (100ms up to 1s) until the exit marker
+/// appears or the wait elapses.
+priv fn wait_for_session_output(shell_id: str, wait_ns: i64) -> Result<str, gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    let deadline = std.sys.Clock.now().to_i64() + wait_ns
+    let delay: i64 = 100000000
+    let output = ""
+    loop {
+        if wait_ns > 0 && deadline - std.sys.Clock.now().to_i64() <= 0 {
+            return .Ok(output)
+        }
+        let next = try { gh_copilot_codespace.remote.Remote.read_session(shell_id)? } catch { e => return .Err(e) }
+        if wait_ns <= 0 {
+            return .Ok(next)
+        }
+        output = next
+        if output.contains(session_exited_marker) {
+            return .Ok(output)
+        }
+        let remaining = deadline - std.sys.Clock.now().to_i64()
+        if remaining <= 0 {
+            return .Ok(output)
+        }
+        if delay > remaining {
+            delay = remaining
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: delay })
+        if delay < 1000000000 {
+            delay = delay * 2
+            if delay > 1000000000 {
+                delay = 1000000000
+            }
+        }
+    }
+}
+
+/// Go `trimSessionExitMarker`: drops the last marker line and trailing newlines.
+pub fn trim_session_exit_marker(output: str) -> str {
+    let lines = output.split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i = i - 1
+        if lines[i].trim() == session_exited_marker {
+            lines.remove(i) ?? ""
+            break
+        }
+    }
+    trim_right_byte(std.text.join(lines, "\n"), 10u8)
+}
+
+/// Go `strings.TrimRight(s, c)` for a single ASCII byte.
+pub fn trim_right_byte(s: str, c: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == c {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+pub fn write_bash_handler(args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    let shell_id = try { required_string(args, "shellId")? } catch { e => return tool_error(e.message) }
+    let input = optional_string(args, "input")
+    if !input.is_empty() {
+        try {
+            gh_copilot_codespace.remote.Remote.write_session(shell_id, input)?
+        } catch {
+            e => return tool_error_for(e),
+        }
+    }
+    let delay = optional_float(args, "delay", 2.0)
+    match wait_for_remote_session(shell_id, seconds_to_ns(delay)) {
+        .Ok((output, _)) => tool_success(output),
+        .Err(e) => tool_error_for(e),
+    }
+}
+
+pub fn read_bash_handler(args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    let shell_id = try { required_string(args, "shellId")? } catch { e => return tool_error(e.message) }
+    let delay = optional_float(args, "delay", 2.0)
+    match wait_for_remote_session(shell_id, seconds_to_ns(delay)) {
+        .Ok((output, _)) => tool_success(output),
+        .Err(e) => tool_error_for(e),
+    }
+}
+
+pub fn stop_bash_handler(args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let shell_id = try { required_string(args, "shellId")? } catch { e => return tool_error(e.message) }
+    try {
+        gh_copilot_codespace.remote.Remote.stop_session(shell_id)?
+    } catch {
+        e => return tool_error_for(e),
+    }
+    tool_success("Session $shell_id stopped.")
+}
+
+pub fn list_bash_handler() -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let result = try { gh_copilot_codespace.remote.Remote.list_sessions()? } catch { e => return tool_error_for(e) }
+    if result.is_empty() {
+        return tool_success("No active sessions.")
+    }
+    tool_success(result)
+}
+
+// --- remote_grep / remote_glob / remote_apply_patch ---
+
+priv fn optional_positive(args: view std.json.Value, key: str) -> Option<i64> fails { ArgError } {
+    let n = optional_int(args, key)?
+    if n == 0 { .None } else { .Some(n) }
+}
+
+pub fn grep_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let pattern = try { required_string(args, "pattern")? } catch { e => return tool_error(e.message) }
+    let parsed: Result<gh_copilot_codespace.remote.GrepRequest, ArgError> = try {
+        let paths = optional_paths(args, "paths")?
+        let output_mode = optional_grep_output_mode(args, "output_mode")?
+        let case_insensitive = optional_bool_strict(args, "-i")?
+        let after_context = optional_positive(args, "-A")?
+        let before_context = optional_positive(args, "-B")?
+        let context = optional_positive(args, "-C")?
+        let line_numbers = optional_bool_opt(args, "-n")?
+        let head_limit = optional_positive(args, "head_limit")?
+        let multiline = optional_bool_strict(args, "multiline")?
+        .Ok(gh_copilot_codespace.remote.GrepRequest {
+            pattern: pattern.clone(),
+            path: optional_string(args, "path"),
+            paths,
+            glob: optional_string(args, "glob"),
+            output_mode,
+            file_type: optional_string(args, "type"),
+            case_insensitive,
+            after_context,
+            before_context,
+            context,
+            line_numbers,
+            head_limit,
+            multiline,
+            cwd: resolve_remote_cwd(cs, optional_string(args, "cwd")),
+        })
+    } catch {
+        e => .Err(e),
+    }
+    let req = match parsed {
+        .Ok(r) => r.normalize(),
+        .Err(e) => return tool_error(e.message),
+    }
+    let result = try { gh_copilot_codespace.remote.Remote.grep(req)? } catch { e => return tool_error_for(e) }
+    let text = if result.output.is_empty() { "No matches found." } else { result.output.clone() }
+    tool_structured_success(text, go_structured(result))
+}
+
+pub fn glob_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let pattern = try { required_string(args, "pattern")? } catch { e => return tool_error(e.message) }
+    let paths = try { optional_paths(args, "paths")? } catch { e => return tool_error(e.message) }
+    let limit = try { optional_positive(args, "limit")? } catch { e => return tool_error(e.message) }
+    let req = gh_copilot_codespace.remote.GlobRequest {
+        pattern,
+        path: optional_string(args, "path"),
+        paths,
+        cwd: resolve_remote_cwd(cs, optional_string(args, "cwd")),
+        limit,
+    }
+    let raw = try { gh_copilot_codespace.remote.Remote.glob(req.normalize())? } catch { e => return tool_error_for(e) }
+    let result = gh_copilot_codespace.remote.bound_glob_result(raw, req)
+    let text = if result.output.is_empty() { "No matches found." } else { result.output.clone() }
+    tool_structured_success(text, go_structured(result))
+}
+
+pub fn apply_patch_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let patch = try { required_string(args, "patch")? } catch { e => return tool_error(e.message) }
+    let req = gh_copilot_codespace.remote.ApplyPatchRequest { patch, cwd: resolve_remote_cwd(cs, optional_string(args, "cwd")) }
+    let result = try { gh_copilot_codespace.remote.Remote.apply_patch(req)? } catch { e => return tool_error_for(e) }
+    tool_structured_success(apply_patch_result_text(result), go_structured(result))
+}
+
+/// Go `applyPatchResultText`.
+pub fn apply_patch_result_text(result: gh_copilot_codespace.remote.ApplyPatchResult) -> str {
+    if !result.output.trim().is_empty() {
+        return result.output.clone()
+    }
+    match result.files_changed {
+        .Some(1) => "Applied patch to 1 file.",
+        .Some(0) | .None => "Patch applied.",
+        .Some(n) => "Applied patch to $n files.",
+    }
+}
+
+// --- remote_cd / remote_cwd ---
+
+pub fn cd_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace, args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let path = try { required_string(args, "path")? } catch { e => return tool_error(e.message) }
+    let out = try {
+        gh_copilot_codespace.remote.Remote.run_bash("cd ${std.os.shell_quote(path)} && pwd", working_dir(cs))?
+    } catch {
+        e => return tool_error_forf(e, "failed to change directory"),
+    }
+    if out.exit_code != 0 {
+        return tool_error("directory does not exist: $path")
+    }
+    let resolved = out.stdout.trim()
+    if resolved.is_empty() {
+        resolved = path.clone()
+    }
+    cs.set_current_dir(resolved)
+    tool_success("Changed working directory to $resolved")
+}
+
+pub fn cwd_handler(cs: view gh_copilot_codespace.registry.ManagedCodespace) -> ToolResult {
+    tool_success(working_dir(cs))
+}
+
+/// Runs a handler that needs no argument beyond the resolved Codespace.
+pub fn dispatch_remote_tool(
+    cs: view gh_copilot_codespace.registry.ManagedCodespace,
+    name: str,
+    args: view std.json.Value,
+    seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<ToolResult> needs { gh_copilot_codespace.remote.Remote, std.sys.Clock } {
+    match name {
+        "remote_view" => .Some(view_handler(cs, args)),
+        "remote_edit" => .Some(edit_handler(cs, args)),
+        "remote_create" => .Some(create_handler(cs, args)),
+        "remote_apply_patch" => .Some(apply_patch_handler(cs, args)),
+        "remote_bash" => .Some(bash_handler(cs, args, seq)),
+        "remote_grep" => .Some(grep_handler(cs, args)),
+        "remote_glob" => .Some(glob_handler(cs, args)),
+        "remote_write_bash" => .Some(write_bash_handler(args)),
+        "remote_read_bash" => .Some(read_bash_handler(args)),
+        "remote_stop_bash" => .Some(stop_bash_handler(args)),
+        "remote_list_bash" => .Some(list_bash_handler()),
+        "remote_cd" => .Some(cd_handler(cs, args)),
+        "remote_cwd" => .Some(cwd_handler(cs)),
+        _ => .None,
+    }
+}
+
+/// Runs `dispatch_remote_tool` with the Codespace's backend provided as the `Remote` service.
+pub fn run_remote_tool(
+    cs: view gh_copilot_codespace.registry.ManagedCodespace,
+    name: str,
+    args: view std.json.Value,
+    seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<ToolResult> needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.Log, std.os.Libc } {
+    match cs.backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => provide { gh_copilot_codespace.remote.Remote.Live(conn) } {
+            dispatch_remote_tool(cs, name, args, seq)
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } {
+            dispatch_remote_tool(cs, name, args, seq)
+        },
+    }
+}

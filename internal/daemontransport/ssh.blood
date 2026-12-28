@@ -1,0 +1,74 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/ssh.go.
+
+/// Starts the daemon over SSH: `ssh -F <config> <host> '<helper>' daemon` once multiplexing is set
+/// up, `gh codespace ssh -c <name> -- '<helper>' daemon` otherwise. Deploy and recovery delegate to
+/// the SSH client (helper deployment, multiplexing refresh that wakes a stopped Codespace).
+pub layer Transport.Ssh(client: view gh_copilot_codespace.ssh.Client): Transport needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn name() -> str { "ssh" }
+
+    fn deploy() -> str fails { TransportError } {
+        ssh_deploy(client)?
+    }
+
+    fn spawn(remote_path: str) -> Stream fails { TransportError } {
+        spawn_daemon("ssh", ssh_daemon_argv(client, remote_path))?
+    }
+
+    fn recover() fails { TransportError } {
+        ssh_recover(client)?
+    }
+
+    fn close() {}
+}
+
+/// The argv that starts the daemon deployed at `remote_path` over `client`.
+pub fn ssh_daemon_argv(client: view gh_copilot_codespace.ssh.Client, remote_path: str) -> Vec<str> {
+    client.remote_argv(daemon_remote_command(remote_path))
+}
+
+/// Reuses the helper the SSH client already verified (Go `daemonDeployerFor`), else deploys one.
+priv fn ssh_deploy(client: view gh_copilot_codespace.ssh.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TransportError } {
+    let verified = client.helper_path()
+    if !verified.is_empty() {
+        return verified
+    }
+    try {
+        client.deploy_helper()?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail TransportError { message: message.clone() },
+    }
+}
+
+priv fn ssh_recover(client: view gh_copilot_codespace.ssh.Client) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TransportError } {
+    try {
+        client.refresh_multiplexing()?
+    } catch {
+        gh_copilot_codespace.ssh.SshError { message } => fail TransportError { message: message.clone() },
+    }
+}
+
+/// Spawns `argv` with piped stdio in its own process group and wraps it as a daemon stream.
+pub fn spawn_daemon(name: str, argv: Vec<str>) -> Stream needs { std.sys.Process } fails { TransportError } {
+    if argv.is_empty() {
+        fail TransportError { message: "daemontransport: start $name daemon: exec: no command" }
+    }
+    let args = argv.slice(1u64, argv.len())
+    let cmd = std.sys.Command {
+        program: argv[0].clone(),
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail TransportError {
+            message: "daemontransport: start $name daemon: fork/exec ${argv[0]}: ${gh_copilot_codespace.gotext.io_errno(kind)}",
+        },
+    }
+    Stream.process(name, move child)
+}

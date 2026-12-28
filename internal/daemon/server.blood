@@ -1,0 +1,452 @@
+namespace gh_copilot_codespace.daemon
+
+// `runDaemonIO` and the request dispatcher. One reader task decodes newline-delimited frames and
+// feeds the dispatcher loop, which owns the in-flight set and hands requests and background jobs
+// to an elastic worker pool; a single writer task serializes response lines.
+
+@derive(std.Json, Copy)
+priv struct EmptyParams {}
+
+/// `daemonAdvertisedVerbs`: every verb, minus `start_process_session` without cgroup support.
+pub fn advertised_verbs(process_sessions_supported: bool) -> Vec<str> {
+    let verbs = Vec.new<str>()
+    for verb in gh_copilot_codespace.daemonproto.all_verbs() {
+        if process_sessions_supported || verb != gh_copilot_codespace.daemonproto.verb_start_process_session {
+            verbs.push(verb.clone())
+        }
+    }
+    verbs
+}
+
+/// `handleDaemonRequest`: refreshes the Codespaces environment, then serves one request frame.
+pub fn handle_request(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, frame: gh_copilot_codespace.daemonproto.Frame) -> gh_copilot_codespace.daemonproto.Frame needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } {
+    let id = frame.id ?? 0
+    refresh_env(state)
+    let ctx = Ctx.request(id)
+    if !ctx_active(state, ctx) {
+        return gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_canceled, "context canceled")
+    }
+    let result = try {
+        dispatch(state, ctl, ctx, frame)?
+    } catch {
+        HandlerError { code, message } => return gh_copilot_codespace.daemonproto.Frame.error_response(id, code, message),
+    }
+    try {
+        gh_copilot_codespace.daemonproto.Frame.response(id, result)?
+    } catch {
+        gh_copilot_codespace.daemonproto.ProtocolError.InvalidParams | gh_copilot_codespace.daemonproto.ProtocolError.InvalidResult => gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_internal, "json: invalid result"),
+    }
+}
+
+priv fn exec_failed(e: DaemonError) -> HandlerError {
+    map_daemon_error(gh_copilot_codespace.daemonproto.err_code_exec_failed, e)
+}
+
+/// `dispatchDaemonRequest`: returns the JSON result of `frame.verb`.
+priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, frame: gh_copilot_codespace.daemonproto.Frame) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } fails { HandlerError } {
+    let verb = frame.verb.clone()
+    if verb == gh_copilot_codespace.daemonproto.verb_ping {
+        let _ = decode_params<EmptyParams>(frame)?
+        let (pid, started_at) = state.with_mutex { st => (st.config.pid, st.config.started_at.clone()) }
+        return std.json.encode(gh_copilot_codespace.daemonproto.PingResult { pong: true, pid: .Some(pid.to_i64()), started_at })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_run_bash {
+        let params = decode_params<gh_copilot_codespace.daemonproto.RunBashParams>(frame)?
+        let argv = Vec.new<str>()
+        argv.push("bash")
+        argv.push("-c")
+        argv.push(params.command.clone())
+        let output = try {
+            run_process(state, ctx, params.cwd, argv)?
+        } catch {
+            e => fail map_daemon_error(gh_copilot_codespace.daemonproto.err_code_internal, e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.RunBashResult { stdout: output.stdout.clone(), stderr: output.stderr.clone(), exit_code: output.exit_code })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_start_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.StartSessionParams>(frame)?
+        try {
+            start_session(state, ctl, ctx, params.session_id, params.command, params.cwd)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.SessionIdResult { session_id: params.session_id.clone() })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_start_process_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.StartSessionParams>(frame)?
+        let supported = state.with_mutex { st => st.cgroups }
+        if !supported {
+            fail HandlerError { code: gh_copilot_codespace.daemonproto.err_code_exec_failed, message: "daemon-managed process sessions require delegated cgroup v2 support" }
+        }
+        try {
+            start_process_session(state, ctl, ctx, params.session_id, params.command, params.cwd)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.SessionIdResult { session_id: params.session_id.clone() })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_write_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.WriteSessionParams>(frame)?
+        try {
+            write_session(state, ctx, params.session_id, params.input)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return "{}"
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_read_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.SessionIdParams>(frame)?
+        let current = try {
+            read_session_state(state, ctx, params.session_id)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.OutputResult { output: current.output.clone() })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_wait_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.WaitSessionParams>(frame)?
+        let current = try {
+            wait_session(state, ctl, ctx, params.session_id, timeout_ms_to_ns(params.timeout_ms))?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.WaitSessionResult { output: current.output.clone(), completed: current.completed })
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_stop_session {
+        let params = decode_params<gh_copilot_codespace.daemonproto.SessionIdParams>(frame)?
+        try {
+            stop_session(state, ctl, ctx, params.session_id)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return "{}"
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_list_sessions {
+        let _ = decode_params<EmptyParams>(frame)?
+        let output = try {
+            list_sessions(state, ctx)?
+        } catch {
+            e => fail exec_failed(e),
+        }
+        return std.json.encode(gh_copilot_codespace.daemonproto.OutputResult { output })
+    }
+    if dispatch_fs_verb(frame)? is .Some(result) {
+        return result
+    }
+    fail HandlerError { code: gh_copilot_codespace.daemonproto.err_code_unknown_verb, message: "unknown verb ${gh_copilot_codespace.gotext.quote(verb)}" }
+}
+
+/// `time.Duration(timeout_ms) * time.Millisecond`; non-positive timeouts mean "read now".
+pub fn timeout_ms_to_ns(timeout_ms: i64) -> u64 {
+    let max_ms: i64 = 9_223_372_036_854
+    std.num.min(std.num.max(timeout_ms, 0), max_ms).to_u64() * ms_ns
+}
+
+/// `daemonWriteSession`.
+pub fn write_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str, input: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    if has_process_session(state, session_id) {
+        return write_process_session(state, ctx, session_id)?
+    }
+    write_tmux_session(state, ctx, session_id, input)?
+}
+
+/// `daemonStopSession`.
+pub fn stop_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    if has_process_session(state, session_id) {
+        return stop_process_session(state, ctl, ctx, session_id)?
+    }
+    stop_tmux_session(state, ctx, session_id)?
+}
+
+/// Decodes one input line and forwards its frames; false after a decode error.
+priv fn forward_line(ctl: std.sync.Channel<Ctl>, line: str) -> bool {
+    if std.text.trim(line).is_empty() {
+        return true
+    }
+    let frames = try {
+        gh_copilot_codespace.daemonproto.decode_frames(line)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let _ = ctl.send(Ctl.DecodeError { message: "daemonproto: decode frame: ${std.json.Bad { at, field, expected, found }.format()}" })
+            return false
+        },
+    }
+    for frame in frames {
+        let _ = ctl.send(Ctl.Frame { frame: frame.clone() })
+    }
+    true
+}
+
+/// The reader task: splits the input into lines and forwards decoded frames, then end of input.
+priv fn read_frames(ctl: std.sync.Channel<Ctl>) needs { DaemonIo } {
+    let newline: u8 = 10
+    let pending = Vec.new<u8>()
+    loop {
+        let chunk = try {
+            DaemonIo.read_chunk()?
+        } catch {
+            DaemonIoError { message } => {
+                let _ = ctl.send(Ctl.DecodeError { message: "daemonproto: decode frame: $message" })
+                return
+            },
+        }
+        if chunk.is_empty() {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        loop {
+            let .Some(end) = std.bytes.find_byte_opt(pending.view_of(), newline) else { break }
+            let line = std.text.from_utf8_lossy(pending.slice(0, end).view_of())
+            pending.consume(end + 1)
+            if !forward_line(ctl, line) {
+                return
+            }
+        }
+    }
+    if !forward_line(ctl, std.text.from_utf8_lossy(pending.view_of())) {
+        return
+    }
+    let _ = ctl.send(Ctl.Eof)
+}
+
+/// The writer task: the single owner of the output stream.
+priv fn write_lines(out: std.sync.Channel<OutLine>) needs { DaemonIo } {
+    loop {
+        let next = try {
+            Option.Some(out.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None<OutLine>,
+        }
+        let .Some(item) = next else { break }
+        match item {
+            .Response { id, line } => {
+                try {
+                    DaemonIo.write_line(line)?
+                } catch {
+                    DaemonIoError { message } => DaemonIo.log("daemon: write response for request $id: $message"),
+                }
+            },
+            .DuplicateId { line } => {
+                try {
+                    DaemonIo.write_line(line)?
+                } catch {
+                    DaemonIoError { message } => DaemonIo.log("daemon: write duplicate-id response: $message"),
+                }
+            },
+        }
+    }
+}
+
+/// Runs one job on a worker.
+priv fn run_job(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, out: std.sync.Channel<OutLine>, job: Job) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } {
+    match job {
+        .Request { frame } => {
+            let id = frame.id ?? 0
+            let response = handle_request(state, ctl, frame)
+            let _ = out.send(OutLine.Response { id, line: gh_copilot_codespace.daemonproto.encode_line(response) })
+            state.with_mutex { st => let _ = st.inflight.remove(id) }
+            let _ = ctl.send(Ctl.RequestDone)
+        },
+        .TmuxWaiter { session_id, channel, key } => run_tmux_waiter(state, session_id, channel, key),
+        .ProcessMonitor { start } => run_process_monitor(state, start),
+        .ProcessStop { session_id, serial } => run_process_stop(state, session_id, serial),
+        .Shutdown => {
+            stop_all_process_sessions(state, ctl)
+            state.with_mutex { st => st.remove_all_tmux_sessions() }
+            let _ = ctl.send(Ctl.ShutdownDone)
+        },
+    }
+}
+
+/// A pool worker: runs jobs until the job channel closes. Each job sent to the pool has a
+/// worker reserved for it (an idle one, or a new one), so jobs never wait behind each other.
+priv fn run_worker(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, jobs: std.sync.Channel<Job>, out: std.sync.Channel<OutLine>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } {
+    loop {
+        let next = try {
+            Option.Some(jobs.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None<Job>,
+        }
+        let .Some(job) = next else { break }
+        run_job(state, ctl, out, job)
+        state.with_mutex { st => st.idle_workers += 1 }
+    }
+}
+
+/// Reserves an idle worker for one job; false when a new worker is needed.
+priv fn reserve_idle_worker(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> bool {
+    state.with_mutex { st =>
+        if st.idle_workers > 0 {
+            st.idle_workers -= 1
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `cancelAll`.
+priv fn cancel_all_requests(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) {
+    state.with_mutex { st =>
+        for id in st.inflight.keys() {
+            let _ = st.inflight.replace(id, true)
+        }
+    }
+}
+
+/// Handles one frame from the reader; returns the request job to run, if any.
+priv fn route_frame(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, out: std.sync.Channel<OutLine>, move frame: gh_copilot_codespace.daemonproto.Frame) -> Option<Job> needs { DaemonIo } {
+    let id = frame.id ?? 0
+    if frame.frame_type == gh_copilot_codespace.daemonproto.type_cancel {
+        state.with_mutex { st =>
+            if st.inflight.contains(id) {
+                let _ = st.inflight.replace(id, true)
+            }
+        }
+        return .None
+    }
+    if frame.frame_type == gh_copilot_codespace.daemonproto.type_request {
+        let duplicate = state.with_mutex { st =>
+            if st.inflight.contains(id) {
+                true
+            } else {
+                st.inflight.insert(id, false)
+                false
+            }
+        }
+        if duplicate {
+            let response = gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_bad_request, "duplicate request id")
+            let _ = out.send(OutLine.DuplicateId { line: gh_copilot_codespace.daemonproto.encode_line(response) })
+            return .None
+        }
+        return .Some(Job.Request { frame })
+    }
+    if frame.frame_type == gh_copilot_codespace.daemonproto.type_hello {
+        DaemonIo.log("daemon: ignoring unexpected hello frame from client")
+        return .None
+    }
+    DaemonIo.log("daemon: ignoring unknown frame type ${gh_copilot_codespace.gotext.quote(frame.frame_type)}")
+    .None
+}
+
+/// The dispatcher loop of `runDaemonIO`: routes frames and background jobs from `ctl` to an
+/// elastic worker pool until shutdown. End of input (or a decode error) cancels in-flight
+/// requests; once they finish, process sessions are stopped and tmux waiters cancelled. Returns
+/// the decode error, if any. Response lines go to `out`.
+pub fn run_dispatcher(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, out: std.sync.Channel<OutLine>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } {
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer jobs.release()
+    let failure: Option<str> = .None
+    scope {
+        let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        let input_done = false
+        let shutting_down = false
+        loop {
+            let message = try {
+                Option.Some(ctl.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => Option.None<Ctl>,
+            }
+            let .Some(msg) = message else { break }
+            let submit: Option<Job> = .None
+            let finished = false
+            match msg {
+                .Frame { frame } => submit = route_frame(state, out, frame.clone()),
+                .Eof => {
+                    input_done = true
+                    cancel_all_requests(state)
+                },
+                .DecodeError { message } => {
+                    input_done = true
+                    failure = .Some(message.clone())
+                    cancel_all_requests(state)
+                },
+                .Spawn { job } => submit = .Some(job.clone()),
+                .RequestDone => {},
+                .ShutdownDone => finished = true,
+            }
+            if finished {
+                break
+            }
+            if input_done && !shutting_down && submit.is_none() {
+                if (state.with_mutex { st => st.inflight.is_empty() }) {
+                    shutting_down = true
+                    submit = .Some(Job.Shutdown)
+                }
+            }
+            match submit {
+                .Some(job) => {
+                    if !reserve_idle_worker(state) {
+                        workers.push(fork {
+                            let s = state.share()
+                            defer s.release_mutex()
+                            run_worker(s, ctl, jobs, out)
+                        })
+                    }
+                    let _ = jobs.send(job)
+                },
+                .None => {},
+            }
+        }
+        ctl.close()
+        jobs.close()
+        workers.drain_with { move w => w.join_ok() }
+    }
+    failure
+}
+
+/// `runDaemonIO`: writes the hello frame and serves frames from `DaemonIo` until end of input.
+/// A malformed frame ends the stream with an error after the same cleanup as end of input.
+pub fn serve(move config: DaemonConfig, process_sessions_supported: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } fails { DaemonIoError } {
+    let hello = gh_copilot_codespace.daemonproto.Frame.hello(gh_copilot_codespace.daemonproto.protocol_version, advertised_verbs(process_sessions_supported))
+    let state = std.sync.Shared.new_mutex(DaemonState.new(config, process_sessions_supported))
+    defer state.release_mutex()
+    refresh_env(state)
+    DaemonIo.write_line(gh_copilot_codespace.daemonproto.encode_line(hello))?
+
+    let ctl = std.sync.Channel.new<Ctl>(0)
+    defer ctl.release()
+    let out = std.sync.Channel.new<OutLine>(0)
+    defer out.release()
+    let failure: Option<str> = .None
+    scope {
+        let reader = fork { read_frames(ctl) }
+        let writer = fork { write_lines(out) }
+        failure = run_dispatcher(state, ctl, out)
+        out.close()
+        writer.join_ok()
+        reader.join_ok()
+    }
+    if failure is .Some(message) {
+        fail DaemonIoError { message }
+    }
+}
+
+/// `runDaemon`: serves the process's stdin/stdout. Returns the exit status; failures are
+/// printed as `daemon: <error>` like `main.go`. The root provides a pooled `Tasks` layer and
+/// `FsVerbs.Live` (which needs the C-backed `std.os.Libc`).
+pub fn run_daemon() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, FsVerbs } {
+    let config = DaemonConfig.live()
+    let supported = probe_cgroup_support(config.cgroup_root, config.pid)
+    let root = config.cgroup_root.clone()
+    try {
+        provide { StaleCgroupOps.Live } {
+            cleanup_stale_process_cgroups_at_startup(root, supported)?
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("daemon: stale process session cleanup incomplete: ${e.message()}"),
+    }
+    let outcome = try {
+        provide { DaemonIo.Stdio } {
+            serve(config, supported)?
+        }
+        Option.None<str>
+    } catch {
+        DaemonIoError { message } => Option.Some(message),
+    }
+    if outcome is .Some(message) {
+        std.sys.Stdio.eprintln("daemon: $message")
+        return 1
+    }
+    0
+}

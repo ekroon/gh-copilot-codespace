@@ -1,0 +1,340 @@
+namespace gh_copilot_codespace.extension
+
+// The fake CLI canonicalizes only the private profile. No test invokes a real Copilot executable
+// or reads the developer's configuration.
+
+/// Stands in for `copilot config --global footer.showDirectory false` (or its `gh copilot --`
+/// form): it checks where and how it runs, then strips the fixture's JSONC comment and trailing
+/// comma. `REMOTE_UI_WRITER_MODE` selects a failure; `REMOTE_UI_EXPECTED_SETTINGS_FILE` holds the
+/// bytes the private copy must start with.
+priv const CONFIG_WRITER_SCRIPT: str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+export PATH
+fail() {
+  echo "$1" >&2
+  exit 7
+}
+profile="$COPILOT_HOME"
+cwd="$(pwd -P)"
+case "$profile" in
+  /*) ;;
+  *) fail "config writer outside private host/profile" ;;
+esac
+if [ "$(basename "$profile")" != profile ] || [ "$(basename "$cwd")" != host ] || [ "$(dirname "$profile")" != "$(dirname "$cwd")" ]; then
+  fail "config writer outside private host/profile"
+fi
+if [ "$REMOTE_UI_WRITER_MODE" = gh ]; then
+  if [ "$#" -lt 2 ] || [ "$1" != copilot ] || [ "$2" != -- ]; then
+    fail "missing gh copilot separator"
+  fi
+  shift 2
+fi
+if [ "$#" -ne 4 ] || [ "$1" != config ] || [ "$2" != --global ] || [ "$3" != footer.showDirectory ] || [ "$4" != false ]; then
+  fail "unexpected config writer arguments"
+fi
+settings="$profile/settings.json"
+[ -f "$settings" ] || fail "missing private settings"
+if [ -n "$REMOTE_UI_EXPECTED_SETTINGS_FILE" ] && ! cmp -s "$settings" "$REMOTE_UI_EXPECTED_SETTINGS_FILE"; then
+  fail "settings were not copied byte-for-byte before canonicalization"
+fi
+case "$REMOTE_UI_WRITER_MODE" in
+  timeout) exec sleep 5 ;;
+  fail) fail "private fixture credential must not appear in error output" ;;
+  malformed) printf '{broken' > "$settings"; exit 0 ;;
+esac
+canonical="$(sed -e '/^\/\/ profile fixture$/d' -e 's/,}/}/g' "$settings")" || fail "malformed fixture settings"
+printf '%s' "$canonical" > "$settings" || fail "cannot write private settings"
+"#
+
+priv const PROFILE_FIXTURE_SETTINGS: str = r#"// profile fixture
+{"model":"keep","modelEffort":"high","theme":"keep","permissions":{"allow":["fixture-only"]},"auth":{"fixture":"not-a-secret"},"footer":{"showModelEffort":true,"showContextWindow":true,"showQuota":false,"showAiUsed":true,"showAgent":true,"showUsername":false,"showSandbox":true,"showYolo":true,"showSchedules":false,"customPreference":{"keep":1}},"tabs":{"custom":"keep"},"ide":{"custom":"keep"},"statusLine":{"command":"old"},}"#
+
+/// The session layout of a native launch under `dir`: `host/` exists, `profile/` does not yet.
+priv fn native_session(dir: str) -> NativeProfile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let session = std.path.join(dir, "session")
+    let host_dir = std.path.join(session, "host")
+    std.sys.Fs.make_dir_all(host_dir)?
+    NativeProfile { host_dir, profile_dir: std.path.join(session, "profile"), status_path: std.path.join(session, "status.json") }
+}
+
+/// Installs the fake CLI as `program` in `<dir>/bin` and returns that directory.
+priv fn install_config_writer(dir: str, program: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.path.join(dir, "bin")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    write_file_mode(std.path.join(bin, program), CONFIG_WRITER_SCRIPT, 0o700)?
+    bin
+}
+
+/// The environment of a launch whose only executable on `PATH` is the fake CLI.
+priv fn set_writer_env(home: str, copilot_home: str, bin: str, mode: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("COPILOT_HOME", copilot_home)
+    std.sys.Env.Test.set("PATH", bin)
+    std.sys.Env.Test.set("REMOTE_UI_WRITER_MODE", mode)
+}
+
+/// Runs `prepare_profile` and returns its failure message, or the empty string on success.
+priv fn profile_failure(self_binary: str, session: NativeProfile, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let result = try prepare_profile(self_binary, session, timeout_ns)
+    match move result {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "remote-native profile preserves host configuration" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all(home)?
+        let original = dir.join("configured profile")?
+        let expected_settings = dir.join("expected-settings.json")?
+        std.sys.write_text(expected_settings, PROFILE_FIXTURE_SETTINGS)?
+        let files: Vec<(str, str)> = [
+            ("settings.json", PROFILE_FIXTURE_SETTINGS.clone()),
+            (".mcp-writer.binding", r#"{"root":{"platform":"unix","device":1,"inode":2},"lock":{"platform":"unix","device":1,"inode":3}}"#),
+            (".mcp-writer.lock", ""),
+            ("config.json", r#"{"keep":"config"}"#),
+            ("mcp-config.json", r#"{"mcpServers":{"keep":{"command":"host-command"}}}"#),
+            ("plugins/plugin/config", "preserve plugin"),
+            ("auth/state", "fixture host state"),
+            ("instructions/user.md", "preserve instructions"),
+            ("hooks/hook", "preserve hook"),
+            ("skills/user/SKILL.md", "preserve skill"),
+            ("extensions/other/extension.mjs", "preserve other extension"),
+            ("extensions/copilot-codespace/extension.mjs", "unchanged original stable extension"),
+            ("extensions/copilot-codespace-old/extension.mjs", "unchanged generated extension"),
+        ]
+        for (name, content) in files {
+            let full = std.path.join(original, name)
+            std.sys.Fs.make_dir_all(std.path.parent(full)?)?
+            write_file_mode(full, content, 0o600)?
+        }
+        let bin = install_config_writer(dir.path(), "copilot")?
+        let session = native_session(dir.path())?
+        let self_binary = "/launcher with ' quote"
+
+        provide { std.sys.Env.Test } {
+            set_writer_env(home, original, bin, "")
+            std.sys.Env.Test.set("REMOTE_UI_EXPECTED_SETTINGS_FILE", expected_settings)
+            prepare_remote_native_profile(self_binary, session)?
+        }
+
+        let profile = session.profile_dir
+        for name in ["config.json", "mcp-config.json", "plugins", "auth", "instructions", "hooks", "skills", "extensions/other"] {
+            let target = std.sys.Fs.read_link(std.path.join(profile, name))?
+            if target != std.path.join(original, name) || !std.path.is_abs(target) {
+                std.test.fail_msg("host entry $name not preserved by absolute symlink: ${go_quote(target)}")
+            }
+        }
+        // The MCP writer binding and lock are bound to the profile directory's identity.
+        for name in [".mcp-writer.binding", ".mcp-writer.lock"] {
+            let private_path = std.path.join(profile, name)
+            let state = try std.sys.Fs.stat(private_path)
+            if !(state is .Err(e) && e.kind is .NotFound) {
+                std.test.fail_msg("private profile inherited root-bound MCP writer state $name")
+            }
+            write_file_mode(private_path, "private writer state", 0o600)?
+        }
+        for (name, expected) in files {
+            if std.sys.Fs.read_text(std.path.join(original, name))? != expected {
+                std.test.fail_msg("original fixture changed: $name")
+            }
+        }
+        let profile_stat = std.sys.Fs.stat(profile)?
+        assert profile_stat.kind is .Dir && profile_stat.mode & 0o777 == 0o700
+        let extensions_stat = std.sys.Fs.stat(std.path.join(profile, "extensions"))?
+        assert extensions_stat.kind is .Dir && extensions_stat.mode & 0o777 == 0o700
+        let settings_path = std.path.join(profile, "settings.json")
+        let settings_stat = std.sys.Fs.stat(settings_path)?
+        assert settings_stat.kind is .File && settings_stat.mode & 0o777 == 0o600
+        let extensions = [entry.name.clone() for entry in std.sys.Fs.list(std.path.join(profile, "extensions"))?]
+        assert extensions.len() == 2 && extensions.contains("other") && extensions.contains(USER_EXTENSION_NAME)
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(profile, "extensions/$USER_EXTENSION_NAME"), "extension.mjs"))? == extension_source()
+        assert std.path.parent(profile)? == std.path.parent(session.status_path)?
+
+        // Unrelated settings keep their values, the overlaid groups keep unrelated fields, and the
+        // status line runs the shell-quoted launcher.
+        let settings = std.sys.Fs.read_text(settings_path)?.replace(session.status_path, "<status>")
+        std.r#test.expect(settings, r#"{
+  "auth": {
+    "fixture": "not-a-secret"
+  },
+  "footer": {
+    "customPreference": {
+      "keep": 1
+    },
+    "showAgent": true,
+    "showAiUsed": true,
+    "showBranch": false,
+    "showCiStatus": false,
+    "showCodeChanges": false,
+    "showContextWindow": true,
+    "showCustom": true,
+    "showDirectory": false,
+    "showModelEffort": true,
+    "showPullRequest": false,
+    "showQuota": false,
+    "showSandbox": true,
+    "showSchedules": false,
+    "showUsername": false,
+    "showYolo": true
+  },
+  "ide": {
+    "autoConnect": false,
+    "custom": "keep"
+  },
+  "model": "keep",
+  "modelEffort": "high",
+  "permissions": {
+    "allow": [
+      "fixture-only"
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "'/launcher with '\\'' quote' native-status '<status>'",
+    "refreshInterval": 1,
+    "padding": 0
+  },
+  "tabs": {
+    "custom": "keep",
+    "enabled": false
+  },
+  "theme": "keep"
+}
+"#)
+    }
+}
+
+/// A failing settings step must fail the launch with `want`, name the settings without echoing the
+/// writer's output, and leave the host settings untouched.
+priv fn assert_profile_failure(mode: str, original_settings: str, want: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let home = dir.join("home")?
+    let root = dir.join("root")?
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(root)?
+    let host_settings = std.path.join(root, "settings.json")
+    write_file_mode(host_settings, original_settings, 0o600)?
+    let bin = install_config_writer(dir.path(), "copilot")?
+    let session = native_session(dir.path())?
+    let message = provide { std.sys.Env.Test } {
+        set_writer_env(home, root, bin, mode)
+        profile_failure("/self", session, REMOTE_UI_CONFIG_TIMEOUT_NS)
+    }
+    if message.is_empty() {
+        std.test.fail_msg("$mode: invalid configuration silently replaced with defaults")
+    }
+    if !message.contains("settings") || message.contains("private fixture credential") {
+        std.test.fail_msg("$mode: error must identify settings failure without exposing writer output: $message")
+    }
+    assert message == want
+    assert std.sys.Fs.read_text(host_settings)? == original_settings
+}
+
+test "remote-native profile surfaces a failing config writer" {
+    provide { std.sys.Host } {
+        assert_profile_failure("fail", "{}", "canonicalizing private Copilot settings: exit status 7")?
+    }
+}
+
+test "remote-native profile rejects malformed canonical settings" {
+    provide { std.sys.Host } {
+        assert_profile_failure("malformed", "{}", "private Copilot settings must be a valid JSON object")?
+    }
+}
+
+test "remote-native profile rejects invalid original settings" {
+    provide { std.sys.Host } {
+        assert_profile_failure("invalid-original", "{broken", "private Copilot settings must be a valid JSON object")?
+    }
+}
+
+test "remote-native profile rejects a non-object UI group" {
+    provide { std.sys.Host } {
+        assert_profile_failure("invalid-group", r#"{"footer":false}"#, "private Copilot settings footer must be a JSON object")?
+    }
+}
+
+test "remote-native profile falls back to gh copilot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all(home)?
+        let bin = install_config_writer(dir.path(), "gh")?
+        let session = native_session(dir.path())?
+        let message = provide { std.sys.Env.Test } {
+            set_writer_env(home, "", bin, "gh")
+            profile_failure("/self", session, REMOTE_UI_CONFIG_TIMEOUT_NS)
+        }
+        assert message == ""
+        assert std.sys.Fs.exists(std.path.join(std.path.join(session.profile_dir, "extensions/$USER_EXTENSION_NAME"), "extension.mjs"))?
+    }
+}
+
+test "remote-native profile reports a missing Copilot CLI" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let bin = dir.join("empty-bin")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(bin)?
+        let session = native_session(dir.path())?
+        let message = provide { std.sys.Env.Test } {
+            set_writer_env(home, "", bin, "")
+            profile_failure("/self", session, REMOTE_UI_CONFIG_TIMEOUT_NS)
+        }
+        assert message == "canonicalizing private Copilot settings: neither 'copilot' nor 'gh' found in PATH"
+    }
+}
+
+test "remote-native profile snapshots symlinked settings from a relative home" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let root = dir.join("root")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(root)?
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, root)
+        assert !std.path.is_abs(relative)
+        let external_settings = dir.join("original-settings.json")?
+        let original = r#"{"theme":"unchanged"}"#
+        write_file_mode(external_settings, original, 0o600)?
+        std.sys.Fs.symlink(external_settings, std.path.join(root, "settings.json"))?
+        write_file_mode(std.path.join(root, "mcp-config.json"), "{}", 0o600)?
+        let bin = install_config_writer(dir.path(), "copilot")?
+        let session = native_session(dir.path())?
+
+        provide { std.sys.Env.Test } {
+            set_writer_env(home, relative, bin, "")
+            prepare_remote_native_profile("/self", session)?
+        }
+
+        let settings_stat = std.sys.Fs.stat(std.path.join(session.profile_dir, "settings.json"))?
+        assert settings_stat.kind is .File && settings_stat.mode & 0o777 == 0o600
+        assert std.sys.Fs.read_link(std.path.join(session.profile_dir, "mcp-config.json"))? == std.path.join(root, "mcp-config.json")
+        assert std.sys.Fs.read_text(external_settings)? == original
+    }
+}
+
+test "remote-native profile bounds the config writer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all(home)?
+        let bin = install_config_writer(dir.path(), "copilot")?
+        let session = native_session(dir.path())?
+        let message = provide { std.sys.Env.Test } {
+            set_writer_env(home, "", bin, "timeout")
+            profile_failure("/self", session, 300000000)
+        }
+        assert message.contains("context deadline exceeded")
+    }
+}

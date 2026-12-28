@@ -1,0 +1,47 @@
+namespace gh_copilot_codespace.gh
+
+/// A failed `gh` invocation: the launch error, or the trimmed stderr of a nonzero exit.
+@derive(std.Eq, std.Show)
+pub struct GhError {
+    pub message: str
+}
+
+/// Runs the GitHub CLI and returns its stdout. Production code uses `Gh.Live`; tests provide a
+/// scripted layer so no handler shells out.
+pub service Gh {
+    fn run(args: Vec<str>) -> str fails { GhError };
+}
+
+pub layer Gh.Live: Gh needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> str fails { GhError } {
+        run_gh(args)?
+    }
+}
+
+priv fn run_gh(args: Vec<str>) -> str needs { std.sys.Process } fails { GhError } {
+    run_program("gh", args)?
+}
+
+/// Runs `program` with `args`, capturing stdout (which `argv_command` would otherwise drop) and
+/// stderr for the failure message.
+priv fn run_program(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { GhError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout.clone()
+    } catch {
+        std.sys.Nonzero { output } => fail GhError { message: failure_message("$program ${std.text.join(args, " ")}", "${output.status}", output.stderr) },
+        std.sys.IoError { path, kind } => fail GhError { message: gh_copilot_codespace.gotext.exec_error(program, kind, path) },
+    }
+}
+
+/// Formats a nonzero exit like Go's `exec` error followed by the child's trimmed stderr.
+pub fn failure_message(command: str, status: str, stderr: str) -> str {
+    let detail = stderr.trim()
+    if detail.is_empty() { "$command: $status" } else { "$command: $status\n$detail" }
+}

@@ -1,0 +1,179 @@
+namespace gh_copilot_codespace.registry
+
+priv fn stub(fake: view gh_copilot_codespace.remote.Fake, alias: str, name: str, repository: str) -> ManagedCodespace {
+    ManagedCodespace.fake(CodespaceInfo { alias: alias.clone(), name: name.clone(), repository: repository.clone() }, fake)
+}
+
+priv fn registry_with(entries: Vec<(str, str, str)>) -> Registry needs { std.sys.Process } fails { RegistryError } {
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    let reg = Registry.new()
+    errdefer reg.release()
+    for (alias, name, repo) in entries {
+        reg.register(stub(fake, alias, name, repo))?
+    }
+    reg
+}
+
+priv fn resolved_info(reg: view Registry, alias: str) -> Result<CodespaceInfo, RegistryError> needs { std.sys.Process } {
+    try {
+        let cs = reg.resolve(alias)?
+        let info = cs.info.clone()
+        cs.release()
+        .Ok(info)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+test "resolve with empty alias picks the single codespace" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("github", "cs-abc", "github/github")])?
+        defer reg.release()
+        assert resolved_info(reg, "") == .Ok(CodespaceInfo { alias: "github", name: "cs-abc", repository: "github/github" })
+        assert resolved_info(reg, "github") == .Ok(CodespaceInfo { alias: "github", name: "cs-abc", repository: "github/github" })
+    }
+}
+
+test "resolve reports unknown aliases with the available ones" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("github", "cs-abc", "github/github")])?
+        defer reg.release()
+        assert resolved_info(reg, "nonexistent") == .Err(RegistryError { message: "codespace \"nonexistent\" not found; available: github" })
+    }
+}
+
+test "resolve needs an alias when several codespaces are connected" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("github", "cs-abc", "github/github"), ("web", "cs-def", "ekroon/web-app")])?
+        defer reg.release()
+        assert resolved_info(reg, "") == .Err(RegistryError { message: "multiple codespaces connected — specify which one: github, web" })
+        assert resolved_info(reg, "web") == .Ok(CodespaceInfo { alias: "web", name: "cs-def", repository: "ekroon/web-app" })
+    }
+}
+
+test "resolve on an empty registry points at create and connect" {
+    provide { std.sys.Process.Test } {
+        let reg = Registry.new()
+        defer reg.release()
+        assert resolved_info(reg, "") == .Err(RegistryError { message: "no codespaces connected; use create_codespace or connect_codespace first" })
+    }
+}
+
+test "register rejects duplicate aliases and codespace names" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("github", "cs-abc", "github/github"), ("graph-hopper", "graph-hopper-pre-prod-97pxr4rj4cpg79", "acme/graph-hopper")])?
+        defer reg.release()
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        defer fake.release()
+        let dup_alias = try { reg.register(stub(fake, "github", "cs-def", "github/github"))?; "" } catch { e => e.message }
+        assert dup_alias == "alias \"github\" already registered"
+        let dup_name = try {
+            reg.register(stub(fake, "graph-hopper-pre-prod-97pxr4rj4cpg79", "graph-hopper-pre-prod-97pxr4rj4cpg79", "acme/graph-hopper"))?
+            ""
+        } catch {
+            e => e.message,
+        }
+        assert dup_name.contains("already connected as alias \"graph-hopper\"")
+        assert reg.len() == 2
+    }
+}
+
+test "deregister removes the codespace" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("github", "cs-abc", "github/github")])?
+        defer reg.release()
+        assert taken_alias(reg.deregister("github")) == "github"
+        assert resolved_info(reg, "github").is_err()
+        assert taken_alias(reg.deregister("github")) == ""
+    }
+}
+
+priv fn taken_alias(move found: Option<ManagedCodespace>) -> str needs { std.sys.Process } {
+    match move found {
+        .Some(cs) => {
+            let alias = cs.info.alias.clone()
+            cs.release()
+            alias
+        },
+        .None => "",
+    }
+}
+
+test "aliases and all are sorted by alias" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("web", "cs-def", "ekroon/web-app"), ("api", "cs-ghi", "ekroon/api")])?
+        defer reg.release()
+        assert reg.aliases() == ["api", "web"]
+        let all = reg.all()
+        assert all.len() == 2
+        assert all[0].alias == "api"
+        assert all[1].name == "cs-def"
+    }
+}
+
+test "find by name shares the registered codespace" {
+    provide { std.sys.Process.Test } {
+        let reg = registry_with([("web", "cs-def", "ekroon/web-app")])?
+        defer reg.release()
+        assert taken_alias(reg.find_by_name("cs-def")) == "web"
+        assert taken_alias(reg.find_by_name("")) == ""
+        assert taken_alias(reg.find_by_name("other")) == ""
+    }
+}
+
+test "current dir starts at the workdir and is shared between handles" {
+    provide { std.sys.Process.Test } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        defer fake.release()
+        let cs = ManagedCodespace.fake(CodespaceInfo { alias: "a", name: "n", workdir: "/workspaces/app" }, fake)
+        let other = cs.share()
+        assert cs.current_dir() == "/workspaces/app"
+        other.set_current_dir("/tmp")
+        assert cs.current_dir() == "/tmp"
+        other.release()
+        cs.release()
+    }
+}
+
+test "default alias derives from the repository name" {
+    let cases: Vec<(str, str)> = [
+        ("github/github", "github"),
+        ("ekroon/web-app", "web-app"),
+        ("org/my-service", "my-service"),
+        ("single", "single"),
+        ("org/.github", "github"),
+        ("org/_project", "project"),
+        ("org/-project", "project"),
+        ("org/._-", "codespace"),
+        ("org/", "codespace"),
+        ("", "codespace"),
+        ("org/my project!", "my-project-"),
+        ("org/café", "caf-"),
+        ("org/${"a".repeat(129)}", "a".repeat(128)),
+    ]
+    for (repo, want) in cases {
+        assert default_alias(repo, []) == want
+    }
+}
+
+test "default alias appends a numeric suffix on conflicts" {
+    assert default_alias("github/github", ["github"]) == "github-2"
+    assert default_alias("github/github", ["github", "github-2", "github-3"]) == "github-4"
+    assert default_alias("org/.github", ["github", "github-2"]) == "github-3"
+    assert default_alias("org/", ["codespace"]) == "codespace-2"
+    let long = "a".repeat(128)
+    let shortened = "${"a".repeat(126)}-2"
+    assert default_alias("org/$long", [long.clone(), shortened]) == "${"a".repeat(126)}-3"
+}
+
+test "valid alias accepts bounded identifiers only" {
+    assert valid_alias("github")
+    assert valid_alias("web-app_2.x")
+    assert valid_alias("a".repeat(128))
+    assert !valid_alias("")
+    assert !valid_alias("-web")
+    assert !valid_alias(".web")
+    assert !valid_alias("web app")
+    assert !valid_alias("a".repeat(129))
+}

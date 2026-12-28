@@ -1,0 +1,567 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of internal/mcp/lifecycle.go and the lifecycle parts of server.go: access policy,
+// serialized launcher context, and the list/create/connect/delete/options tools. `gh` runs through
+// the `Gh` service; connecting runs through `CodespaceConnector` (production wraps
+// `transport.Connector`, tests return scripted fakes).
+
+/// Launcher-selected connection policy (Go `CodespaceAccessPolicy`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CodespaceAccessPolicy {
+    @std.Json(rename: "selectedOnly")
+    pub selected_only: bool = false
+    @std.Json(rename: "allowedCodespaceNames", omit_empty)
+    pub allowed_codespace_names: Vec<str> = []
+}
+
+/// Dedupes and drops empty names, keeping first-seen order.
+pub fn normalize_allowed_codespace_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        if name.is_empty() || out.contains(name) {
+            continue
+        }
+        out.push(name.clone())
+    }
+    out
+}
+
+pub fn CodespaceAccessPolicy.normalized(p: CodespaceAccessPolicy) -> CodespaceAccessPolicy {
+    CodespaceAccessPolicy { selected_only: p.selected_only, allowed_codespace_names: normalize_allowed_codespace_names(p.allowed_codespace_names) }
+}
+
+/// Adds `name` to the allowlist; false when empty or already present.
+pub fn add_allowed_codespace_name(mut p: CodespaceAccessPolicy, name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    p.allowed_codespace_names = normalize_allowed_codespace_names(p.allowed_codespace_names)
+    if p.allowed_codespace_names.contains(name) {
+        return false
+    }
+    p.allowed_codespace_names.push(name.clone())
+    true
+}
+
+/// Removes `name` from the allowlist; false when empty or absent.
+pub fn remove_allowed_codespace_name(mut p: CodespaceAccessPolicy, name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    p.allowed_codespace_names = normalize_allowed_codespace_names(p.allowed_codespace_names)
+    let idx = p.allowed_codespace_names.index_of(name) ?? return false
+    p.allowed_codespace_names.remove(idx) ?? ""
+    true
+}
+
+pub fn CodespaceAccessPolicy.allows_existing(p: CodespaceAccessPolicy, name: str) -> bool {
+    !p.selected_only || p.allowed_codespace_names.contains(name)
+}
+
+pub fn CodespaceAccessPolicy.empty_available_message(p: CodespaceAccessPolicy) -> str {
+    if p.selected_only {
+        return "No codespaces selected at startup are available to connect in this selected-only session. Use create_codespace to create one."
+    }
+    "No codespaces found. Use create_codespace to create one."
+}
+
+pub fn CodespaceAccessPolicy.denied_connect_message(p: CodespaceAccessPolicy, name: str) -> str {
+    let q = gh_copilot_codespace.gotext.quote(name)
+    if p.allowed_codespace_names.is_empty() {
+        return "codespace $q can't be connected in this selected-only session because no existing codespaces were selected at startup. Use create_codespace to create a new one."
+    }
+    "codespace $q wasn't selected at startup for this selected-only session. Use list_available_codespaces to see which existing codespaces you can connect to, or create_codespace to create a new one."
+}
+
+/// Launcher context for the lifecycle tools (Go `LifecycleConfig`). Go's GHRunner, DeployFunc
+/// and ExecutorSetup become the `Gh` and `CodespaceConnector` services.
+pub struct LifecycleConfig {
+    pub provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner> = []
+    pub access_policy: CodespaceAccessPolicy = CodespaceAccessPolicy {}
+    /// Local root for tools that bridge local and remote files; empty means the process cwd.
+    pub local_workdir: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct LifecycleConfigError {
+    pub message: str
+}
+
+/// The serialized launcher context (Go `LifecycleConfigData`); unknown keys such as the legacy
+/// "workspace" are ignored.
+@derive(std.Json)
+priv struct LifecycleConfigData {
+    @std.Json(rename: "accessPolicy")
+    access_policy: CodespaceAccessPolicy = CodespaceAccessPolicy {}
+}
+
+/// Go `ParseLifecycleConfigData`: `{"accessPolicy":{"selectedOnly":..,"allowedCodespaceNames":[..]}}`.
+pub fn parse_lifecycle_config_data(data: str) -> LifecycleConfig fails { LifecycleConfigError } {
+    if data.trim().is_empty() {
+        return LifecycleConfig {}
+    }
+    let parsed = try {
+        std.json.decode<LifecycleConfigData>(data)?
+    } catch {
+        e => fail LifecycleConfigError { message: "parsing lifecycle config: ${e.format()}" },
+    }
+    LifecycleConfig { access_policy: parsed.access_policy.normalized() }
+}
+
+/// Go `MarshalLifecycleConfigData`: "" when the policy is unrestricted and empty.
+pub fn marshal_lifecycle_config_data(cfg: LifecycleConfig) -> str {
+    let policy = cfg.access_policy.normalized()
+    if !policy.selected_only && policy.allowed_codespace_names.is_empty() {
+        return ""
+    }
+    std.json.encode(LifecycleConfigData { access_policy: policy })
+}
+
+// --- connecting ---
+
+/// Connects to a Codespace and returns the backend its tools use. Production wraps
+/// `transport.Connector` (SSH setup, helper deployment, daemon dial); tests return fakes.
+pub service CodespaceConnector {
+    fn connect(req: gh_copilot_codespace.transport.ConnectRequest) -> gh_copilot_codespace.registry.Backend fails { gh_copilot_codespace.remote.RemoteError };
+}
+
+pub layer CodespaceConnector.Transport: CodespaceConnector needs { gh_copilot_codespace.transport.Connector } {
+    fn connect(req: gh_copilot_codespace.transport.ConnectRequest) -> gh_copilot_codespace.registry.Backend fails { gh_copilot_codespace.remote.RemoteError } {
+        let conn = gh_copilot_codespace.transport.Connector.connect(req)?
+        gh_copilot_codespace.registry.Backend.Live { conn }
+    }
+}
+
+/// Go `detectCSWorkdir`: the only /workspaces child, else the one named like the repository,
+/// else the first; "/workspaces" when listing fails or finds nothing.
+pub fn detect_workdir(repository: str) -> str needs { gh_copilot_codespace.remote.Remote } {
+    let listed = try gh_copilot_codespace.remote.Remote.run_bash("ls -d /workspaces/*/ 2>/dev/null", default_remote_workdir)
+    let .Ok(out) = listed else { return default_remote_workdir }
+    let dirs: Vec<str> = []
+    for line in out.stdout.trim().split("\n") {
+        let d = trim_right_byte(line.trim(), 47u8)
+        if !d.is_empty() {
+            dirs.push(d)
+        }
+    }
+    if dirs.is_empty() {
+        return default_remote_workdir
+    }
+    if dirs.len() == 1 {
+        return dirs[0].clone()
+    }
+    let repo_name = try {
+        let i = std.text.rfind(repository, "/")?
+        repository[i + 1..repository.len()].clone()
+    } catch {
+        std.NotFound {} => repository.clone(),
+    }
+    for d in dirs {
+        if d.ends_with("/$repo_name") || d == "/workspaces/$repo_name" {
+            return d.clone()
+        }
+    }
+    dirs[0].clone()
+}
+
+/// Workdir detection plus the optional branch checkout of create_codespace.
+priv fn prepare_codespace(repository: str, branch: str) -> str needs { gh_copilot_codespace.remote.Remote } {
+    let workdir = detect_workdir(repository)
+    if !branch.is_empty() {
+        let q = std.os.shell_quote(branch)
+        // Best effort, as in Go: a failed fetch or checkout leaves the default branch.
+        let _ = try gh_copilot_codespace.remote.Remote.run_bash("git fetch origin", workdir)
+        let _ = try gh_copilot_codespace.remote.Remote.run_bash("git checkout $q 2>/dev/null || git checkout -b $q", workdir)
+    }
+    workdir
+}
+
+priv fn prepare_backend(backend: view gh_copilot_codespace.registry.Backend, repository: str, branch: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    match backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => {
+            let workdir = provide { gh_copilot_codespace.remote.Remote.Live(conn) } { prepare_codespace(repository, branch) }
+            // Go `sshClient.SetWorkdir(workdir)`: empty working directories resolve here.
+            conn.set_workdir(workdir)
+            workdir
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } { prepare_codespace(repository, branch) },
+    }
+}
+
+priv fn backend_helper_path(backend: view gh_copilot_codespace.registry.Backend) -> str {
+    match backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => conn.helper_path(),
+        gh_copilot_codespace.registry.Backend.Fake { .. } => "",
+    }
+}
+
+/// Runs the configured provisioners against a registered Codespace (Go `provisioner.RunAll`
+/// over `csTarget`).
+priv fn run_provisioners(
+    cs: view gh_copilot_codespace.registry.ManagedCodespace,
+    provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>,
+    is_new: bool,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.Log, std.os.Libc } {
+    if provisioners.is_empty() {
+        return
+    }
+    let rctx = gh_copilot_codespace.provisioner.RunContext {
+        terminal: gh_copilot_codespace.provisioner.detected_terminal(std.sys.Env.var("TERM") ?? ""),
+        repository: cs.info.repository.clone(),
+        is_new_codespace: is_new,
+    }
+    let name = cs.info.name.clone()
+    let repo = cs.info.repository.clone()
+    let workdir = cs.info.workdir.clone()
+    match cs.backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => provide { gh_copilot_codespace.remote.Remote.Live(conn) } {
+            provide { gh_copilot_codespace.provisioner.Target.Codespace(name, repo, workdir) } {
+                gh_copilot_codespace.provisioner.run_all(provisioners, rctx)
+            }
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } {
+            provide { gh_copilot_codespace.provisioner.Target.Codespace(name, repo, workdir) } {
+                gh_copilot_codespace.provisioner.run_all(provisioners, rctx)
+            }
+        },
+    }
+}
+
+/// Registers a connected backend and runs provisioners; returns the registration error text.
+priv fn register_connected(
+    reg: view gh_copilot_codespace.registry.Registry,
+    info: gh_copilot_codespace.registry.CodespaceInfo,
+    move backend: gh_copilot_codespace.registry.Backend,
+    provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>,
+    is_new: bool,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Fs, std.Log } {
+    let provision_backend = backend.share()
+    let cs = gh_copilot_codespace.registry.ManagedCodespace.with_backend(info, move backend)
+    let target = gh_copilot_codespace.registry.ManagedCodespace.with_backend(info, move provision_backend)
+    let registered: Option<gh_copilot_codespace.registry.RegistryError> = try {
+        reg.register(move cs)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if registered is .Some(e) {
+        target.release()
+        return .Some("registration failed: ${e.message}")
+    }
+    run_provisioners(target, provisioners, is_new)
+    target.release()
+    .None
+}
+
+// --- list_codespaces / list_available_codespaces ---
+
+/// Go `listCodespacesHandler`.
+pub fn list_codespaces_handler(reg: view gh_copilot_codespace.registry.Registry) -> ToolResult {
+    let all = reg.all()
+    if all.is_empty() {
+        return tool_success("No codespaces connected. Use list_available_codespaces to see codespaces you can connect to.")
+    }
+    let b = std.text.Builder.new()
+    b.push_str("${pad_right("Alias", 12)} ${pad_right("Repository", 30)} ${pad_right("Branch", 20)} Workdir\n")
+    b.push_str("${std.text.repeat("-", 80)}\n")
+    for cs in all {
+        let branch = if cs.branch.is_empty() { "(unknown)" } else { cs.branch.clone() }
+        b.push_str("${pad_right(cs.alias, 12)} ${pad_right(cs.repository, 30)} ${pad_right(branch, 20)} ${cs.workdir}\n")
+    }
+    tool_success(b.finish())
+}
+
+@derive(std.Json, std.Show)
+priv struct AvailableCodespace {
+    name: str = ""
+    @std.Json(rename: "displayName")
+    display_name: str = ""
+    repository: str = ""
+    state: str = ""
+}
+
+/// Go `listAvailableCodespacesHandlerWithState`.
+pub fn list_available_codespaces_handler(policy: CodespaceAccessPolicy) -> ToolResult needs { gh_copilot_codespace.gh.Gh } {
+    let output = try {
+        gh_copilot_codespace.gh.Gh.run(["codespace", "list", "--json", "name,displayName,repository,state", "--limit", "50"])?
+    } catch {
+        e => return tool_error("failed to list codespaces: ${e.message}"),
+    }
+    let codespaces = try { std.json.decode<Vec<AvailableCodespace>>(output)? } catch { e => return tool_error("parsing codespace list: ${e.format()}") }
+    let filtered: Vec<AvailableCodespace> = []
+    for cs in codespaces {
+        if policy.allows_existing(cs.name) {
+            filtered.push(cs.clone())
+        }
+    }
+    if filtered.is_empty() {
+        return tool_success(policy.empty_available_message())
+    }
+    let b = std.text.Builder.new()
+    b.push_str("${pad_right("Name", 45)} ${pad_right("Repository", 30)} ${pad_right("State", 12)} Display Name\n")
+    b.push_str("${std.text.repeat("-", 100)}\n")
+    for cs in filtered {
+        b.push_str("${pad_right(cs.name, 45)} ${pad_right(cs.repository, 30)} ${pad_right(cs.state, 12)} ${cs.display_name}\n")
+    }
+    b.push_str("\nConnect with: connect_codespace(name=\"<codespace-name>\")")
+    tool_success(b.finish())
+}
+
+// --- get_codespace_options ---
+
+pub const machines_jq: str = ".machines[] | \"\\(.name)\\t\\(.display_name)\\t\\(.cpus)\\t\\(.memory_in_bytes / 1073741824 | floor)GB\\t\\(.storage_in_bytes / 1073741824 | floor)GB\""
+pub const devcontainers_jq: str = ".devcontainers[] | \"\\(.path)\\t\\(.display_name // .name // \"(default)\")\""
+
+/// Go `getCodespaceOptionsHandler`.
+pub fn get_codespace_options_handler(args: view std.json.Value) -> ToolResult needs { gh_copilot_codespace.gh.Gh } {
+    let repo = try { required_string(args, "repository")? } catch { e => return tool_error(e.message) }
+    let b = std.text.Builder.new()
+    let machines: Result<str, gh_copilot_codespace.gh.GhError> = try {
+        .Ok(gh_copilot_codespace.gh.Gh.run(["api", "/repos/$repo/codespaces/machines", "--jq", machines_jq])?)
+    } catch {
+        e => .Err(e),
+    }
+    match machines {
+        .Err(e) => b.push_str("Machine types: could not fetch (${e.message})\n"),
+        .Ok(out) => {
+            b.push_str("## Machine Types\n\n")
+            b.push_str("${pad_right("Name", 30)} ${pad_right("Display Name", 40)} ${pad_right("CPUs", 6)} ${pad_right("RAM", 8)} Storage\n")
+            b.push_str("${std.text.repeat("-", 100)}\n")
+            for line in out.trim().split("\n") {
+                let parts = std.text.splitn(line, "\t", 5)
+                if parts.len() == 5 {
+                    b.push_str("${pad_right(parts[0], 30)} ${pad_right(parts[1], 40)} ${pad_right(parts[2], 6)} ${pad_right(parts[3], 8)} ${parts[4]}\n")
+                }
+            }
+        },
+    }
+    let devcontainers: Result<str, gh_copilot_codespace.gh.GhError> = try {
+        .Ok(gh_copilot_codespace.gh.Gh.run(["api", "/repos/$repo/codespaces/devcontainers", "--jq", devcontainers_jq])?)
+    } catch {
+        e => .Err(e),
+    }
+    match devcontainers {
+        .Err(e) => b.push_str("\nDevcontainer configs: could not fetch (${e.message})\n"),
+        .Ok(out) => if !out.trim().is_empty() {
+            b.push_str("\n## Devcontainer Configs\n\n")
+            b.push_str("${pad_right("Path", 60)} Display Name\n")
+            b.push_str("${std.text.repeat("-", 80)}\n")
+            for line in out.trim().split("\n") {
+                let parts = std.text.splitn(line, "\t", 2)
+                if parts.len() == 2 {
+                    b.push_str("${pad_right(parts[0], 60)} ${parts[1]}\n")
+                }
+            }
+        },
+    }
+    b.push_str("\nUse these values with create_codespace(repository=${gh_copilot_codespace.gotext.quote(repo)}, machine_type=..., devcontainer_path=...)")
+    tool_success(b.finish())
+}
+
+/// Go `extractURL`: the first https://github.com/ word without trailing punctuation.
+pub fn extract_url(s: str) -> str {
+    for word in std.text.split_whitespace(s) {
+        if word.starts_with("https://github.com/") {
+            return std.text.trim_matches(word, ".,;:!?)")
+        }
+    }
+    ""
+}
+
+
+// --- create / connect / delete ---
+
+pub const ssh_ready_attempts: u64 = 30
+
+/// Go `createCodespaceHandlerWithState`.
+pub fn create_codespace_handler(
+    reg: view gh_copilot_codespace.registry.Registry,
+    policy: view std.sync.Shared<std.sync.Mutex<CodespaceAccessPolicy>>,
+    provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>,
+    args: view std.json.Value,
+) -> ToolResult needs { gh_copilot_codespace.gh.Gh, CodespaceConnector, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Fs, std.Log } {
+    let repo = try { required_string(args, "repository")? } catch { e => return tool_error(e.message) }
+    let branch = optional_string(args, "branch")
+    let machine_type = optional_string(args, "machine_type")
+    let display_name = optional_string(args, "display_name")
+    let devcontainer_path = optional_string(args, "devcontainer_path")
+    let alias = optional_string(args, "alias")
+    let default_perms = optional_bool(args, "default_permissions", false)
+    if alias.is_empty() {
+        alias = gh_copilot_codespace.registry.default_alias(repo, reg.aliases())
+    }
+    if alias_in_use(reg, alias) {
+        return tool_error("alias ${gh_copilot_codespace.gotext.quote(alias)} already in use; specify a different alias")
+    }
+
+    let gh_args: Vec<str> = ["codespace", "create", "-R", repo.clone()]
+    if default_perms {
+        gh_args.push("--default-permissions")
+    }
+    if !machine_type.is_empty() {
+        gh_args.push("-m")
+        gh_args.push(machine_type.clone())
+    }
+    if !devcontainer_path.is_empty() {
+        gh_args.push("--devcontainer-path")
+        gh_args.push(devcontainer_path.clone())
+    }
+    if !display_name.is_empty() {
+        gh_args.push("--display-name")
+        gh_args.push(display_name.clone())
+    } else if !branch.is_empty() {
+        gh_args.push("--display-name")
+        gh_args.push(branch.clone())
+    }
+
+    let output = try { gh_copilot_codespace.gh.Gh.run(gh_args)? } catch { e => return create_failure(e.message) }
+    let cs_name = output.trim()
+    if cs_name.is_empty() {
+        return tool_error("codespace creation returned empty name")
+    }
+
+    let attempt: u64 = 0
+    loop {
+        let ready = (gh_copilot_codespace.gh.Gh.run(["codespace", "ssh", "-c", cs_name.clone(), "--", "echo ready"]) ?? "").contains("ready")
+        if ready {
+            break
+        }
+        if attempt == ssh_ready_attempts - 1 {
+            return tool_error("codespace $cs_name created but SSH not ready after 30 attempts")
+        }
+        std.sys.Clock.sleep(std.time.seconds(3))
+        attempt = attempt + 1
+    }
+
+    let backend = try {
+        CodespaceConnector.connect(gh_copilot_codespace.transport.ConnectRequest { codespace_name: cs_name.clone(), repository: repo.clone() })?
+    } catch {
+        e => return tool_error("SSH multiplexing failed: ${e.message()}"),
+    }
+    let workdir = prepare_backend(backend, repo, branch)
+    let info = gh_copilot_codespace.registry.CodespaceInfo {
+        alias: alias.clone(),
+        name: cs_name.clone(),
+        repository: repo.clone(),
+        branch: branch.clone(),
+        workdir: workdir.clone(),
+        helper_path: backend_helper_path(backend),
+    }
+    if register_connected(reg, info, move backend, provisioners, true) is .Some(msg) {
+        return tool_error(msg)
+    }
+    policy.with_mutex { p => add_allowed_codespace_name(mut p, cs_name) }
+    tool_success("Created and connected codespace ${gh_copilot_codespace.gotext.quote(cs_name)} (alias: $alias)\nRepository: $repo\nWorkdir: $workdir")
+}
+
+priv fn create_failure(message: str) -> ToolResult {
+    if message.contains("authorize or deny additional permissions") || message.contains("You must authorize") {
+        let auth_url = extract_url(message)
+        let msg = "Codespace creation requires additional permissions authorization.\n"
+        if !auth_url.is_empty() {
+            msg = "$msg\nPlease open this URL to authorize: $auth_url\n"
+        }
+        return tool_error("$msg\nAfter authorizing, retry create_codespace. Or set default_permissions=true to skip the review.")
+    }
+    tool_error("failed to create codespace: $message")
+}
+
+priv fn alias_in_use(reg: view gh_copilot_codespace.registry.Registry, alias: str) -> bool needs { std.sys.Process } {
+    try {
+        let cs = reg.resolve(alias)?
+        cs.release()
+        true
+    } catch {
+        gh_copilot_codespace.registry.RegistryError { .. } => false,
+    }
+}
+
+@derive(std.Json, std.Show)
+priv struct CodespaceRepository {
+    name: str = ""
+    repository: str = ""
+}
+
+/// Go `lookupCSRepository`: the repository of `name`, or "" when unknown.
+pub fn lookup_codespace_repository(name: str) -> str needs { gh_copilot_codespace.gh.Gh } {
+    let out = gh_copilot_codespace.gh.Gh.run(["codespace", "list", "--json", "name,repository", "--limit", "50"]) ?? ""
+    let list: Vec<CodespaceRepository> = std.json.decode<Vec<CodespaceRepository>>(out) ?? []
+    for cs in list {
+        if cs.name == name {
+            return cs.repository.clone()
+        }
+    }
+    ""
+}
+
+/// Go `connectCodespaceHandlerWithState`.
+pub fn connect_codespace_handler(
+    reg: view gh_copilot_codespace.registry.Registry,
+    policy: view std.sync.Shared<std.sync.Mutex<CodespaceAccessPolicy>>,
+    provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>,
+    args: view std.json.Value,
+) -> ToolResult needs { gh_copilot_codespace.gh.Gh, CodespaceConnector, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Fs, std.Log } {
+    let cs_name = try { required_string(args, "name")? } catch { e => return tool_error(e.message) }
+    if reg.find_by_name(cs_name) is .Some(existing) {
+        let existing_alias = existing.info.alias.clone()
+        existing.release()
+        return tool_error("codespace ${gh_copilot_codespace.gotext.quote(cs_name)} already connected as alias ${gh_copilot_codespace.gotext.quote(existing_alias)}")
+    }
+    let current = policy.with_mutex { p => p.clone() }
+    if !current.allows_existing(cs_name) {
+        return tool_error(current.denied_connect_message(cs_name))
+    }
+    let alias = optional_string(args, "alias")
+    if alias.is_empty() {
+        alias = gh_copilot_codespace.registry.default_alias(cs_name, reg.aliases())
+    }
+    if alias_in_use(reg, alias) {
+        return tool_error("alias ${gh_copilot_codespace.gotext.quote(alias)} already in use")
+    }
+
+    let repo = lookup_codespace_repository(cs_name)
+    let backend = try {
+        CodespaceConnector.connect(gh_copilot_codespace.transport.ConnectRequest { codespace_name: cs_name.clone(), repository: repo.clone() })?
+    } catch {
+        e => return tool_error("SSH setup failed: ${e.message()}"),
+    }
+    let workdir = prepare_backend(backend, repo, "")
+    let info = gh_copilot_codespace.registry.CodespaceInfo {
+        alias: alias.clone(),
+        name: cs_name.clone(),
+        repository: repo,
+        workdir: workdir.clone(),
+        helper_path: backend_helper_path(backend),
+    }
+    if register_connected(reg, info, move backend, provisioners, false) is .Some(msg) {
+        return tool_error(msg)
+    }
+    tool_success("Connected to codespace ${gh_copilot_codespace.gotext.quote(cs_name)} (alias: $alias)\nWorkdir: $workdir")
+}
+
+/// Go `deleteCodespaceHandlerWithState`.
+pub fn delete_codespace_handler(
+    reg: view gh_copilot_codespace.registry.Registry,
+    policy: view std.sync.Shared<std.sync.Mutex<CodespaceAccessPolicy>>,
+    args: view std.json.Value,
+) -> ToolResult needs { gh_copilot_codespace.gh.Gh, std.sys.Process } {
+    let alias = try { required_string(args, "codespace")? } catch { e => return tool_error(e.message) }
+    let cs = try { reg.resolve(alias)? } catch { e => return tool_error(e.message) }
+    let cs_name = cs.info.name.clone()
+    cs.release()
+    let should_delete = optional_bool(args, "delete", false)
+    if reg.deregister(alias) is .Some(removed) {
+        removed.release()
+    }
+    let qalias = gh_copilot_codespace.gotext.quote(alias)
+    if should_delete {
+        try {
+            let _ = gh_copilot_codespace.gh.Gh.run(["codespace", "delete", "-c", cs_name.clone(), "--force"])?
+        } catch {
+            e => return tool_error("disconnected $qalias but failed to delete: ${e.message}"),
+        }
+        policy.with_mutex { p => remove_allowed_codespace_name(mut p, cs_name) }
+        return tool_success("Disconnected and deleted codespace $qalias ($cs_name)")
+    }
+    tool_success("Disconnected codespace $qalias ($cs_name). The codespace is still running.")
+}

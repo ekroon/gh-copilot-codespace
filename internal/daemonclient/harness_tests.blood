@@ -1,0 +1,777 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Scripted in-memory daemons for the client tests. Go: reconnect_test.go fakeDaemon,
+// scriptedTransport, dialScripted and waitConnectionDead.
+
+/// One daemon generation the scripted transport may hand out.
+priv struct FakeSpec {
+    version: str,
+    verbs: Vec<str>,
+}
+
+/// The fake daemon behind one spawned stream.
+priv struct FakeDaemon {
+    end: Option<gh_copilot_codespace.daemontransport.PipeEnd>,
+    /// Bytes of an incomplete frame line.
+    partial: str,
+    /// Every frame received, cancels included (Go: fakeDaemon.requests).
+    frames: Vec<gh_copilot_codespace.daemonproto.Frame>,
+    /// How many `frames` the test has consumed with `next_frame`.
+    seen: u64,
+    /// Never answers (Go: fakeDaemon.silent).
+    silent: bool,
+    /// Verbs whose responses are held until unblocked (Go: fakeDaemon.block).
+    blocked: Vec<str>,
+    held: Vec<gh_copilot_codespace.daemonproto.Frame>,
+    /// Response chunks sent one per `drip_every_ns`, to model a slow large response.
+    drip: Vec<str>,
+    drip_every_ns: u64,
+    next_drip_ns: u64,
+}
+
+priv struct Script {
+    specs: Vec<FakeSpec>,
+    daemons: Vec<FakeDaemon>,
+    deploys: u64,
+    spawns: u64,
+    recovers: u64,
+    closes: u64,
+    paths: Vec<str>,
+    /// Spawn failure text once the specs run out ("" for Go's errNoMoreGenerations).
+    spawn_failure: str,
+    recover_failure: str,
+    /// Holds every spawn after the first until cleared.
+    hold_spawns: bool,
+    spawn_entered: bool,
+    /// Canned result JSON per verb.
+    results: std.Map<str, str>,
+    /// Canned error message per verb, answered with code EXEC_FAILED.
+    failures: std.Map<str, str>,
+    /// Responses to chunk into `drip` chunks of this many bytes (0 = send whole).
+    drip_chunk: u64,
+    stop: bool,
+}
+
+priv fn full_spec() -> FakeSpec {
+    FakeSpec { version: gh_copilot_codespace.daemonproto.protocol_version, verbs: gh_copilot_codespace.daemonproto.all_verbs() }
+}
+
+priv fn spec_without(verb: str) -> FakeSpec {
+    let verbs = Vec.new<str>()
+    for v in gh_copilot_codespace.daemonproto.all_verbs() {
+        if v != verb {
+            verbs.push(v.clone())
+        }
+    }
+    FakeSpec { version: gh_copilot_codespace.daemonproto.protocol_version, verbs: verbs }
+}
+
+priv fn new_daemon() -> FakeDaemon {
+    FakeDaemon {
+        end: .None,
+        partial: "",
+        frames: Vec.new<gh_copilot_codespace.daemonproto.Frame>(),
+        seen: 0u64,
+        silent: false,
+        blocked: Vec.new<str>(),
+        held: Vec.new<gh_copilot_codespace.daemonproto.Frame>(),
+        drip: Vec.new<str>(),
+        drip_every_ns: 0u64,
+        next_drip_ns: 0u64,
+    }
+}
+
+/// A script handing out one fake daemon per spec, in order.
+priv fn new_script(move specs: Vec<FakeSpec>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    let daemons = Vec.new<FakeDaemon>()
+    for _ in 0u64..specs.len() {
+        daemons.push(new_daemon())
+    }
+    std.sync.Shared.new_mutex(Script {
+        specs: specs,
+        daemons: daemons,
+        deploys: 0u64,
+        spawns: 0u64,
+        recovers: 0u64,
+        closes: 0u64,
+        paths: Vec.new<str>(),
+        spawn_failure: "",
+        recover_failure: "",
+        hold_spawns: false,
+        spawn_entered: false,
+        results: std.Map.new<str, str>(),
+        failures: std.Map.new<str, str>(),
+        drip_chunk: 0u64,
+        stop: false,
+    })
+}
+
+/// `n` full-capability generations.
+priv fn generations(n: u64) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    let specs = Vec.new<FakeSpec>()
+    for _ in 0u64..n {
+        specs.push(full_spec())
+    }
+    new_script(specs)
+}
+
+priv fn release_script(move h: std.sync.Shared<std.sync.Mutex<Script>>) {
+    h.release_mutex_with { move s => {
+        let Script { daemons, .. } = move s
+        daemons.drain_with { move d => {
+            let FakeDaemon { end, .. } = move d
+            match move end {
+                .Some(e) => e.close(),
+                .None => {},
+            }
+        } }
+    } }
+}
+
+/// Takes its own handle (`h.share()`) so forked workers can reach it. Public only so the other
+/// test files can provide it.
+pub layer gh_copilot_codespace.daemontransport.Transport.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): gh_copilot_codespace.daemontransport.Transport needs { std.sys.Clock } {
+    defer release_script(script)
+
+    fn name() -> str { "scripted" }
+
+    fn deploy() -> str fails { gh_copilot_codespace.daemontransport.TransportError } {
+        count_deploy(script)
+        "/remote/helper"
+    }
+
+    fn spawn(remote_path: str) -> gh_copilot_codespace.daemontransport.Stream fails { gh_copilot_codespace.daemontransport.TransportError } {
+        scripted_spawn(script, remote_path)?
+    }
+
+    fn recover() fails { gh_copilot_codespace.daemontransport.TransportError } {
+        scripted_recover(script)?
+    }
+
+    fn close() {
+        count_close(script)
+    }
+}
+
+priv fn count_deploy(h: view std.sync.Shared<std.sync.Mutex<Script>>) {
+    h.with_mutex { mut s => s.deploys = s.deploys + 1u64 }
+}
+
+priv fn count_close(h: view std.sync.Shared<std.sync.Mutex<Script>>) {
+    h.with_mutex { mut s => s.closes = s.closes + 1u64 }
+}
+
+priv fn scripted_recover(h: view std.sync.Shared<std.sync.Mutex<Script>>) fails { gh_copilot_codespace.daemontransport.TransportError } {
+    let failure = h.with_mutex { mut s => {
+        s.recovers = s.recovers + 1u64
+        s.recover_failure.clone()
+    } }
+    if !failure.is_empty() {
+        fail gh_copilot_codespace.daemontransport.TransportError { message: failure }
+    }
+}
+
+priv fn scripted_spawn(h: view std.sync.Shared<std.sync.Mutex<Script>>, path: str) -> gh_copilot_codespace.daemontransport.Stream needs { std.sys.Clock } fails { gh_copilot_codespace.daemontransport.TransportError } {
+    let (attempt, held) = h.with_mutex { mut s => {
+        s.spawns = s.spawns + 1u64
+        s.paths.push(path.clone())
+        let held = s.hold_spawns && s.spawns > 1u64
+        if held {
+            s.spawn_entered = true
+        }
+        (s.spawns, held)
+    } }
+    if held {
+        while (h.with_mutex { s => s.hold_spawns }) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+    }
+    let failure = h.with_mutex { s => {
+        if attempt <= s.specs.len() {
+            ""
+        } else if s.spawn_failure.is_empty() {
+            "scripted transport: no more generations"
+        } else {
+            s.spawn_failure.clone()
+        }
+    } }
+    if !failure.is_empty() {
+        fail gh_copilot_codespace.daemontransport.TransportError { message: failure }
+    }
+    let gh_copilot_codespace.daemontransport.PipePair { client, daemon } = gh_copilot_codespace.daemontransport.pipe_pair("scripted")
+    let hello = h.with_mutex { s => {
+        let spec = s.specs[attempt - 1u64]
+        gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.hello(spec.version, spec.verbs))
+    } }
+    let _ = daemon.send(hello)
+    h.with_mutex { mut s => install(mut s, attempt - 1u64, move daemon) }
+    client
+}
+
+priv fn install(mut s: Script, i: u64, move end: gh_copilot_codespace.daemontransport.PipeEnd) {
+    put_end(mut s.daemons[i].end, move end)
+}
+
+priv fn put_end(mut slot: Option<gh_copilot_codespace.daemontransport.PipeEnd>, move end: gh_copilot_codespace.daemontransport.PipeEnd) {
+    let previous = std.mem.replace(mut slot, .Some(move end))
+    match move previous {
+        .Some(old) => old.close(),
+        .None => {},
+    }
+}
+
+/// Serves every fake daemon until `stop`; run it in a fork beside the code under test.
+priv fn serve(h: view std.sync.Shared<std.sync.Mutex<Script>>) needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let stop = h.with_mutex { mut s => serve_all(mut s, now) }
+        if stop {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+    }
+}
+
+priv fn serve_all(mut s: Script, now: u64) -> bool {
+    if s.stop {
+        return true
+    }
+    let results = s.results.clone()
+    let failures = s.failures.clone()
+    let chunk = s.drip_chunk
+    for i in 0u64..s.daemons.len() {
+        serve_one(mut s.daemons[i], results, failures, chunk, now)
+    }
+    false
+}
+
+priv fn serve_one(mut d: FakeDaemon, results: std.Map<str, str>, failures: std.Map<str, str>, chunk: u64, now: u64) {
+    let taken = std.mem.replace(mut d.end, .None)
+    let .Some(end) = move taken else { return }
+    let open = true
+    loop {
+        match end.recv_within(0u64) {
+            gh_copilot_codespace.daemontransport.PipeRecv.Data { text } => d.partial.push(text),
+            gh_copilot_codespace.daemontransport.PipeRecv.Timeout => break,
+            gh_copilot_codespace.daemontransport.PipeRecv.Closed => {
+                open = false
+                break
+            },
+        }
+    }
+    let complete = take_complete_lines(mut d)
+    if !complete.is_empty() {
+        // An undecodable line leaves no frame behind, which the test's frame checks then report.
+        let decoded = gh_copilot_codespace.daemonproto.decode_frames(complete) ?? Vec.new<gh_copilot_codespace.daemonproto.Frame>()
+        for frame in decoded {
+            d.frames.push(frame.clone())
+            if frame.frame_type == gh_copilot_codespace.daemonproto.type_cancel {
+                answer_cancel(mut d, end, frame.id ?? 0u64)
+                continue
+            }
+            if frame.frame_type != gh_copilot_codespace.daemonproto.type_request || d.silent {
+                continue
+            }
+            if contains_verb(d.blocked, frame.verb) {
+                d.held.push(frame.clone())
+                continue
+            }
+            answer(mut d, end, frame, results, failures, chunk)
+        }
+    }
+    if d.held.len() > 0u64 {
+        let keep = Vec.new<gh_copilot_codespace.daemonproto.Frame>()
+        let release = Vec.new<gh_copilot_codespace.daemonproto.Frame>()
+        for frame in d.held {
+            if contains_verb(d.blocked, frame.verb) {
+                keep.push(frame.clone())
+            } else {
+                release.push(frame.clone())
+            }
+        }
+        d.held = keep
+        for frame in release {
+            answer(mut d, end, frame, results, failures, chunk)
+        }
+    }
+    if d.drip.len() > 0u64 && now >= d.next_drip_ns {
+        let next = d.drip.try_remove(0u64)
+        match next {
+            .Some(text) => {
+                let _ = end.send(text)
+            },
+            .None => {},
+        }
+        d.next_drip_ns = now + d.drip_every_ns
+    }
+    if open {
+        put_end(mut d.end, move end)
+    } else {
+        end.close()
+    }
+}
+
+/// Like the real daemon, answers a cancel for a held request with CANCELED and drops the request.
+priv fn answer_cancel(mut d: FakeDaemon, end: gh_copilot_codespace.daemontransport.PipeEnd, id: u64) {
+    let .Some(at) = d.held.find_index({ f => (f.id ?? 0u64) == id }) else { return }
+    let _ = d.held.try_remove(at)
+    let _ = end.send(gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_canceled, "canceled")))
+}
+
+/// Removes and returns the complete lines buffered in `d.partial`.
+priv fn take_complete_lines(mut d: FakeDaemon) -> str {
+    let text = d.partial.clone()
+    let at = try {
+        std.text.rfind(text, "\n")?
+    } catch {
+        std.NotFound => return "",
+    }
+    d.partial = text[at + 1u64..text.len()].clone()
+    text[0u64..at + 1u64].clone()
+}
+
+priv fn contains_verb(verbs: Vec<str>, verb: str) -> bool {
+    for v in verbs {
+        if v == verb {
+            return true
+        }
+    }
+    false
+}
+
+/// Go: fakeDaemon.respond, plus canned results and errors. run_bash echoes its cwd as stdout and
+/// its command as stderr so tests can check the request shape.
+priv fn answer(mut d: FakeDaemon, end: gh_copilot_codespace.daemontransport.PipeEnd, frame: gh_copilot_codespace.daemonproto.Frame, results: std.Map<str, str>, failures: std.Map<str, str>, chunk: u64) {
+    let id = frame.id ?? 0u64
+    let line = match failures.lookup_str(frame.verb) {
+        .Some(message) => gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_exec_failed, message)),
+        .None => {
+            let result = match results.lookup_str(frame.verb) {
+                .Some(json) => json.clone(),
+                .None => default_result(frame),
+            }
+            let response = gh_copilot_codespace.daemonproto.Frame.response(id, result) ?? gh_copilot_codespace.daemonproto.Frame.error_response(id, gh_copilot_codespace.daemonproto.err_code_internal, "fake daemon: bad canned result")
+            gh_copilot_codespace.daemonproto.encode_line(response)
+        },
+    }
+    if d.drip.is_empty() && (chunk == 0u64 || line.len() <= chunk) {
+        let _ = end.send(line)
+        return
+    }
+    // Queue behind a response still dripping out, so frames never interleave.
+    let size = if chunk == 0u64 { line.len() } else { chunk }
+    let at = 0u64
+    while at < line.len() {
+        let stop = std.num.min(at + size, line.len())
+        d.drip.push(line[at..stop].clone())
+        at = stop
+    }
+}
+
+priv fn default_result(frame: gh_copilot_codespace.daemonproto.Frame) -> str {
+    if frame.verb == gh_copilot_codespace.daemonproto.verb_ping {
+        return std.json.encode(gh_copilot_codespace.daemonproto.PingResult { pong: true, pid: .Some(4242) })
+    }
+    if frame.verb == gh_copilot_codespace.daemonproto.verb_run_bash {
+        let params = std.json.decode<gh_copilot_codespace.daemonproto.RunBashParams>(frame.params) ?? gh_copilot_codespace.daemonproto.RunBashParams { command: "", cwd: "" }
+        return std.json.encode(gh_copilot_codespace.daemonproto.RunBashResult { stdout: params.cwd.clone(), stderr: params.command.clone(), exit_code: 0 })
+    }
+    "{}"
+}
+
+// Test controls -----------------------------------------------------------------------------------
+
+priv fn stop_serving(h: view std.sync.Shared<std.sync.Mutex<Script>>) {
+    h.with_mutex { mut s => s.stop = true }
+}
+
+/// Kills daemon `i` (0-based), like its process exiting. Go: fakeDaemon.kill.
+priv fn kill_daemon(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) {
+    let taken = h.with_mutex { mut s => std.mem.replace(mut s.daemons[i].end, .None) }
+    match move taken {
+        .Some(end) => end.close(),
+        .None => {},
+    }
+}
+
+priv fn set_silent(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64, silent: bool) {
+    h.with_mutex { mut s => s.daemons[i].silent = silent }
+}
+
+priv fn block_verb(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64, verb: str) {
+    h.with_mutex { mut s => s.daemons[i].blocked.push(verb.clone()) }
+}
+
+priv fn unblock_all(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) {
+    h.with_mutex { mut s => s.daemons[i].blocked = Vec.new<str>() }
+}
+
+/// Applies `f` to daemon `i`'s pipe end while it is alive; false when it is gone.
+priv fn with_end(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64, budget: Option<u64>, terminal: Option<gh_copilot_codespace.daemontransport.TerminalProcessError>) -> bool {
+    h.with_mutex { mut s => {
+        let taken = std.mem.replace(mut s.daemons[i].end, .None)
+        match move taken {
+            .Some(end) => {
+                match budget {
+                    .Some(n) => end.limit_client_writes(n),
+                    .None => {},
+                }
+                match terminal {
+                    .Some(t) => end.set_terminal(t),
+                    .None => {},
+                }
+                put_end(mut s.daemons[i].end, move end)
+                true
+            },
+            .None => false,
+        }
+    } }
+}
+
+/// The next frame daemon `i` received, waiting up to three seconds. Go: fakeDaemon.nextRequest.
+priv fn next_frame(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> Option<gh_copilot_codespace.daemonproto.Frame> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 3000000000u64
+    loop {
+        let next: Option<gh_copilot_codespace.daemonproto.Frame> = h.with_mutex { mut s => {
+            let d = s.daemons[i]
+            if d.seen < d.frames.len() {
+                let frame = d.frames[d.seen].clone()
+                s.daemons[i].seen = d.seen + 1u64
+                Option.Some(frame)
+            } else {
+                Option.None
+            }
+        } }
+        if next.is_some() || std.sys.Clock.now() >= deadline {
+            return next
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+}
+
+/// The verb of the next frame ("<cancel>" for cancels, "<none>" on timeout).
+priv fn next_verb(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> str needs { std.sys.Clock } {
+    match next_frame(h, i) {
+        .Some(frame) => if frame.frame_type == gh_copilot_codespace.daemonproto.type_cancel { "<cancel>" } else { frame.verb.clone() },
+        .None => "<none>",
+    }
+}
+
+/// Frames received but not yet consumed. Go: fakeDaemon.requestCount.
+priv fn unread_frames(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> u64 {
+    h.with_mutex { s => s.daemons[i].frames.len() - s.daemons[i].seen }
+}
+
+@derive(Copy)
+priv struct Counts {
+    deploys: u64,
+    spawns: u64,
+    recovers: u64,
+    closes: u64,
+}
+
+priv fn counts(h: view std.sync.Shared<std.sync.Mutex<Script>>) -> Counts {
+    h.with_mutex { s => Counts { deploys: s.deploys, spawns: s.spawns, recovers: s.recovers, closes: s.closes } }
+}
+
+/// Go: dialScripted's tuning.
+priv fn scripted_timeouts() -> Timeouts {
+    Timeouts {
+        hello_ns: 2000000000,
+        reconnect_ns: 5000000000,
+        reconnect_cooldown_ns: 10000000,
+        max_cooldown_ns: 10000000,
+        idle_probe_after_ns: 3600000000000,
+        in_flight_probe_after_ns: 3600000000000,
+        probe_timeout_ns: 100000000,
+    }
+}
+
+/// Dials through the scripted transport, or explains why it could not.
+priv enum Dialed {
+    Ok { client: Client },
+    Err { message: str },
+}
+
+priv fn dial_scripted(t: Timeouts) -> Dialed needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        Dialed.Ok { client: dial(t)? }
+    } catch {
+        e => Dialed.Err { message: e.message() },
+    }
+}
+
+/// Waits until generation `gen` is known dead. Go: waitConnectionDead.
+priv fn wait_dead(c: Client, gen: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let deadline = std.sys.Clock.now() + 3000000000u64
+    loop {
+        poll_current(c.state)
+        if (c.state.with_mutex { s => gen_dead(s, gen) }) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+    }
+}
+
+priv fn is_dead(c: Client, gen: u64) -> bool {
+    c.state.with_mutex { s => gen_dead(s, gen) }
+}
+
+// Outcome helpers: tests hold linear handles, so failures come back as text ("" for success).
+
+priv fn ping_error(c: Client, timeout_ns: u64) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.ping(timeout_ns)?
+        ""
+    } catch {
+        e => e.message(),
+    }
+}
+
+/// The RemoteError of a ping, if any.
+priv fn ping_failure(c: Client) -> Option<gh_copilot_codespace.remote.RemoteError> needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let _ = c.ping(0u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv enum Bash {
+    Ok { out: gh_copilot_codespace.remote.BashOutput },
+    Err { error: gh_copilot_codespace.remote.RemoteError },
+}
+
+priv fn bash(c: Client, command: str, cwd: str) -> Bash needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        Bash.Ok { out: c.run_bash(command, cwd)? }
+    } catch {
+        e => Bash.Err { error: e },
+    }
+}
+
+priv fn passive(c: Client, command: str, cwd: str, timeout_ns: u64) -> Bash needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        Bash.Ok { out: c.run_bash_if_connected(command, cwd, timeout_ns)? }
+    } catch {
+        e => Bash.Err { error: e },
+    }
+}
+
+priv fn bash_error(b: Bash) -> str {
+    match b {
+        Bash.Ok { .. } => "",
+        Bash.Err { error } => error.message(),
+    }
+}
+
+priv fn lost_of(b: Bash) -> Option<gh_copilot_codespace.remote.ConnectionLost> {
+    match b {
+        Bash.Err { error: gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost } } => .Some(lost.clone()),
+        _ => .None,
+    }
+}
+
+/// Serves `h` in a fork, dials through it with `t`, runs `body` and closes everything. Returns the
+/// dial failure, "" when `body` ran.
+@inline
+priv fn with_client(h: view std.sync.Shared<std.sync.Mutex<Script>>, t: Timeouts, body: Client -> () from { body }) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log } {
+    scope {
+        let server = fork { serve(h) }
+        let failure = match move dial_scripted(t) {
+            Dialed.Ok { client } => {
+                body(client)
+                client.close()
+                client.release()
+                ""
+            },
+            Dialed.Err { message } => message,
+        }
+        stop_serving(h)
+        server.join_ok()
+        failure
+    }
+}
+
+// More test controls ------------------------------------------------------------------------------
+
+/// Whether daemon `i`'s stream is gone: never spawned, killed, or closed by the client.
+priv fn daemon_gone(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> bool {
+    h.with_mutex { s => if s.daemons[i].end is .Some(e) { e.peer_closed() } else { true } }
+}
+
+/// Sends large responses in `chunk`-byte pieces, one every `every_ns`.
+priv fn set_drip(h: view std.sync.Shared<std.sync.Mutex<Script>>, chunk: u64, every_ns: u64) {
+    h.with_mutex { mut s => {
+        s.drip_chunk = chunk
+        for i in 0u64..s.daemons.len() {
+            s.daemons[i].drip_every_ns = every_ns
+        }
+    } }
+}
+
+priv fn set_result(h: view std.sync.Shared<std.sync.Mutex<Script>>, verb: str, json: str) {
+    h.with_mutex { mut s => s.results.insert(verb.clone(), json.clone()) }
+}
+
+priv fn set_failure(h: view std.sync.Shared<std.sync.Mutex<Script>>, verb: str, message: str) {
+    h.with_mutex { mut s => s.failures.insert(verb.clone(), message.clone()) }
+}
+
+priv fn set_spawn_failure(h: view std.sync.Shared<std.sync.Mutex<Script>>, text: str) {
+    h.with_mutex { mut s => s.spawn_failure = text.clone() }
+}
+
+priv fn set_recover_failure(h: view std.sync.Shared<std.sync.Mutex<Script>>, text: str) {
+    h.with_mutex { mut s => s.recover_failure = text.clone() }
+}
+
+priv fn hold_spawns(h: view std.sync.Shared<std.sync.Mutex<Script>>, held: bool) {
+    h.with_mutex { mut s => s.hold_spawns = held }
+}
+
+/// Waits up to three seconds for a held spawn to start.
+priv fn await_spawn_entered(h: view std.sync.Shared<std.sync.Mutex<Script>>) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 3000000000u64
+    while std.sys.Clock.now() < deadline {
+        if (h.with_mutex { s => s.spawn_entered }) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    false
+}
+
+/// Every frame daemon `i` has received so far.
+priv fn frame_total(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> u64 {
+    h.with_mutex { s => s.daemons[i].frames.len() }
+}
+
+/// A cell a forked caller reports its outcome through.
+priv fn new_cell() -> std.sync.Shared<std.sync.Mutex<str>> {
+    std.sync.Shared.new_mutex("<pending>")
+}
+
+priv fn put_cell(cell: view std.sync.Shared<std.sync.Mutex<str>>, text: str) {
+    cell.with_mutex { mut v => v = text.clone() }
+}
+
+priv fn read_cell(cell: view std.sync.Shared<std.sync.Mutex<str>>) -> str {
+    cell.with_mutex { v => v.clone() }
+}
+
+priv fn take_cell(move cell: std.sync.Shared<std.sync.Mutex<str>>) -> str {
+    let out = read_cell(cell)
+    cell.release_mutex()
+    out
+}
+
+/// Waits up to `ms` milliseconds for a forked caller to report.
+priv fn await_cell(cell: view std.sync.Shared<std.sync.Mutex<str>>, ms: u64) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1000000u64
+    loop {
+        let text = read_cell(cell)
+        if text != "<pending>" || std.sys.Clock.now() >= deadline {
+            return text
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+}
+
+/// Runs `n` concurrent pings and returns their failures (`.None` for success).
+priv fn fan_pings(c: Client, n: u64) -> Vec<Option<gh_copilot_codespace.remote.RemoteError>> needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log } {
+    if n == 0u64 {
+        return Vec.new<Option<gh_copilot_codespace.remote.RemoteError>>()
+    }
+    scope {
+        let t = fork { ping_failure(c) }
+        let rest = fan_pings(c, n - 1u64)
+        rest.push(t.join_ok())
+        rest
+    }
+}
+
+/// Runs `n` concurrent run_bash calls and returns their error texts ("" for success).
+priv fn fan_bash(c: Client, n: u64) -> Vec<str> needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log } {
+    if n == 0u64 {
+        return Vec.new<str>()
+    }
+    scope {
+        let t = fork { bash_error(bash(c, "true", "/workspaces/project")) }
+        let rest = fan_bash(c, n - 1u64)
+        rest.push(t.join_ok())
+        rest
+    }
+}
+
+/// Go: assertPassiveTransportCounts.
+priv fn assert_passive_counts(h: view std.sync.Shared<std.sync.Mutex<Script>>) needs { std.test.Asserts } {
+    let c = counts(h)
+    std.test.assert_eq("deploy count", c.deploys, 1u64)
+    std.test.assert_eq("spawn count", c.spawns, 1u64)
+    std.test.assert_eq("recover count", c.recovers, 0u64)
+}
+
+/// Adjusts the client's tuning in place.
+priv fn tune(c: Client, idle_ns: i64, in_flight_ns: i64, probe_ns: i64) {
+    let t = c.timeouts()
+    t.idle_probe_after_ns = idle_ns
+    t.in_flight_probe_after_ns = in_flight_ns
+    t.probe_timeout_ns = probe_ns
+    c.set_timeouts(t)
+}
+
+priv fn cooldown(c: Client, ns: i64) {
+    let t = c.timeouts()
+    t.reconnect_cooldown_ns = ns
+    t.max_cooldown_ns = ns
+    c.set_timeouts(t)
+}
+
+priv fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / 1000000u64
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000u64).to_i64() })
+}
+
+/// While `blocked`, client writes to daemon `i` deliver nothing, like a full pipe.
+priv fn block_writes(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64, blocked: bool) {
+    h.with_mutex { s => if s.daemons[i].end is .Some(e) { e.block_client_writes(blocked) } }
+}
+
+/// Waits until daemon `i` holds part of a frame line.
+priv fn await_partial(h: view std.sync.Shared<std.sync.Mutex<Script>>, i: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 3000000000u64
+    while std.sys.Clock.now() < deadline {
+        if (h.with_mutex { s => !s.daemons[i].partial.is_empty() }) {
+            return true
+        }
+        sleep_ms(1u64)
+    }
+    false
+}
+
+priv fn assert_cancelled(label: str, message: str) needs { std.test.Asserts } {
+    std.test.assert_msg(std.text.contains(message, "context canceled"), "$label = $message, want context canceled")
+}
+
+test "scripted daemon answers a ping" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            std.test.assert_eq("ping", ping_error(client, 0u64), "")
+            std.test.assert_eq("first request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+        }, "")
+    }
+    let c = counts(h)
+    std.test.assert_eq("deploys", c.deploys, 1u64)
+    std.test.assert_eq("spawns", c.spawns, 1u64)
+    std.test.assert_eq("closes", c.closes, 1u64)
+    release_script(h)
+}

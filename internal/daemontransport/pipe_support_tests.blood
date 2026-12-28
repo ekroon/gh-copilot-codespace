@@ -1,0 +1,49 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Test-only constructors and inspectors; production code never builds these.
+
+pub fn pipe_pair(name: str) -> PipePair {
+    let to_daemon = std.sync.Channel.unbounded<str>()
+    let to_client = std.sync.Channel.unbounded<str>()
+    let to_daemon_sink = to_daemon.sink()
+    let to_client_sink = to_client.sink()
+    let ctl = std.sync.Shared.new_mutex(PipeControl { client_write_budget: .None, terminal: .None })
+    let client_end = PipeEnd { inbound: to_client, outbound: to_daemon_sink, ctl: ctl.share(), gated: true }
+    let daemon_end = PipeEnd { inbound: to_daemon, outbound: to_client_sink, ctl, gated: false }
+    PipePair {
+        client: Stream {
+            name: name.clone(),
+            child: .None,
+            pipe: .Some(client_end),
+            tail: StderrTail.new(stderr_tail_limit),
+            exit: .None,
+        },
+        daemon: daemon_end,
+    }
+}
+
+/// Sends `text` to the peer; `false` once the peer has closed.
+pub fn PipeEnd.send(p: PipeEnd, text: str) -> bool {
+    p.outbound.try_send(text.clone()).is_ok()
+}
+
+/// While `blocked`, client writes accept no bytes, like a full pipe.
+pub fn PipeEnd.block_client_writes(p: PipeEnd, blocked: bool) {
+    p.ctl.with_mutex { c => c.client_write_budget = if blocked { .Some(0u64) } else { .None } }
+}
+
+/// Lets client writes deliver only `budget` more bytes before they stall like a full pipe, so a
+/// test can leave a frame partially written.
+pub fn PipeEnd.limit_client_writes(p: PipeEnd, budget: u64) {
+    p.ctl.with_mutex { c => c.client_write_budget = .Some(budget) }
+}
+
+/// Makes the client stream report `terminal` as the reason the daemon ended.
+pub fn PipeEnd.set_terminal(p: PipeEnd, terminal: TerminalProcessError) {
+    p.ctl.with_mutex { c => c.terminal = .Some(terminal.clone()) }
+}
+
+/// Whether the peer has closed its end.
+pub fn PipeEnd.peer_closed(p: PipeEnd) -> bool {
+    p.inbound.is_closed() && p.inbound.len() == 0u64
+}

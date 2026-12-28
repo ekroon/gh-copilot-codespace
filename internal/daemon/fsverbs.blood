@@ -1,0 +1,156 @@
+namespace gh_copilot_codespace.daemon
+
+// Filesystem verbs (view_file, read_file, write_file, edit_file, create_file, grep, glob,
+// apply_patch). The operations themselves live in `gh_copilot_codespace.fsops`; this file
+// decodes params, maps `FsError` kinds to daemon error codes and encodes results.
+
+/// The filesystem operations the daemon serves, injectable for tests.
+pub shareable service FsVerbs {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.fsops.FsError };
+    fn read_file(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.fsops.FsError };
+    fn write_file(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.fsops.FsError };
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.fsops.FsError };
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.fsops.FsError };
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.fsops.FsError };
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.fsops.FsError };
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.fsops.FsError };
+}
+
+/// The production filesystem operations.
+pub layer FsVerbs.Live: FsVerbs needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.view(req)?
+    }
+    fn read_file(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.read_file_rooted(req)?
+    }
+    fn write_file(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.write_file_rooted(req)?
+    }
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.edit_file(path, old_str, new_str)?
+    }
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.create_file(path, content, allow_overwrite)?
+    }
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.grep(req)?
+    }
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.glob(req)?
+    }
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.fsops.apply_patch(req)?
+    }
+}
+
+/// `daemonHandlerError`: a failed request's error code and message.
+@derive(std.Eq, std.Show)
+pub struct HandlerError {
+    pub code: str
+    pub message: str
+}
+
+/// `daemonBadRequest`.
+pub fn bad_request(verb: str, reason: str) -> HandlerError {
+    HandlerError { code: gh_copilot_codespace.daemonproto.err_code_bad_request, message: "bad params for $verb: $reason" }
+}
+
+/// `daemonMapError`: cancellation always maps to CANCELED.
+pub fn map_daemon_error(default_code: str, e: DaemonError) -> HandlerError {
+    match e {
+        .Canceled => HandlerError { code: gh_copilot_codespace.daemonproto.err_code_canceled, message: canceled_message },
+        .Failed { message } => HandlerError { code: default_code.clone(), message: message.clone() },
+    }
+}
+
+/// Maps a filesystem failure to its daemon error code.
+pub fn map_fs_error(e: gh_copilot_codespace.fsops.FsError) -> HandlerError {
+    match e.kind {
+        .BadRequest => HandlerError { code: gh_copilot_codespace.daemonproto.err_code_bad_request, message: e.message.clone() },
+        .Canceled => HandlerError { code: gh_copilot_codespace.daemonproto.err_code_canceled, message: canceled_message },
+        .Failed => HandlerError { code: gh_copilot_codespace.daemonproto.err_code_exec_failed, message: e.message.clone() },
+    }
+}
+
+/// `decodeDaemonParams`: absent params decode as `{}`.
+pub fn decode_params<T: std.Json>(frame: gh_copilot_codespace.daemonproto.Frame) -> T fails { HandlerError } {
+    let text = if frame.params.is_empty() { "{}" } else { frame.params.clone() }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => fail bad_request(frame.verb, std.json.Bad { at, field, expected, found }.format()),
+    }
+}
+
+/// Go decodes `[]byte` fields from standard base64 while unmarshalling params.
+priv fn check_base64(verb: str, data: str) fails { HandlerError } {
+    try {
+        let _ = std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { at } => fail bad_request(verb, "illegal base64 data at input byte ${base64_error_offset(data, at)}"),
+    }
+}
+
+/// Go's `CorruptInputError` points at the first byte outside the alphabet; Blood reports the
+/// end of the offending quantum, so prefer the first invalid byte when there is one.
+priv fn base64_error_offset(data: str, fallback: u64) -> u64 {
+    let i: u64 = 0
+    for b in std.bytes.of_str(data) {
+        let valid = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=' || b == '\r' || b == '\n'
+        if !valid {
+            return i
+        }
+        i += 1
+    }
+    fallback
+}
+
+/// Serves one filesystem verb; `.None` when `frame.verb` is not a filesystem verb.
+pub fn dispatch_fs_verb(frame: gh_copilot_codespace.daemonproto.Frame) -> Option<str> needs { FsVerbs } fails { HandlerError } {
+    let verb = frame.verb.clone()
+    if verb == gh_copilot_codespace.daemonproto.verb_view_file {
+        let params = decode_params<gh_copilot_codespace.remote.ViewRequest>(frame)?
+        let result = try { FsVerbs.view(params)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(result))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_read_file {
+        let params = decode_params<gh_copilot_codespace.remote.RootedReadRequest>(frame)?
+        let data = try { FsVerbs.read_file(params)? } catch { e => fail map_fs_error(e) }
+        let result = gh_copilot_codespace.daemonproto.ReadFileResult { data: std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) }
+        return .Some(std.json.encode(result))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_edit_file {
+        let params = decode_params<gh_copilot_codespace.daemonproto.EditFileParams>(frame)?
+        let _ = try { FsVerbs.edit_file(params.path, params.old_str, params.new_str)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(gh_copilot_codespace.daemonproto.EditFileResult { replaced: 1 }))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_create_file {
+        let params = decode_params<gh_copilot_codespace.daemonproto.CreateFileParams>(frame)?
+        let overwrite = params.allow_overwrite ?? false
+        let _ = try { FsVerbs.create_file(params.path, params.content, overwrite)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(gh_copilot_codespace.daemonproto.BytesResult { bytes: params.content.len().to_i64() }))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_write_file {
+        let params = decode_params<gh_copilot_codespace.remote.RootedWriteRequest>(frame)?
+        check_base64(verb, params.data)?
+        let written = try { FsVerbs.write_file(params)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(gh_copilot_codespace.daemonproto.BytesResult { bytes: written.to_i64() }))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_grep {
+        let params = decode_params<gh_copilot_codespace.remote.GrepRequest>(frame)?
+        let result = try { FsVerbs.grep(params)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(result))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_glob {
+        let params = decode_params<gh_copilot_codespace.remote.GlobRequest>(frame)?
+        let result = try { FsVerbs.glob(params)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(result))
+    }
+    if verb == gh_copilot_codespace.daemonproto.verb_apply_patch {
+        let params = decode_params<gh_copilot_codespace.remote.ApplyPatchRequest>(frame)?
+        let result = try { FsVerbs.apply_patch(params)? } catch { e => fail map_fs_error(e) }
+        return .Some(std.json.encode(result))
+    }
+    .None
+}

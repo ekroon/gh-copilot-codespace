@@ -1,0 +1,234 @@
+namespace gh_copilot_codespace.ssh
+
+// The per-call helper backend: every filesystem operation runs `<helper> filesystem <op>` over SSH
+// with one JSON request on stdin and decodes one JSON response. The helper is always deployed
+// (`deploy_helper`/`restore_helper`); there is no shell fallback.
+
+@derive(std.Json)
+priv struct HelperReadResponse {
+    data: str = "",
+}
+
+/// Sends `request` to the deployed helper's `filesystem <op>` and returns its raw stdout. Read-only
+/// operations retry once without multiplexing after a transport failure.
+priv fn exec_filesystem(c: view Client, op: str, request: str, action: str, read_only: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { gh_copilot_codespace.remote.RemoteError } {
+    let helper = c.helper_path()
+    if helper.is_empty() {
+        fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: "$action: compatible deployed filesystem helper is unavailable" }
+    }
+    let command = "${std.os.shell_quote(helper)} filesystem $op"
+    let out = try {
+        if read_only { exec_read_only(c, command, .Some(request.clone()))? } else { c.exec_with_input(command, request)? }
+    } catch {
+        SshError { message } => fail failed("$action: $message"),
+    }
+    if out.exit_code != 0 {
+        fail failed(gh_copilot_codespace.gotext.command_failure(action, out.exit_code, out.stderr))
+    }
+    out.stdout
+}
+
+priv fn failed(message: str) -> gh_copilot_codespace.remote.RemoteError {
+    gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: message.clone() }
+}
+
+priv fn decode_failure(action: str, e: std.json.Bad) -> gh_copilot_codespace.remote.RemoteError {
+    failed("$action: decode response: ${e.format()}")
+}
+
+/// Views a file (numbered lines), a directory listing or image metadata.
+pub fn Client.view(c: view Client, req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = req.normalize()
+    request.path = resolve_remote_path(c, request.path)
+    let stdout = exec_filesystem(c, "view", std.json.encode(request), "view", true)?
+    try { std.json.decode<gh_copilot_codespace.remote.ViewResult>(stdout)? } catch { e => fail decode_failure("view", e) }
+}
+
+/// Searches file contents in `content`, `files_with_matches` or `count` mode.
+pub fn Client.grep(c: view Client, req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = req.normalize()
+    let mode = request.output_mode.clone()
+    if mode != gh_copilot_codespace.remote.grep_mode_content && mode != gh_copilot_codespace.remote.grep_mode_files_with_matches && mode != gh_copilot_codespace.remote.grep_mode_count {
+        fail failed("grep: unsupported output mode ${std.json.encode(mode)}")
+    }
+    request.cwd = resolve_workdir(c, request.cwd)
+    let stdout = exec_filesystem(c, "grep", std.json.encode(request), "grep", true)?
+    let result = try { std.json.decode<gh_copilot_codespace.remote.GrepResult>(stdout)? } catch { e => fail decode_failure("grep", e) }
+    result.output_mode = mode
+    result.paths = request.paths.clone()
+    result
+}
+
+/// Finds files matching a glob pattern.
+pub fn Client.glob(c: view Client, req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = req.normalize()
+    request.cwd = resolve_workdir(c, request.cwd)
+    let stdout = exec_filesystem(c, "glob", std.json.encode(request), "glob", true)?
+    let result = try { std.json.decode<gh_copilot_codespace.remote.GlobResult>(stdout)? } catch { e => fail decode_failure("glob", e) }
+    result.paths = request.paths.clone()
+    result
+}
+
+/// Applies a patch in `cwd` (the default working directory when empty).
+pub fn Client.apply_patch(c: view Client, req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = req.clone()
+    if request.cwd.is_empty() {
+        request.cwd = c.workdir()
+    }
+    let stdout = exec_filesystem(c, "apply_patch", std.json.encode(request), "apply patch", false)?
+    try { std.json.decode<gh_copilot_codespace.remote.ApplyPatchResult>(stdout)? } catch { e => fail decode_failure("apply patch", e) }
+}
+
+/// Replaces exactly one occurrence of `old_str`; returns the replacement count.
+pub fn Client.edit_file(c: view Client, path: str, old_str: str, new_str: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = gh_copilot_codespace.daemonproto.EditFileParams { path: resolve_remote_path(c, path), old_str: old_str.clone(), new_str: new_str.clone() }
+    let _ = exec_filesystem(c, "edit", std.json.encode(request), "edit file", false)?
+    1
+}
+
+/// Creates `path` and its parents; returns the bytes written.
+pub fn Client.create_file(c: view Client, path: str, content: str, allow_overwrite: bool) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = gh_copilot_codespace.daemonproto.CreateFileParams {
+        path: resolve_remote_path(c, path),
+        content: content.clone(),
+        allow_overwrite: if allow_overwrite { .Some(true) } else { .None },
+    }
+    let _ = exec_filesystem(c, "create", std.json.encode(request), "create file", false)?
+    content.len()
+}
+
+/// Reads a file confined to `root`.
+pub fn Client.read_file_rooted(c: view Client, req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = gh_copilot_codespace.remote.RootedReadRequest { path: resolve_rooted_remote_path(req.path, req.root), root: req.root.clone() }
+    let stdout = exec_filesystem(c, "read", std.json.encode(request), "read file", true)?
+    let response = try { std.json.decode<HelperReadResponse>(stdout)? } catch { e => fail decode_failure("read file", e) }
+    let data = try {
+        std.enc.base64_decode_vec(response.data, .Standard)?
+    } catch {
+        _ => fail failed("read file: decode response: illegal base64 data"),
+    }
+    std.bytes.Bytes.from_vec(data)
+}
+
+/// Writes the base64 `data` to a file confined to `root`; returns the bytes written.
+pub fn Client.write_file_rooted(c: view Client, req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 needs { std.sys.Process, std.sys.Fs } fails { gh_copilot_codespace.remote.RemoteError } {
+    let data = try {
+        std.enc.base64_decode_vec(req.data, .Standard)?
+    } catch {
+        _ => fail failed("write file: illegal base64 data"),
+    }
+    let size = data.len()
+    if size > gh_copilot_codespace.remote.max_file_transfer_bytes {
+        fail failed("ssh: file transfer exceeds safe maximum: $size bytes exceeds ${gh_copilot_codespace.remote.max_file_transfer_bytes}")
+    }
+    let request = gh_copilot_codespace.remote.RootedWriteRequest {
+        path: resolve_rooted_remote_path(req.path, req.root),
+        root: req.root.clone(),
+        data: req.data.clone(),
+        overwrite: req.overwrite,
+    }
+    let _ = exec_filesystem(c, "write", std.json.encode(request), "write file", false)?
+    size
+}
+
+/// The `Remote` operations backed by per-call helper invocations over SSH. Terminal sessions run in
+/// tmux; `Process` sessions and server-side waits need the daemon.
+pub layer gh_copilot_codespace.remote.Remote.HelperSsh(client: view Client): gh_copilot_codespace.remote.Remote needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.remote.RemoteError } {
+        client.view(req)?
+    }
+
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.remote.RemoteError } {
+        client.grep(req)?
+    }
+
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.remote.RemoteError } {
+        client.glob(req)?
+    }
+
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.remote.RemoteError } {
+        client.apply_patch(req)?
+    }
+
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        client.edit_file(path, old_str, new_str)?
+    }
+
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        client.create_file(path, content, allow_overwrite)?
+    }
+
+    fn read_file_rooted(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.remote.RemoteError } {
+        client.read_file_rooted(req)?
+    }
+
+    fn write_file_rooted(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+        client.write_file_rooted(req)?
+    }
+
+    fn run_bash(command: str, cwd: str) -> gh_copilot_codespace.remote.BashOutput fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_run_bash(client, command, cwd)?
+    }
+
+    fn start_session(session_id: str, command: str, cwd: str, kind: gh_copilot_codespace.remote.SessionKind) fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_start_session(client, session_id, command, cwd, kind)?
+    }
+
+    fn write_session(session_id: str, input: str) fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_write_session(client, session_id, input)?
+    }
+
+    fn read_session(session_id: str) -> str fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_read_session(client, session_id)?
+    }
+
+    fn wait_session(session_id: str, timeout_ms: i64) -> gh_copilot_codespace.remote.SessionWait fails { gh_copilot_codespace.remote.RemoteError } {
+        fail failed(process_sessions_unsupported)
+    }
+
+    fn stop_session(session_id: str) fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_stop_session(client, session_id)?
+    }
+
+    fn list_sessions() -> str fails { gh_copilot_codespace.remote.RemoteError } {
+        helper_list_sessions(client)?
+    }
+
+    fn supports_process_sessions() -> bool {
+        false
+    }
+}
+
+priv const process_sessions_unsupported: str = "process sessions are not supported by the SSH helper backend"
+
+priv fn as_remote(e: SshError) -> gh_copilot_codespace.remote.RemoteError {
+    failed(e.message)
+}
+
+priv fn helper_run_bash(c: view Client, command: str, cwd: str) -> gh_copilot_codespace.remote.BashOutput needs { std.sys.Process, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    let out = try { c.run_bash(command, cwd)? } catch { e => fail as_remote(e) }
+    gh_copilot_codespace.remote.BashOutput { stdout: out.stdout.clone(), stderr: out.stderr.clone(), exit_code: out.exit_code }
+}
+
+priv fn helper_start_session(c: view Client, session_id: str, command: str, cwd: str, kind: gh_copilot_codespace.remote.SessionKind) needs { std.sys.Process, std.sys.Env } fails { gh_copilot_codespace.remote.RemoteError } {
+    if kind is .Process {
+        fail failed(process_sessions_unsupported)
+    }
+    try { c.start_session(session_id, command, cwd)? } catch { e => fail as_remote(e) }
+}
+
+priv fn helper_write_session(c: view Client, session_id: str, input: str) needs { std.sys.Process } fails { gh_copilot_codespace.remote.RemoteError } {
+    try { c.write_session(session_id, input)? } catch { e => fail as_remote(e) }
+}
+
+priv fn helper_read_session(c: view Client, session_id: str) -> str needs { std.sys.Process } fails { gh_copilot_codespace.remote.RemoteError } {
+    try { c.read_session(session_id)? } catch { e => fail as_remote(e) }
+}
+
+priv fn helper_stop_session(c: view Client, session_id: str) needs { std.sys.Process } fails { gh_copilot_codespace.remote.RemoteError } {
+    try { c.stop_session(session_id)? } catch { e => fail as_remote(e) }
+}
+
+priv fn helper_list_sessions(c: view Client) -> str needs { std.sys.Process } fails { gh_copilot_codespace.remote.RemoteError } {
+    try { c.list_sessions()? } catch { e => fail as_remote(e) }
+}

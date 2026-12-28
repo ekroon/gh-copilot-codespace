@@ -1,0 +1,258 @@
+namespace gh_copilot_codespace.extension
+
+// The private Copilot profile (`COPILOT_HOME`) of a `--remote-native` launch. It snapshots the
+// host settings and overlays the native UI, footer, tabs and status line; every other host entry
+// (MCP, plugins, credentials and state, instructions, hooks, skills) stays linked. It is a UI
+// settings snapshot, not a clean-room profile.
+
+/// How long the Copilot CLI may take to canonicalize the private settings.
+pub const REMOTE_UI_CONFIG_TIMEOUT_NS: u64 = 15000000000
+
+
+/// The private paths of one native session; `host_dir` must exist and `profile_dir` must not.
+pub struct NativeProfile {
+    /// The non-repository local host directory Copilot runs in.
+    pub host_dir: str,
+    /// The private `COPILOT_HOME` to create.
+    pub profile_dir: str,
+    /// The native status file the status line reads.
+    pub status_path: str,
+}
+
+/// Creates the private profile `paths.profile_dir` for a native session:
+///
+/// - `settings.json` is a private copy of the host settings, canonicalized by the Copilot CLI
+///   (which accepts JSONC) and overlaid with the native footer, tabs, IDE and status line
+///   settings; the status line runs `<self_binary> native-status <status_path>`, and the CLI runs
+///   from `host_dir`.
+/// - Every other host entry is linked by absolute path, except the MCP writer binding and lock:
+///   they are bound to the profile directory's identity, so the private profile creates its own.
+/// - `extensions/` links the host extensions except this project's own, then installs the stable
+///   extension there; the host's copy is never rewritten.
+pub fn prepare_remote_native_profile(self_binary: str, paths: NativeProfile) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ExtensionError } {
+    prepare_profile(self_binary, paths, REMOTE_UI_CONFIG_TIMEOUT_NS)?
+}
+
+priv fn prepare_profile(self_binary: str, paths: NativeProfile, timeout_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ExtensionError } {
+    let original = env_value("COPILOT_HOME")
+    if original.is_empty() {
+        let home = try {
+            user_home_dir()?
+        } catch {
+            e => fail ExtensionError { message: "getting original Copilot home: ${e.message}" },
+        }
+        original = std.path.join(home, ".copilot")
+    }
+    original = try {
+        absolute_path(original)?
+    } catch {
+        e => fail ExtensionError { message: "resolving original Copilot home: $e" },
+    }
+    try {
+        std.sys.Fs.create_dir_mode(paths.profile_dir, 0o700)?
+    } catch {
+        e => fail ExtensionError { message: "creating private Copilot profile: $e" },
+    }
+    let read = try std.sys.Fs.read(std.path.join(original, "settings.json"))
+    let data = match move read {
+        .Ok(data) => data,
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail ExtensionError { message: "reading original Copilot settings: $e" }
+            }
+            std.bytes.of_str("{}")
+        },
+    }
+    let settings_path = std.path.join(paths.profile_dir, "settings.json")
+    // CreateNew guarantees a new regular file, never a link to the original settings.
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(settings_path), std.sys.OpenHow.CreateNew, 0o600)?
+    } catch {
+        e => fail ExtensionError { message: "creating private Copilot settings: $e" },
+    }
+    let written = try std.sys.Fs.write_all(fd, data)
+    if written is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail ExtensionError { message: "copying private Copilot settings: $e" }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail ExtensionError { message: "closing private Copilot settings: $e" },
+    }
+    for name in list_if_present(original, "reading original Copilot profile")? {
+        if name == "settings.json" || name == "extensions" || name == ".mcp-writer.binding" || name == ".mcp-writer.lock" {
+            continue
+        }
+        try {
+            std.sys.Fs.symlink(std.path.join(original, name), std.path.join(paths.profile_dir, name))?
+        } catch {
+            e => fail ExtensionError { message: "linking host Copilot profile entry ${go_quote(name)}: $e" },
+        }
+    }
+    let extension_root = std.path.join(paths.profile_dir, "extensions")
+    try {
+        std.sys.Fs.create_dir_mode(extension_root, 0o700)?
+    } catch {
+        e => fail ExtensionError { message: "creating private extension root: $e" },
+    }
+    let original_extensions = std.path.join(original, "extensions")
+    for name in list_if_present(original_extensions, "reading original Copilot extensions")? {
+        if name == USER_EXTENSION_NAME || name.starts_with(LEGACY_GENERATED_USER_EXTENSION_PREFIX) {
+            continue
+        }
+        try {
+            std.sys.Fs.symlink(std.path.join(original_extensions, name), std.path.join(extension_root, name))?
+        } catch {
+            e => fail ExtensionError { message: "linking host Copilot extension ${go_quote(name)}: $e" },
+        }
+    }
+    install_extension_at_root(extension_root)?
+    canonicalize_settings(paths.host_dir, paths.profile_dir, timeout_ns)?
+    overlay_settings(settings_path, self_binary, paths.status_path)?
+}
+
+/// Lets the Copilot CLI rewrite the private copy as strict JSON (the host file may be JSONC with
+/// comments or trailing commas), so the overlay can preserve unrelated fields exactly.
+priv fn canonicalize_settings(host_dir: str, profile_dir: str, timeout_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ExtensionError } {
+    let args: Vec<str> = ["config", "--global", "footer.showDirectory", "false"]
+    let program = ""
+    if std.sys.which("copilot", .AllowScripts) is .Some(path) {
+        program = path
+    } else if std.sys.which("gh", .AllowScripts) is .Some(path) {
+        program = path
+        args = ["copilot", "--", "config", "--global", "footer.showDirectory", "false"]
+    } else {
+        fail ExtensionError { message: "canonicalizing private Copilot settings: neither 'copilot' nor 'gh' found in PATH" }
+    }
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "COPILOT_HOME"]
+    env.push("COPILOT_HOME=$profile_dir")
+    // Output is discarded: it may include user settings or credentials.
+    let cmd = std.sys.Command {
+        program: move program,
+        args: move args,
+        cwd: host_dir.clone(),
+        env: .Some(move env),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => {
+            if e.kind is .TimedOut {
+                fail ExtensionError { message: "canonicalizing private Copilot settings: context deadline exceeded" }
+            }
+            fail ExtensionError { message: "canonicalizing private Copilot settings: $e" }
+        },
+    }
+    if output.timed_out {
+        fail ExtensionError { message: "canonicalizing private Copilot settings: context deadline exceeded" }
+    }
+    match output.status {
+        .Code { code } => {
+            if code != 0 {
+                fail ExtensionError { message: "canonicalizing private Copilot settings: exit status $code" }
+            }
+        },
+        .Signal { number } => fail ExtensionError { message: "canonicalizing private Copilot settings: signal: ${gh_copilot_codespace.gotext.signal(number)}" },
+        .Unknown => fail ExtensionError { message: "canonicalizing private Copilot settings: exit status unknown" },
+    }
+}
+
+/// Overlays the native UI settings on the canonical private settings and rewrites them as
+/// indented JSON with mode `0600`.
+priv fn overlay_settings(settings_path: str, self_binary: str, status_path: str) needs { std.sys.Fs } fails { ExtensionError } {
+    let data = try {
+        std.sys.Fs.read(settings_path)?
+    } catch {
+        e => fail ExtensionError { message: "reading canonical private Copilot settings: $e" },
+    }
+    // Parser diagnostics are not reported: they could quote configuration content.
+    let root = match move parse_go_object(data) {
+        .Members { members } => members,
+        .Null => fail ExtensionError { message: "private Copilot settings must be a JSON object" },
+        .Invalid => fail ExtensionError { message: "private Copilot settings must be a valid JSON object" },
+    }
+    overlay_group(mut root, "footer", [
+        ("showDirectory", "false"),
+        ("showBranch", "false"),
+        ("showPullRequest", "false"),
+        ("showCodeChanges", "false"),
+        ("showCiStatus", "false"),
+        ("showCustom", "true"),
+    ])?
+    overlay_group(mut root, "tabs", [("enabled", "false")])?
+    overlay_group(mut root, "ide", [("autoConnect", "false")])?
+    let command = "${std.os.shell_quote(self_binary)} native-status ${std.os.shell_quote(status_path)}"
+    root.insert("statusLine", "{\"type\":\"command\",\"command\":${go_quote(command)},\"refreshInterval\":1,\"padding\":0}")
+    let settings = go_indent(go_object(root))
+    settings.push("\n")
+    // The CLI may have replaced the file; reassert privacy after canonicalization.
+    try {
+        gh_copilot_codespace.goos.chmod(settings_path, 0o600)?
+    } catch {
+        e => fail ExtensionError { message: "securing private Copilot settings: $e" },
+    }
+    try {
+        write_file_mode(settings_path, settings, 0o600)?
+    } catch {
+        e => fail ExtensionError { message: "writing private Copilot settings: $e" },
+    }
+}
+
+/// Sets `fields` (name and JSON value) in the object `root[group]`, creating it when absent.
+priv fn overlay_group(mut root: std.Map<str, str>, group: str, fields: Vec<(str, str)>) fails { ExtensionError } {
+    let nested: std.Map<str, str> = std.Map.new()
+    if root.get_cloned_str(group) is .Some(current) {
+        nested = match move parse_go_object(current) {
+            .Members { members } => members,
+            .Null => fail ExtensionError { message: "private Copilot settings $group must be a JSON object" },
+            .Invalid => fail ExtensionError { message: "private Copilot settings $group must be a JSON object" },
+        }
+    }
+    for (key, value) in fields {
+        nested.insert(key.clone(), value.clone())
+    }
+    root.insert(group.clone(), go_object(nested))
+}
+
+/// The entry names in `dir`, or none when it does not exist.
+priv fn list_if_present(dir: str, action: str) -> Vec<str> needs { std.sys.Fs } fails { ExtensionError } {
+    let listed = try std.sys.Fs.list(dir)
+    match move listed {
+        .Ok(entries) => [entry.name.clone() for entry in entries],
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return []
+            }
+            fail ExtensionError { message: "$action: $e" }
+        },
+    }
+}
+
+/// Go's `filepath.Abs`: cleans an absolute `path`, or joins a relative one to the working
+/// directory first.
+priv fn absolute_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.path.is_abs(path) {
+        return std.path.normalize(path)
+    }
+    std.path.normalize(std.path.join(working_dir()?, path))
+}
+
+/// Go's `os.Getwd`: `$PWD` when it names the current directory, otherwise the resolved path.
+priv fn working_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let pwd = env_value("PWD")
+    if std.path.is_abs(pwd) {
+        let named = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(pwd))
+        let current = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("."))
+        if named is .Ok(a) && current is .Ok(b) {
+            if a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi {
+                return pwd
+            }
+        }
+    }
+    std.sys.Fs.resolve(".")?
+}
+

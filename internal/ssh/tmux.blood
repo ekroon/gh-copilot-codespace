@@ -1,0 +1,136 @@
+namespace gh_copilot_codespace.ssh
+
+priv fn exec_tmux(c: view Client, command: str) -> ExecOutput needs { std.sys.Process } fails { SshError } {
+    c.exec("${gh_copilot_codespace.tmux.mise_path} && $command")?
+}
+
+/// Starts `command` in `cwd` inside the detached tmux session `copilot-<session_id>`, installing
+/// tmux first when needed. The pane stays readable after the command exits (remain-on-exit).
+pub fn Client.start_session(c: view Client, session_id: str, command: str, cwd: str) needs { std.sys.Process, std.sys.Env } fails { SshError } {
+    let name = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    ensure_tmux(c)?
+    let session_command = wrap_with_bootstrap(wrap_command_in_workdir(command, resolve_workdir(c, cwd)))
+    let out = try {
+        exec_tmux(c, "tmux new-session -d -s $name -x 200 -y 50 ${std.os.shell_quote(session_command)} && tmux set-option -t $name remain-on-exit on")?
+    } catch {
+        SshError { message } => fail SshError { message: "start session: $message" },
+    }
+    if out.exit_code != 0 {
+        fail SshError { message: gh_copilot_codespace.gotext.command_failure("start session", out.exit_code, out.stderr) }
+    }
+}
+
+/// Makes sure tmux runs on the Codespace, installing it through mise when it is missing.
+priv fn ensure_tmux(c: view Client) needs { std.sys.Process } fails { SshError } {
+    let present = try { exec_tmux(c, "command -v tmux")?.exit_code == 0 } catch { SshError { .. } => false }
+    if present {
+        return
+    }
+
+    log(c, "codespace-mcp: tmux not found, installing via mise...")
+    let installed = try {
+        c.exec(gh_copilot_codespace.tmux.install_command())?
+    } catch {
+        SshError { message } => fail SshError { message: "installing tmux: $message" },
+    }
+    if installed.exit_code != 0 {
+        log_diagnostic(c, "tmux install via mise failed", installed.stderr)
+        fail SshError { message: "failed to install tmux via mise (exit ${installed.exit_code}); verify that the codespace can run `mise use -g tmux`" }
+    }
+
+    let verified = try {
+        exec_tmux(c, gh_copilot_codespace.tmux.verify_command)?
+    } catch {
+        SshError { message } => fail SshError { message: "verifying tmux installation: $message" },
+    }
+    if verified.exit_code != 0 {
+        log_diagnostic(c, "tmux verification after mise install failed", verified.stderr)
+        fail SshError { message: "tmux installation completed but tmux is still unavailable; ${gh_copilot_codespace.tmux.summarize_verification_failure(verified.stderr)}" }
+    }
+}
+
+/// Sends `input` to the session as keystrokes, translating special keys (see `tmux.parse_input`).
+pub fn Client.write_session(c: view Client, session_id: str, input: str) needs { std.sys.Process } fails { SshError } {
+    let name = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    for segment in gh_copilot_codespace.tmux.parse_input(input) {
+        let keys = match segment {
+            .Key { name } => name.clone(),
+            .Text { text } => std.os.shell_quote(text),
+        }
+        let out = try {
+            exec_tmux(c, "tmux send-keys -t $name $keys")?
+        } catch {
+            SshError { message } => fail SshError { message: "write session: $message" },
+        }
+        if out.exit_code != 0 {
+            fail SshError { message: gh_copilot_codespace.gotext.command_failure("write session", out.exit_code, out.stderr) }
+        }
+    }
+}
+
+/// Captures the last 100 lines of the session's pane; works after the command exited, then
+/// appends `[session exited]` and any nonzero exit code.
+pub fn Client.read_session(c: view Client, session_id: str) -> str needs { std.sys.Process } fails { SshError } {
+    let name = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    let exists = try { exec_tmux(c, "tmux has-session -t $name 2>/dev/null")?.exit_code == 0 } catch { SshError { .. } => false }
+    if !exists {
+        fail SshError { message: "session ${std.json.encode(session_id)} does not exist (command may have exited and been cleaned up)" }
+    }
+
+    let captured = try {
+        exec_tmux(c, "tmux capture-pane -t $name -p -S -100")?
+    } catch {
+        SshError { message } => fail SshError { message: "read session: $message" },
+    }
+    if captured.exit_code != 0 {
+        fail SshError { message: gh_copilot_codespace.gotext.command_failure("read session", captured.exit_code, captured.stderr) }
+    }
+    let output = gh_copilot_codespace.tmux.clean_pane_output(captured.stdout)
+
+    // The pane status only annotates exited sessions; without it the captured output stands alone.
+    let parsed: Option<(bool, i64)> = try {
+        let status = exec_tmux(c, "tmux list-panes -t $name -F '#{pane_dead} #{pane_dead_status}' 2>/dev/null")?.stdout
+        .Some(gh_copilot_codespace.tmux.parse_pane_status(status, true)?)
+    } catch {
+        SshError { .. } => .None,
+        gh_copilot_codespace.tmux.PaneStatusError { .. } => .None,
+    }
+    if parsed is .Some((dead, exit_code)) {
+        if dead {
+            if !output.is_empty() {
+                output = "$output\n"
+            }
+            output = "$output[session exited]"
+            if exit_code != 0 {
+                output = "$output\n[exit code: $exit_code]"
+            }
+        }
+    }
+    output
+}
+
+/// Kills the session.
+pub fn Client.stop_session(c: view Client, session_id: str) needs { std.sys.Process } fails { SshError } {
+    let out = try {
+        exec_tmux(c, "tmux kill-session -t ${std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))}")?
+    } catch {
+        SshError { message } => fail SshError { message: "stop session: $message" },
+    }
+    if out.exit_code != 0 {
+        fail SshError { message: gh_copilot_codespace.gotext.command_failure("stop session", out.exit_code, out.stderr) }
+    }
+}
+
+/// Lists the `copilot-` tmux sessions as `<name> <created> <activity>` lines.
+pub fn Client.list_sessions(c: view Client) -> str needs { std.sys.Process } fails { SshError } {
+    let out = try {
+        exec_tmux(c, "tmux list-sessions -F '#{session_name} #{session_created} #{session_activity}' 2>/dev/null | grep '^${gh_copilot_codespace.tmux.session_prefix}'")?
+    } catch {
+        SshError { message } => fail SshError { message: "list sessions: $message" },
+    }
+    // Exit 1 means grep matched no session.
+    if out.exit_code > 1 {
+        fail SshError { message: "list sessions failed with exit code ${out.exit_code}" }
+    }
+    out.stdout
+}

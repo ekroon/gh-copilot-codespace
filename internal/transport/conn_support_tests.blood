@@ -1,0 +1,12 @@
+namespace gh_copilot_codespace.transport
+
+// Test-only constructors and inspectors; production code never builds these.
+
+pub fn Conn.codespace_name(c: view Conn) -> str {
+    c.ssh.codespace_name()
+}
+
+/// The SSH client, for SSH-only work (provisioners, terminfo upload, socket forwarding).
+pub fn Conn.ssh(c: view Conn) -> gh_copilot_codespace.ssh.Client {
+    c.ssh.share()
+}

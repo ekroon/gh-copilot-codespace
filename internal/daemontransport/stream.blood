@@ -1,0 +1,286 @@
+namespace gh_copilot_codespace.daemontransport
+
+// The byte stream a transport returns: a spawned daemon process, or one end of an in-memory pipe
+// whose other end a test drives. Go: transport.go processStream, net.Pipe in tests.
+
+/// How long a pipe or process read may block in one `Stream.read_within` step.
+pub const read_step_ns: u64 = 2000000
+
+/// Result of one bounded read.
+pub enum ReadOutcome {
+    Data { bytes: std.bytes.Bytes },
+    /// Nothing arrived within the timeout.
+    Timeout,
+    /// The peer closed its end.
+    Eof,
+    /// The calling task scope was cancelled.
+    Interrupted,
+    Failed { message: str },
+}
+
+/// Result of one non-blocking write.
+pub enum WriteOutcome {
+    /// `n` bytes were accepted; `0` means the stream cannot take more right now.
+    Wrote { n: u64 },
+    Failed { message: str },
+}
+
+/// A daemon byte stream owned by exactly one holder. Close it with `Stream.close`.
+pub struct Stream {
+    name: str,
+    child: Option<std.sys.IoChild>,
+    pipe: Option<PipeEnd>,
+    tail: StderrTail,
+    exit: Option<std.sys.Exit>,
+}
+
+/// Wraps a spawned daemon process. `name` is the transport name used in terminal errors.
+pub fn Stream.process(name: str, move child: std.sys.IoChild) -> Stream {
+    Stream {
+        name: name.clone(),
+        child: .Some(move child),
+        pipe: .None,
+        tail: StderrTail.new(stderr_tail_limit),
+        exit: .None,
+    }
+}
+
+pub fn Stream.transport_name(s: Stream) -> str {
+    s.name.clone()
+}
+
+/// Writes as much of `data` as the stream accepts without blocking.
+pub fn Stream.write_some(mut s: Stream, data: [u8]) -> WriteOutcome {
+    if s.pipe is .Some(p) {
+        return p.write_some(data)
+    }
+    let taken = move s.child
+    match move taken {
+        .Some(child) => {
+            let outcome = try {
+                WriteOutcome.Wrote { n: child.write_some(data)? }
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.WouldBlock => WriteOutcome.Wrote { n: 0u64 },
+                    _ => WriteOutcome.Failed { message: "write |1: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+                },
+            }
+            s.child = .Some(move child)
+            outcome
+        },
+        .None => {
+            s.child = .None
+            WriteOutcome.Failed { message: "write |1: file already closed" }
+        },
+    }
+}
+
+/// Reads whatever arrives within `timeout_ns`. Daemon stderr seen along the way is retained in the
+/// tail and forwarded to the log.
+pub fn Stream.read_within(mut s: Stream, timeout_ns: u64) -> ReadOutcome needs { std.Log } {
+    if s.pipe is .Some(p) {
+        return p.read_within(timeout_ns)
+    }
+    let taken = move s.child
+    match move taken {
+        .Some(child) => {
+            let into = std.bytes.Bytes.new()
+            let outcome = try {
+                let n = child.read_stdout_within(mut into, timeout_ns)?
+                if n == 0u64 { ReadOutcome.Eof } else { ReadOutcome.Data { bytes: into } }
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.TimedOut => ReadOutcome.Timeout,
+                    _ => if std.tasks.scope_cancelled() || kind.is_interrupted() {
+                        ReadOutcome.Interrupted
+                    } else {
+                        ReadOutcome.Failed { message: "read |0: ${gh_copilot_codespace.gotext.io_errno(kind)}" }
+                    },
+                },
+            }
+            drain_stderr(mut child, mut s.tail)
+            s.child = .Some(move child)
+            outcome
+        },
+        .None => {
+            s.child = .None
+            ReadOutcome.Failed { message: "read |0: file already closed" }
+        },
+    }
+}
+
+/// Explains why the daemon ended on its own: `.None` while the process is still running
+/// `grace_ns` later. (Go also returns nil after an intentional Close; here `close` consumes the
+/// stream, so no terminal error can be asked for afterwards.)
+pub fn Stream.terminal_error(mut s: Stream, grace_ns: u64) -> Option<TerminalProcessError> needs { std.Log } {
+    if s.pipe is .Some(p) {
+        return p.terminal()
+    }
+    let taken = move s.child
+    match move taken {
+        .Some(child) => {
+            let exit = s.exit
+            if exit.is_none() {
+                exit = child.wait_within(grace_ns) ?? .None
+            }
+            drain_stderr(mut child, mut s.tail)
+            s.child = .Some(move child)
+            s.exit = exit
+            match exit {
+                .Some(status) => .Some(TerminalProcessError {
+                    transport: s.name.clone(),
+                    wait_error: wait_error_text(status),
+                    exit_code: exit_code_of(status),
+                    stderr: s.tail.text(),
+                }),
+                .None => .None,
+            }
+        },
+        .None => {
+            s.child = .None
+            .None
+        },
+    }
+}
+
+/// Closes stdin, waits up to two seconds for the daemon to exit and kills its process group
+/// otherwise. In-memory pipes close both directions.
+pub fn Stream.close(move s: Stream) needs { std.sys.Process } {
+    let Stream { child, pipe, .. } = move s
+    match move pipe {
+        .Some(p) => p.close(),
+        .None => {},
+    }
+    match move child {
+        .Some(c) => close_child(move c),
+        .None => {},
+    }
+}
+
+/// Closes the stream and reports why the daemon ended, for a connection that has just died.
+/// `intentional` means the client closed it on purpose, so a process has no terminal error (Go:
+/// processStream.TerminalError returns nil after Close); otherwise the process gets `grace_ns`
+/// to exit. In-memory pipes report whatever the test set.
+pub fn Stream.close_with_cause(move s: Stream, intentional: bool, grace_ns: u64) -> Option<TerminalProcessError> needs { std.Log, std.sys.Process } {
+    let terminal = if s.pipe.is_some() || !intentional { s.terminal_error(grace_ns) } else { .None }
+    s.close()
+    terminal
+}
+
+/// The error text a read reports once the client closed this stream (Go: io.ErrClosedPipe for
+/// net.Pipe, os.ErrClosed for a process pipe).
+pub fn Stream.closed_read_text(s: Stream) -> str {
+    if s.pipe.is_some() { "io: read/write on closed pipe" } else { "read |0: file already closed" }
+}
+
+priv fn close_child(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let exited = try { c.wait_within(close_wait_ns)? } catch { std.sys.IoError { .. } => .None }
+    if exited.is_some() {
+        let _ = try { c.close_exit()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        return
+    }
+    c.abort()
+}
+
+priv fn drain_stderr(mut child: std.sys.IoChild, mut tail: StderrTail) needs { std.Log } {
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stderr_within(mut chunk, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            return
+        }
+        tail.append(chunk.view_of())
+        std.Log.warn(std.text.trim_end(std.text.from_utf8_lossy(chunk.view_of())))
+    }
+}
+
+
+// In-memory duplex pipe ---------------------------------------------------------------------------
+
+/// What the daemon side of a pipe has to say about how the "process" ended.
+priv struct PipeControl {
+    /// How many more bytes client writes may deliver; `.None` means unlimited.
+    client_write_budget: Option<u64>,
+    terminal: Option<TerminalProcessError>,
+}
+
+/// One end of an in-memory duplex pipe carrying text chunks. The client end lives inside a
+/// `Stream`; tests drive the daemon end directly.
+pub struct PipeEnd {
+    inbound: std.sync.Channel<str>,
+    outbound: std.sync.Sink<str>,
+    ctl: std.sync.Shared<std.sync.Mutex<PipeControl>>,
+    gated: bool,
+}
+
+/// A fresh pipe: `client` is a ready `Stream`, `daemon` the end a fake daemon serves.
+pub struct PipePair {
+    pub client: Stream,
+    pub daemon: PipeEnd,
+}
+
+@derive(std.Eq, std.Show)
+pub enum PipeRecv {
+    Data { text: str },
+    Timeout,
+    Closed,
+}
+
+priv fn PipeEnd.write_some(p: PipeEnd, data: [u8]) -> WriteOutcome {
+    if data.len == 0u64 {
+        return WriteOutcome.Wrote { n: 0u64 }
+    }
+    let n = if p.gated { p.ctl.with_mutex { mut c => c.take_budget(data.len) } } else { data.len }
+    if n == 0u64 {
+        return WriteOutcome.Wrote { n: 0u64 }
+    }
+    match p.outbound.try_send(std.text.from_utf8_lossy(data[0..n])) {
+        .Ok(_) => WriteOutcome.Wrote { n: n },
+        .Err(_) => WriteOutcome.Failed { message: "io: read/write on closed pipe" },
+    }
+}
+
+/// Spends up to `want` bytes of the client write budget and returns how many may be written.
+priv fn PipeControl.take_budget(mut c: PipeControl, want: u64) -> u64 {
+    match c.client_write_budget {
+        .None => want,
+        .Some(left) => {
+            let n = if want < left { want } else { left }
+            c.client_write_budget = .Some(left - n)
+            n
+        },
+    }
+}
+
+priv fn PipeEnd.read_within(p: PipeEnd, timeout_ns: u64) -> ReadOutcome {
+    match p.recv_within(timeout_ns) {
+        PipeRecv.Data { text } => ReadOutcome.Data { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(text)) },
+        PipeRecv.Timeout => ReadOutcome.Timeout,
+        PipeRecv.Closed => if std.tasks.scope_cancelled() { ReadOutcome.Interrupted } else { ReadOutcome.Eof },
+    }
+}
+
+priv fn PipeEnd.terminal(p: PipeEnd) -> Option<TerminalProcessError> {
+    p.ctl.with_mutex { c => c.terminal.clone() }
+}
+
+/// Waits up to `timeout_ns` for the next chunk from the peer.
+pub fn PipeEnd.recv_within(p: PipeEnd, timeout_ns: u64) -> PipeRecv {
+    let r = p.inbound.recv_timeout(timeout_ns)
+    match r {
+        .Ok(text) => PipeRecv.Data { text: text.clone() },
+        .Err(std.sync.RecvTimeoutError.Timeout) => PipeRecv.Timeout,
+        .Err(std.sync.RecvTimeoutError.Closed) => PipeRecv.Closed,
+    }
+}
+
+/// Closes both directions, like a process exiting or a client closing its stream.
+pub fn PipeEnd.close(move p: PipeEnd) {
+    let PipeEnd { inbound, outbound, ctl, gated } = move p
+    outbound.close()
+    inbound.close()
+    outbound.release()
+    inbound.close_drain { move _ => {} }
+    ctl.release_mutex()
+}

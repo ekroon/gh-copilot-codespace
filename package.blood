@@ -1,0 +1,7 @@
+Package {
+    name: "gh_copilot_codespace"
+    version: "0.1.0"
+    entry: "gh_copilot_codespace.main"
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "yaml", source: .Blood }]
+    ffi: .Some { value: Ffi {} }
+}

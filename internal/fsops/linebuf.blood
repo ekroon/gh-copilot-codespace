@@ -1,0 +1,83 @@
+namespace gh_copilot_codespace.fsops
+
+// A minimal `bufio.Reader.ReadSlice('\n')` emulation. The buffer only holds bytes and the
+// pending read error; each reader supplies its own fill step so cancellation checks, test hooks
+// and input limits stay where the Go readers put them.
+
+/// Pending or returned read condition (Go's `bufio` error values and reader sentinels).
+@derive(std.Eq, std.Show)
+priv enum RdErr {
+    None,
+    Full,
+    Eof,
+    Canceled,
+    InputLimit,
+    Io { message: str },
+}
+
+priv struct LineBuf {
+    data: std.bytes.Bytes
+    scanned: u64 = 0
+    size: u64
+    err: RdErr = .None
+}
+
+/// One `ReadSlice` result: the fragment (ending in `\n` when complete) and its error.
+priv struct Frag {
+    bytes: std.bytes.Bytes
+    err: RdErr
+}
+
+priv fn line_buf(size: u64) -> LineBuf {
+    LineBuf { data: std.bytes.Bytes.with_capacity(size), scanned: 0u64, size, err: .None }
+}
+
+/// `ReadSlice('\n')` without filling: `.None` asks the caller to run its fill step.
+priv fn take_slice(mut b: LineBuf) -> Option<Frag> {
+    let n = b.data.len()
+    if b.scanned < n {
+        let i = std.bytes.find_byte(b.data.view_of(), b.scanned, n, '\n')
+        if i < n {
+            let out = std.bytes.Bytes.with_capacity(i + 1u64)
+            out.push_bytes(b.data.view_range(0u64, i + 1u64))
+            b.data.consume(i + 1u64)
+            b.scanned = 0u64
+            return .Some(Frag { bytes: out, err: .None })
+        }
+        b.scanned = n
+    }
+    if !(b.err is .None) {
+        let e = b.err.clone()
+        b.err = .None
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(b.data.view_of())
+        b.data.clear()
+        b.scanned = 0u64
+        return .Some(Frag { bytes: out, err: e })
+    }
+    if n >= b.size {
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(b.data.view_of())
+        b.data.clear()
+        b.scanned = 0u64
+        return .Some(Frag { bytes: out, err: .Full })
+    }
+    .None
+}
+
+/// Space left for the next fill.
+priv fn spare(b: LineBuf) -> u64 {
+    if b.data.len() >= b.size {
+        return 0u64
+    }
+    b.size - b.data.len()
+}
+
+/// One read of at most `max` bytes from `fd` appended to `out`; the errno on failure.
+priv fn read_some(mut out: std.bytes.Bytes, fd: std.os.Fd, max: u64) -> std.Result<u64, i32> needs { std.os.Libc } {
+    try {
+        .Ok(out.read_from_fd_upto(fd, max)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}

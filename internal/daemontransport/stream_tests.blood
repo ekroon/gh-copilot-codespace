@@ -1,0 +1,61 @@
+namespace gh_copilot_codespace.daemontransport
+
+// The in-memory pipe stands in for Go's net.Pipe in daemon client tests.
+
+test "pipe carries bytes both ways" {
+    provide { std.sys.Host, std.Log.Null } {
+        let PipePair { client, daemon } = pipe_pair("pipe")
+        expect_write(mut client, "ping\n")
+        assert daemon.recv_within(1000000000u64) == PipeRecv.Data { text: "ping\n" }
+        assert daemon.send("pong\n")
+        assert expect_line(mut client) == "pong\n"
+        match client.read_within(0u64) {
+            ReadOutcome.Timeout => {},
+            _ => assert false,
+        }
+        daemon.close()
+        client.close()
+    }
+}
+
+test "blocked pipe accepts no bytes until unblocked" {
+    provide { std.sys.Host, std.Log.Null } {
+        let PipePair { client, daemon } = pipe_pair("pipe")
+        daemon.block_client_writes(true)
+        match client.write_some(std.bytes.of_str("x").slice(0u64, 1u64)) {
+            WriteOutcome.Wrote { n } => assert n == 0u64,
+            WriteOutcome.Failed { .. } => assert false,
+        }
+        daemon.block_client_writes(false)
+        expect_write(mut client, "x")
+        daemon.close()
+        client.close()
+    }
+}
+
+test "closing the daemon end reports end of stream and fails writes" {
+    provide { std.sys.Host, std.Log.Null } {
+        let PipePair { client, daemon } = pipe_pair("pipe")
+        daemon.set_terminal(TerminalProcessError { transport: "pipe", wait_error: "exit status 1" })
+        daemon.close()
+        expect_eof(mut client)
+        match client.write_some(std.bytes.of_str("x").slice(0u64, 1u64)) {
+            WriteOutcome.Failed { message } => assert message == "io: read/write on closed pipe",
+            WriteOutcome.Wrote { .. } => assert false,
+        }
+        let terminal = client.terminal_error(0u64)
+        assert terminal == .Some(TerminalProcessError { transport: "pipe", wait_error: "exit status 1" })
+        client.close()
+    }
+}
+
+test "closing the client end is visible to the daemon" {
+    provide { std.sys.Host, std.Log.Null } {
+        let PipePair { client, daemon } = pipe_pair("pipe")
+        client.close()
+        assert daemon.peer_closed()
+        assert daemon.recv_within(0u64) == PipeRecv.Closed
+        assert !daemon.send("late\n")
+        daemon.close()
+    }
+}

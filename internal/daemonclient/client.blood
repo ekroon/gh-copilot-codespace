@@ -1,0 +1,177 @@
+namespace gh_copilot_codespace.daemonclient
+
+// The multiplexing daemon client. Go: executor.go Executor and connection.go connection.
+//
+// Go runs one reader goroutine per connection generation and serializes writes with a mutex.
+// Blood cannot read and write one std.sys.IoChild from separate tasks, so the stream lives in the
+// shared client state and callers pump it themselves: whichever caller is waiting takes the
+// stream, writes queued frames, reads for a short step, routes every response to its slot by
+// request ID, and puts the stream back. Death is noticed by the next pump (calls poll the current
+// generation first, as Go's background reader would have done between calls).
+
+/// A request or cancel frame queued on a generation, with how much of it has been written.
+priv struct OutFrame {
+    id: u64,
+    verb: str,
+    data: Vec<u8>,
+    written: u64,
+    is_cancel: bool,
+}
+
+/// One daemon stream and everything scoped to it. Go: connection.
+priv struct Generation {
+    id: u64,
+    verbs: Vec<str>,
+    stream: Option<gh_copilot_codespace.daemontransport.Stream>,
+    /// A caller has taken the stream out to pump it.
+    pumping: bool,
+    dead: bool,
+    /// The first recorded error, "" when none. Go: connection.err.
+    recorded: str,
+    recorded_symptom: bool,
+    /// The client closed the stream on purpose (fail or dispose).
+    intentional: bool,
+    /// The stream is closed and `terminal` holds what the transport reported.
+    finalized: bool,
+    terminal: Option<gh_copilot_codespace.daemontransport.TerminalProcessError>,
+    activity_ns: u64,
+    read_bytes: u64,
+    buffer: std.bytes.Bytes,
+    outbound: Vec<OutFrame>,
+    closed_read_text: str,
+}
+
+/// A pending request. Go: the per-request response channel in connection.pending.
+priv struct Slot {
+    gen: u64,
+    reply: Option<gh_copilot_codespace.daemonproto.Frame>,
+    sent: u64,
+    complete: bool,
+    cancel_complete: bool,
+}
+
+priv struct ClientState {
+    transport_name: str,
+    remote_path: str,
+    workdir: str,
+    timeouts: Timeouts,
+    closed: bool,
+    transport_closed: bool,
+    reconnecting: bool,
+    reconnect_failures: u64,
+    last_reconnect_err: str,
+    cooldown_until_ns: u64,
+    next_id: u64,
+    next_generation: u64,
+    /// The published generation, 0 when none.
+    current: u64,
+    gens: Vec<Generation>,
+    pending: std.Map<u64, Slot>,
+}
+
+/// A daemon client handle. It is linear: `share` hands out another handle to the same client and
+/// every handle must be `release`d. `close` shuts the client down for all handles.
+pub struct Client {
+    priv state: std.sync.Shared<std.sync.Mutex<ClientState>>,
+}
+
+pub fn Client.share(c: Client) -> Client {
+    Client { state: c.state.share() }
+}
+
+/// Releases this handle; the last release closes any stream still open (use `close` first to
+/// also close the transport).
+pub fn Client.release(move c: Client) needs { std.sys.Process } {
+    let Client { state } = move c
+    state.release_mutex_with { move s => drop_state(move s) }
+}
+
+priv fn drop_state(move s: ClientState) needs { std.sys.Process } {
+    let ClientState { gens, .. } = move s
+    gens.drain_with { move g => drop_generation(move g) }
+}
+
+priv fn drop_generation(move g: Generation) needs { std.sys.Process } {
+    let Generation { stream, .. } = move g
+    match move stream {
+        .Some(st) => st.close(),
+        .None => {},
+    }
+}
+
+/// The directory relative paths and empty working directories resolve against.
+pub fn Client.workdir(c: Client) -> str {
+    c.state.with_mutex { s => s.workdir.clone() }
+}
+
+pub fn Client.set_workdir(c: Client, dir: str) {
+    c.state.with_mutex { mut s => s.workdir = dir.clone() }
+}
+
+priv fn new_generation(id: u64, move verbs: Vec<str>, move st: gh_copilot_codespace.daemontransport.Stream, move leftover: std.bytes.Bytes, now: u64) -> Generation {
+    let closed_text = st.closed_read_text()
+    Generation {
+        id: id,
+        verbs: move verbs,
+        stream: .Some(move st),
+        pumping: false,
+        dead: false,
+        recorded: "",
+        recorded_symptom: false,
+        intentional: false,
+        finalized: false,
+        terminal: .None,
+        activity_ns: now,
+        read_bytes: 0u64,
+        buffer: move leftover,
+        outbound: Vec.new<OutFrame>(),
+        closed_read_text: closed_text,
+    }
+}
+
+priv fn gen_index(s: ClientState, gen: u64) -> Option<u64> {
+    s.gens.find_index({ g => g.id == gen })
+}
+
+/// Records `message` as the generation's error unless one is already recorded (the first
+/// recorded error wins).
+priv fn record_error(mut s: ClientState, i: u64, message: str, symptom: bool) {
+    if s.gens[i].recorded.is_empty() {
+        s.gens[i].recorded = message.clone()
+        s.gens[i].recorded_symptom = symptom
+    }
+}
+
+/// Go: connection.fail and dispose: record, mark dead, and close on purpose.
+priv fn kill_at(mut s: ClientState, i: u64, message: str, symptom: bool) {
+    record_error(mut s, i, message, symptom)
+    if !s.gens[i].dead {
+        s.gens[i].intentional = true
+    }
+    s.gens[i].dead = true
+}
+
+priv fn gen_dead(s: ClientState, gen: u64) -> bool {
+    match gen_index(s, gen) {
+        .Some(i) => s.gens[i].dead,
+        .None => true,
+    }
+}
+
+priv fn gen_cause(s: ClientState, gen: u64) -> str {
+    match gen_index(s, gen) {
+        .Some(i) => cause_text(s.gens[i].recorded, s.gens[i].recorded_symptom, s.gens[i].terminal),
+        .None => "daemonclient: daemon connection closed",
+    }
+}
+
+priv fn gen_supports(s: ClientState, verb: str) -> bool {
+    match gen_index(s, s.current) {
+        .Some(i) => s.gens[i].verbs.contains(verb),
+        .None => false,
+    }
+}
+
+priv fn remove_slot(mut s: ClientState, id: u64) {
+    let _ = s.pending.remove(id)
+}

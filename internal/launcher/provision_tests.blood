@@ -1,0 +1,34 @@
+namespace gh_copilot_codespace.launcher
+
+test "exec_ssh returns stdout and formats a nonzero exit like Go" {
+    provide { std.sys.Process.Test } {
+        let failing = gh_copilot_codespace.ssh.ExecReply { stdout: "", stderr: " denied \n", exit_code: 3 }
+        let client = gh_copilot_codespace.ssh.Client.scripted("cs", [reply("hello\n"), failing])
+        defer client.release()
+        assert exec_ssh(client, "echo hello")? == "hello\n"
+        let r = try exec_ssh(client, "false")
+        match move r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "exit 3: denied",
+        }
+    }
+}
+
+test "the launcher provisioner target runs over the selected client" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("cs", [reply("ok\n"), failing_reply()])
+        defer client.release()
+        provide { gh_copilot_codespace.provisioner.Target.Launcher(client, "cs", "owner/repo", "/workspaces/repo") } {
+            assert gh_copilot_codespace.provisioner.Target.codespace_name() == "cs"
+            assert gh_copilot_codespace.provisioner.Target.repository() == "owner/repo"
+            assert gh_copilot_codespace.provisioner.Target.workdir() == "/workspaces/repo"
+            assert gh_copilot_codespace.provisioner.Target.run_ssh("true")? == "ok\n"
+            let r = try gh_copilot_codespace.provisioner.Target.run_ssh("boom")
+            match move r {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message == "exit 1: boom",
+            }
+        }
+        assert client.remaining_replies() == 0
+    }
+}

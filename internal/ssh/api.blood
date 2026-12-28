@@ -1,0 +1,103 @@
+namespace gh_copilot_codespace.ssh
+
+@derive(std.Eq, std.Show)
+pub struct SshError {
+    pub message: str
+}
+
+priv struct ClientState {
+    codespace_name: str,
+    config_path: str,
+    host: str,
+    control_socket: str,
+    helper_path: str,
+    workdir: str,
+    mode: RunMode,
+    replies: Vec<ExecReply>,
+    next_reply: u64,
+    calls: Vec<ExecCall>,
+    pauses: Vec<u64>,
+    local_home: str,
+    logs: Vec<str>,
+}
+
+/// SSH access to one Codespace (multiplexed `ssh -F` once set up, else `gh codespace ssh`).
+/// Linear: `share()` per concurrent user, `release()` every handle.
+pub struct Client {
+    state: std.sync.Shared<std.sync.Mutex<ClientState>>,
+}
+
+pub fn Client.new(codespace_name: str) -> Client {
+    new_client(codespace_name, .Live, [], "")
+}
+
+priv fn new_client(codespace_name: str, mode: RunMode, replies: Vec<ExecReply>, local_home: str) -> Client {
+    Client {
+        state: std.sync.Shared.new_mutex(ClientState {
+            codespace_name: codespace_name.clone(),
+            config_path: "",
+            host: "",
+            control_socket: "",
+            helper_path: "",
+            workdir: "",
+            mode,
+            replies: replies.clone(),
+            next_reply: 0,
+            calls: [],
+            pauses: [],
+            local_home: local_home.clone(),
+            logs: [],
+        }),
+    }
+}
+
+pub fn Client.share(c: view Client) -> Client {
+    Client { state: c.state.share() }
+}
+
+pub fn Client.release(move c: Client) {
+    let Client { state } = move c
+    state.release_mutex()
+}
+
+pub fn Client.codespace_name(c: view Client) -> str {
+    c.state.with_mutex { s => s.codespace_name.clone() }
+}
+
+/// Verified helper path; empty until `deploy_helper` (or `restore_helper`) succeeds.
+pub fn Client.helper_path(c: view Client) -> str {
+    c.state.with_mutex { s => s.helper_path.clone() }
+}
+
+/// The argv that runs the shell string `remote_command` on the Codespace.
+pub fn Client.remote_argv(c: view Client, remote_command: str) -> Vec<str> {
+    let multiplexed: bool = c.state.with_mutex { s => !s.config_path.is_empty() }
+    remote_command_argv(c, remote_command, multiplexed)
+}
+
+/// Retires stale multiplexing state and establishes a fresh master; asking gh for fresh
+/// configuration wakes a stopped Codespace.
+pub fn Client.refresh_multiplexing(c: view Client) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SshError } {
+    let (config_path, host, control_socket) = ssh_state(c)
+    retire_multiplexing(c, config_path, host, control_socket)?
+    setup_multiplexing(c, true)?
+}
+
+/// Deploys or verifies the helper binary on the Codespace and returns its remote path.
+pub fn Client.deploy_helper(c: view Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SshError } {
+    try {
+        gh_copilot_codespace.deploy.deploy(c)?
+    } catch {
+        gh_copilot_codespace.deploy.DeployError { message } => fail SshError { message: message.clone() },
+    }
+}
+
+/// Re-selects a helper deployed earlier (e.g. recorded in session state) after verifying its
+/// digest and compatibility; redeploys when the cached binary no longer matches its path.
+pub fn Client.restore_helper(c: view Client, remote_path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SshError } {
+    try {
+        gh_copilot_codespace.deploy.restore(c, remote_path)?
+    } catch {
+        gh_copilot_codespace.deploy.DeployError { message } => fail SshError { message: message.clone() },
+    }
+}

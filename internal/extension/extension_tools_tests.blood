@@ -1,0 +1,192 @@
+namespace gh_copilot_codespace.extension
+
+priv const HOUR_NS: i64 = 3600000000000
+
+priv fn perm(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777
+}
+
+priv fn set_mtime(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+test "write_session_manifest uses the user runtime dir and removes stale manifests" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move base)
+        let repository = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move repository)
+        let dir = std.path.join(base.path(), EXTENSION_RUNTIME_DIR_NAME)
+        std.sys.Fs.make_dir_all(dir)?
+        let stale = std.path.join(dir, "${EXTENSION_SESSION_MANIFEST_PREFIX}stale.json")
+        let fresh = std.path.join(dir, "${EXTENSION_SESSION_MANIFEST_PREFIX}fresh.json")
+        let unrelated = std.path.join(dir, "keep.txt")
+        for path in [stale.clone(), fresh.clone(), unrelated.clone()] {
+            std.sys.write_text(path, "{}")?
+        }
+        set_mtime(stale, std.sys.Clock.wall().ns - STALE_AGE_NS - HOUR_NS)?
+
+        let path = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", base.path())
+            write_session_manifest("/usr/local/bin/self", std.Map.new(), "token")?
+        }
+
+        assert path.starts_with("$dir/")
+        assert !path.starts_with("${repository.path()}/")
+        assert perm(dir)? == 0o700
+        assert !std.sys.Fs.exists(stale)?
+        assert std.sys.Fs.exists(fresh)?
+        assert std.sys.Fs.exists(unrelated)?
+    }
+}
+
+test "write_session_manifest writes a private Go-indented manifest per token" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let env: std.Map<str, str> = std.Map.new()
+        env.insert("CODESPACE_REGISTRY", "[]")
+
+        let (path, other) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", root.path())
+            let first = write_session_manifest("/usr/local/bin/self", env, "token-123")?
+            let second = write_session_manifest("/usr/local/bin/self", env, "token-456")?
+            (move first, move second)
+        }
+
+        assert perm(path)? == 0o600
+        assert std.path.file_name(path)?.contains("token-123")
+        assert other != path
+        assert std.sys.Fs.read_text(path)? == r#"{
+  "selfBinary": "/usr/local/bin/self",
+  "env": {
+    "CODESPACE_REGISTRY": "[]"
+  },
+  "token": "token-123"
+}"#
+    }
+}
+
+test "write_session_manifest never overwrites an existing manifest" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let result = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", root.path())
+            let _ = write_session_manifest("/usr/local/bin/self", std.Map.new(), "same")?
+            try write_session_manifest("/other", std.Map.new(), "same")
+        }
+        assert result is .Err(e) && e.message.starts_with("writing extension manifest: ")
+    }
+}
+
+test "runtime_dir falls back to the user cache dir" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7/")
+        assert runtime_dir()? == "/run/user/7/gh-copilot-codespace/extension-sessions"
+
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let want = if std.os.target() is .MacOs {
+            "/home/u/Library/Caches/gh-copilot-codespace/extension-sessions"
+        } else {
+            "/home/u/.cache/gh-copilot-codespace/extension-sessions"
+        }
+        assert runtime_dir()? == want
+
+        std.sys.Env.Test.unset("HOME")
+        let missing = try runtime_dir()
+        assert missing is .Err(e) && e.message.starts_with("getting user cache dir: ")
+    }
+}
+
+test "install_user_extension writes only the stable user-scoped wrapper" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.path())
+            install_user_extension()?
+        }
+
+        let source = std.sys.Fs.read_text(home.join(".copilot/extensions/copilot-codespace/extension.mjs")?)?
+        assert source == extension_source()
+        assert source.contains(EXTENSION_MANIFEST_ENV)
+        assert !source.contains("CODESPACE_REGISTRY")
+        assert std.sys.Fs.list(home.join(".copilot/extensions")?)?.len() == 1
+    }
+}
+
+test "cleanup_legacy_generated_user_extensions removes only stale generated dirs" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let stale_generated = root.join("${LEGACY_GENERATED_USER_EXTENSION_PREFIX}stale")?
+        let fresh_generated = root.join("${LEGACY_GENERATED_USER_EXTENSION_PREFIX}fresh")?
+        let stable = root.join(USER_EXTENSION_NAME)?
+        let other = root.join("other-extension")?
+        for dir in [stale_generated.clone(), fresh_generated.clone(), stable.clone(), other.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text(std.path.join(stale_generated, "extension.mjs"), "old")?
+        let now = std.sys.Clock.wall()
+        let stale_ns = now.ns - STALE_AGE_NS - HOUR_NS
+        set_mtime(stale_generated, stale_ns)?
+        set_mtime(fresh_generated, now.ns - HOUR_NS)?
+        set_mtime(stable, stale_ns)?
+        set_mtime(other, stale_ns)?
+
+        cleanup_legacy_generated_user_extensions(root.path(), now)?
+
+        assert !std.sys.Fs.exists(stale_generated)?
+        assert std.sys.Fs.exists(fresh_generated)?
+        assert std.sys.Fs.exists(stable)?
+        assert std.sys.Fs.exists(other)?
+        cleanup_legacy_generated_user_extensions(root.join("missing")?, now)?
+    }
+}
+
+test "prepare_launch exports the token and manifest without a legacy mode" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let launch = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.path())
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", home.path())
+            prepare_launch("/usr/local/bin/self", HostConfig { registry_json: "null", local_workdir: "", lifecycle_json: "" })?
+        }
+
+        assert !launch.token.is_empty() && !launch.manifest_path.is_empty()
+        assert !launch.host_env.contains_str(EXTENSION_MODE_ENV)
+        assert launch.host_env.get_cloned_str(REGISTRY_ENV) == .Some("null")
+        assert launch.process_env.get_cloned_str(EXTENSION_TOKEN_ENV) == .Some(launch.token.clone())
+        assert launch.process_env.get_cloned_str(EXTENSION_MANIFEST_ENV) == .Some(launch.manifest_path.clone())
+        assert launch.process_env.len() == 2
+        assert std.sys.Fs.read_text(launch.manifest_path)?.contains("\"token\": \"${launch.token}\"")
+        assert std.sys.Fs.exists(home.join(".copilot/extensions/copilot-codespace/extension.mjs")?)?
+    }
+}
+
+test "host_env preserves the registry and adds only configured values" {
+    let registry = r#"[{"alias":"github","name":"cs-abc","repository":"","branch":"","workdir":"/workspaces/github","helperPath":"/remote/agent"}]"#
+    let env = host_env(HostConfig { registry_json: registry.clone(), local_workdir: "", lifecycle_json: "" })
+    assert env.len() == 1
+    assert env.get_cloned_str(REGISTRY_ENV) == .Some(registry.clone())
+    assert !env.contains_str(EXTENSION_MODE_ENV)
+
+    let full = host_env(HostConfig { registry_json: "null", local_workdir: "/host", lifecycle_json: r#"{"localWorkdir":"/host"}"# })
+    assert full.get_cloned_str(LOCAL_WORKDIR_ENV) == .Some("/host")
+    assert full.get_cloned_str(LIFECYCLE_CONFIG_ENV) == .Some(r#"{"localWorkdir":"/host"}"#)
+}
+
+test "session_token is 16 lowercase hex digits" {
+    provide { std.sys.Host } {
+        let token = session_token()
+        assert token.len() == 16
+        for i in 0..token.len() {
+            let b = token.byte(i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        }
+        assert session_token() != token
+    }
+}

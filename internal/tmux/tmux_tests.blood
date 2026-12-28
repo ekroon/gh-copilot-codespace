@@ -1,0 +1,64 @@
+namespace gh_copilot_codespace.tmux
+
+test "sessions are prefixed with copilot-" {
+    assert session_name("abc") == "copilot-abc"
+}
+
+test "parse_input splits literal text from special keys" {
+    let cases: Vec<(str, Vec<InputSegment>)> = [
+        ("hello", [InputSegment.Text { text: "hello" }]),
+        ("ls{enter}", [InputSegment.Text { text: "ls" }, InputSegment.Key { name: "Enter" }]),
+        ("foo{enter}bar", [InputSegment.Text { text: "foo" }, InputSegment.Key { name: "Enter" }, InputSegment.Text { text: "bar" }]),
+        ("{up}{down}x{left}{right}{backspace}", [
+            InputSegment.Key { name: "Up" },
+            InputSegment.Key { name: "Down" },
+            InputSegment.Text { text: "x" },
+            InputSegment.Key { name: "Left" },
+            InputSegment.Key { name: "Right" },
+            InputSegment.Key { name: "BSpace" },
+        ]),
+        ("{tab}", [InputSegment.Text { text: "{tab}" }]),
+        ("", []),
+    ]
+    for (input, want) in cases {
+        assert parse_input(input) == want
+    }
+}
+
+test "clean_pane_output blanks pane-is-dead lines and trims trailing blank space" {
+    let cases = [
+        ("hello world\nPane is dead (status 0, Thu Mar  5 08:17:27 2026)\n", "hello world"),
+        ("one\nPane is dead (status 1)\n\n  \n", "one"),
+        ("a\nPane is dead\nb", "a\n\nb"),
+        ("just output\nmore output\n", "just output\nmore output"),
+        ("\n\n", ""),
+    ]
+    for (input, want) in cases {
+        assert clean_pane_output(input) == want
+    }
+}
+
+priv fn pane_status_error(status: str, require_exit_status: bool) -> str {
+    try {
+        let _ = parse_pane_status(status, require_exit_status)?
+        ""
+    } catch {
+        PaneStatusError { message } => message.clone(),
+    }
+}
+
+test "parse_pane_status reads the dead flag and exit code" {
+    assert parse_pane_status("1 127\n", true)? == (true, 127)
+    assert parse_pane_status("0 0\n", true)? == (false, 0)
+    assert parse_pane_status("1\n", false)? == (true, 0)
+    assert parse_pane_status("0 ", false)? == (false, 0)
+    assert pane_status_error("1\n", true) == "invalid pane status"
+    assert pane_status_error(" \n", false) == "invalid pane status"
+    assert pane_status_error("1 x", false) == "parse pane exit code: strconv.Atoi: parsing \"x\": invalid syntax"
+}
+
+test "verification summaries distinguish missing shims" {
+    assert summarize_verification_failure("tmux shim exists but is not on PATH\n") == "the tmux shim exists, but `$$HOME/.local/share/mise/shims` is not on PATH"
+    assert summarize_verification_failure("tmux shim not found after install\n") == "mise did not create a tmux shim in `$$HOME/.local/share/mise/shims`"
+    assert summarize_verification_failure("") == "verify that `mise use -g tmux` succeeds and that tmux is on PATH in the codespace"
+}

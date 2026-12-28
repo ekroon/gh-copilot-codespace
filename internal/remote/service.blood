@@ -1,0 +1,110 @@
+namespace gh_copilot_codespace.remote
+
+/// Why a remote operation failed. Handlers render every variant as a tool result, never a protocol
+/// error.
+@derive(std.Eq, std.Show)
+pub enum RemoteError {
+    /// The operation ran and failed on the Codespace (bad path, no match, command error, ...).
+    Failed { code: str, message: str },
+    /// The operation was never sent: no connection could be established before it started.
+    Unavailable { message: str },
+    /// The connection died with the operation in flight. It is never replayed.
+    ConnectionLost { lost: ConnectionLost },
+}
+
+/// Describes a daemon connection loss. `outcome_unknown` means request bytes may have reached the
+/// Codespace, so the operation may have executed.
+@derive(std.Eq, std.Show)
+pub struct ConnectionLost {
+    pub cause: str = ""
+    pub reconnected: bool = false
+    pub reconnect_error: str = ""
+    pub outcome_unknown: bool = false
+    pub old_generation: u64 = 0
+    pub new_generation: u64 = 0
+}
+
+pub fn RemoteError.message(e: RemoteError) -> str {
+    match e {
+        RemoteError.Failed { code, message } => if code.is_empty() { message.clone() } else { "$code: $message" },
+        RemoteError.Unavailable { message } => message.clone(),
+        RemoteError.ConnectionLost { lost } => lost.summary(),
+    }
+}
+
+pub fn ConnectionLost.summary(l: ConnectionLost) -> str {
+    let out = "daemonclient: connection to the Codespace was lost"
+    if !l.cause.is_empty() {
+        out = "$out (${l.cause})"
+    }
+    if l.reconnected {
+        out = "$out and the Codespace was automatically woken when needed before a new daemon connection was established."
+        if l.outcome_unknown {
+            return "$out This operation was not retried and its outcome may be unknown. Retry read-only operations. Inspect remote state before repeating mutations."
+        }
+        return "$out This operation was not sent and was not retried; it is safe to retry."
+    }
+    if !l.reconnect_error.is_empty() {
+        out = "$out and automatic wake/reconnect failed: ${l.reconnect_error}."
+    } else {
+        out = "$out and no daemon connection is available."
+    }
+    if l.outcome_unknown {
+        out = "$out This operation was not retried and its outcome may be unknown. Inspect remote state before repeating mutations."
+    } else {
+        out = "$out This operation was not sent and was not retried."
+    }
+    "$out Retry later or reconnect the Codespace."
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BashOutput {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    @std.Json(rename: "exit_code")
+    pub exit_code: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionWait {
+    pub output: str = ""
+    pub completed: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionKind {
+    /// A terminal session (tmux on the Codespace) that accepts interactive input.
+    Terminal,
+    /// A retained non-PTY process owned by the daemon.
+    Process,
+}
+
+/// One Codespace's remote operations. Every tool handler reaches a Codespace only through this
+/// service; the backend is chosen per call with `provide`, so handlers stay transport-neutral and
+/// tests swap in `Remote.Fake`-style layers.
+pub service Remote {
+    fn view(req: ViewRequest) -> ViewResult fails { RemoteError };
+    fn grep(req: GrepRequest) -> GrepResult fails { RemoteError };
+    fn glob(req: GlobRequest) -> GlobResult fails { RemoteError };
+    fn apply_patch(req: ApplyPatchRequest) -> ApplyPatchResult fails { RemoteError };
+    /// Replaces exactly one occurrence of `old_str`; returns the replacement count.
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { RemoteError };
+    /// Creates `path` (parents included); returns the bytes written.
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { RemoteError };
+    /// Reads a file confined to `root`; returns its bytes.
+    fn read_file_rooted(req: RootedReadRequest) -> std.bytes.Bytes fails { RemoteError };
+    /// Writes base64 `data` to a file confined to `root`; returns the bytes written.
+    fn write_file_rooted(req: RootedWriteRequest) -> u64 fails { RemoteError };
+    fn run_bash(command: str, cwd: str) -> BashOutput fails { RemoteError };
+    fn start_session(session_id: str, command: str, cwd: str, kind: SessionKind) fails { RemoteError };
+    fn write_session(session_id: str, input: str) fails { RemoteError };
+    fn read_session(session_id: str) -> str fails { RemoteError };
+    fn wait_session(session_id: str, timeout_ms: i64) -> SessionWait fails { RemoteError };
+    fn stop_session(session_id: str) fails { RemoteError };
+    fn list_sessions() -> str fails { RemoteError };
+    /// Whether `Process` sessions are available on this backend.
+    fn supports_process_sessions() -> bool;
+    /// Whether `wait_session` waits on the backend; without it callers poll `read_session` for
+    /// the exit marker (Go `ssh.SessionWaiter`).
+    fn supports_wait_session() -> bool { false }
+}

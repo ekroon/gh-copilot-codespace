@@ -1,0 +1,1696 @@
+namespace gh_copilot_codespace.fsops
+
+// apply_patch, edit and create (Go daemon_filesystem.go patch section and daemon.go
+// daemonEditFile/daemonCreateFile). A patch is parsed, planned against verified file states,
+// staged next to every target, then committed action by action with recovery backups; any
+// failure rolls back the already committed actions without replacing concurrent changes.
+
+priv const patch_chunk: u64 = 64u64 * 1024u64
+
+@derive(Copy, std.Eq, std.Show)
+priv enum PKind {
+    Add,
+    Delete,
+    Update,
+}
+
+priv struct PLine {
+    op: u8
+    text: str
+}
+
+priv struct PHunk {
+    context: str = ""
+    lines: Vec<PLine> = []
+    end_of_file: bool = false
+}
+
+priv struct POp {
+    kind: PKind
+    path: str
+    move_to: str = ""
+    add_lines: Vec<str> = []
+    hunks: Vec<PHunk> = []
+}
+
+/// Go `daemonPatchFileState`: the `os.FileInfo` fields the patch compares, plus the digest.
+@derive(std.Eq, std.Show)
+priv struct PState {
+    dev: u64 = 0u64
+    ino: u64 = 0u64
+    mode: u16 = 0u16
+    size: u64 = 0u64
+    mtime: i64 = 0i64
+    digest: Vec<u8> = []
+}
+
+priv struct PAction {
+    kind: PKind
+    source_path: str = ""
+    target_path: str = ""
+    source_display: str = ""
+    target_display: str = ""
+    source_state: PState = PState {}
+    content: std.bytes.Bytes = std.bytes.Bytes.new()
+    mode: u32 = 0o644u32
+    rename_only: bool = false
+    staged: str = ""
+    staged_state: PState = PState {}
+    created_dirs: Vec<str> = []
+}
+
+priv enum Undo {
+    Added { path: str, installed: PState },
+    RestoreDeleted { backup: str, source: str },
+    Moved { source: str, target: str, backup: str, original: PState, installed: PState, rename_only: bool },
+    Updated { path: str, backup: str, installed: PState },
+}
+
+priv struct Rollback {
+    backup: str
+    undo: Undo
+}
+
+priv struct PRead {
+    data: std.bytes.Bytes
+    state: PState
+}
+
+/// Go `daemonPatchPathMatchesState` result; `err` renders a nil error as Go's `%v` does.
+priv struct PMatch {
+    ok: bool
+    err: str = "<nil>"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonApplyPatchWithHooks`.
+priv fn apply_patch_with(req: gh_copilot_codespace.remote.ApplyPatchRequest, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.ApplyPatchResult needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    let ops = parse_patch(req.patch)?
+    let summaries: Vec<str> = []
+    let actions = build_patch_plan(mut cx, ops, req.cwd, hook, mut summaries)?
+    commit_patch_plan(mut cx, mut actions, hook)?
+    gh_copilot_codespace.remote.ApplyPatchResult {
+        output: std.text.join(summaries, "\n"),
+        files_changed: .Some(summaries.len().to_i64()),
+    }
+}
+
+/// Go `daemonEditFileWithHook`.
+priv fn edit_file_with(path: str, old_str: str, new_str: str, mut cx: Cx, hook: Ev -> Out) needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    let read = try {
+        read_patch_file(mut cx, path, true, no_hook)?
+    } catch {
+        FsError { kind, message } => fail wrap("edit file", FsError { kind, message }),
+    }
+    check_cancel(cx)?
+    let count = count_occurrences(read.data, old_str)
+    if count == 0u64 {
+        fail failed("old_str not found in file")
+    }
+    if count > 1u64 {
+        fail failed("old_str found $count times, must be unique")
+    }
+    let updated = replace_first(read.data, old_str, new_str)
+    check_cancel(cx)?
+    let actions: Vec<PAction> = [PAction {
+        kind: .Update,
+        source_path: path.clone(),
+        target_path: path.clone(),
+        source_display: path.clone(),
+        target_display: path.clone(),
+        source_state: read.state.clone(),
+        content: updated,
+        mode: read.state.mode.to_u32() & 0o777u32,
+    }]
+    try {
+        commit_patch_plan(mut cx, mut actions, hook)?
+    } catch {
+        FsError { kind, message } => fail wrap("edit file: changed during edit", FsError { kind, message }),
+    }
+}
+
+/// Go `daemonCreateFile`.
+priv fn create_file_with(path: str, content: str, allow_overwrite: bool, mut cx: Cx) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    if allow_overwrite {
+        let existing: std.Result<std.sys.Stat, OsErr> = try {
+            .Ok(stat(path)?)
+        } catch {
+            OsErr { code, message } => .Err(OsErr { code, message }),
+        }
+        if existing is .Err(e) && e.code != std.os.ENOENT {
+            fail wrap_os("create file", e)
+        }
+    }
+    try {
+        write_file_atomic(path, content, allow_overwrite, mut cx)?
+    } catch {
+        FsError { kind, message } => {
+            if !allow_overwrite && std.text.contains(message, "already exists") {
+                fail failed("create file: $path already exists")
+            }
+            fail wrap("create file", FsError { kind, message })
+        },
+    }
+}
+
+/// Go `strings.Count` over possibly non-UTF-8 content (an empty needle counts rune boundaries).
+priv fn count_occurrences(hay: [u8], needle: str) -> u64 {
+    if needle.is_empty() {
+        let runes = 0u64
+        let off = 0u64
+        while off < hay.len() {
+            off = try { std.bytes.utf8_step(hay, off)? } catch { std.Malformed { .. } => off + 1u64 }
+            runes += 1u64
+        }
+        return runes + 1u64
+    }
+    let count = 0u64
+    let from = 0u64
+    loop {
+        match find_bytes(hay, needle, from) {
+            .None => break,
+            .Some(at) => {
+                count += 1u64
+                from = at + needle.len()
+            },
+        }
+    }
+    count
+}
+
+/// Go `strings.Replace(s, old, new, 1)`.
+priv fn replace_first(hay: [u8], old: str, new: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hay.len() + new.len())
+    match find_bytes(hay, old, 0u64) {
+        .None => out.push_bytes(hay),
+        .Some(at) => {
+            out.push_bytes(hay[0u64..at])
+            out.push_bytes(new)
+            out.push_bytes(hay[at + old.len()..])
+        },
+    }
+    out
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if from > hay.len() {
+        return .None
+    }
+    let at = std.bytes.find(hay, from, hay.len(), needle)
+    if at == hay.len() && !(needle.is_empty() && from == hay.len()) { .None } else { .Some(at) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+priv fn bad_patch(message: str) -> FsError {
+    bad_request(message)
+}
+
+priv fn after_prefix(line: str, prefix: str) -> str {
+    let v: view str = line[prefix.len()..]
+    v.to_owned()
+}
+
+/// Go `daemonParsePatch`.
+priv fn parse_patch(patch: str) -> Vec<POp> fails { FsError } {
+    let lines = std.text.split(std.text.replace(patch, "\r\n", "\n"), "\n")
+    if lines.is_empty() || lines[0u64] != "*** Begin Patch" {
+        fail bad_patch("invalid patch: missing *** Begin Patch")
+    }
+    let ops: Vec<POp> = []
+    let index = 1u64
+    while index < lines.len() {
+        let line = lines[index].clone()
+        if line == "*** End Patch" {
+            let t = index + 1u64
+            while t < lines.len() {
+                if !lines[t].is_empty() {
+                    fail bad_patch("invalid patch: unexpected content after *** End Patch")
+                }
+                t += 1u64
+            }
+            if ops.is_empty() {
+                fail bad_patch("invalid patch: no file operations")
+            }
+            return ops
+        } else if line.starts_with("*** Add File: ") {
+            index = parse_add(lines, index, mut ops)?
+        } else if line.starts_with("*** Delete File: ") {
+            let path = std.text.trim(after_prefix(line, "*** Delete File: "))
+            if path.is_empty() {
+                fail bad_patch("invalid patch: delete file path is required")
+            }
+            ops.push(POp { kind: .Delete, path })
+            index += 1u64
+        } else if line.starts_with("*** Update File: ") {
+            index = parse_update(lines, index, mut ops)?
+        } else if line.is_empty() {
+            fail bad_patch("invalid patch: unexpected blank line")
+        } else {
+            fail bad_patch("invalid patch: unexpected line ${gh_copilot_codespace.gotext.quote(line)}")
+        }
+    }
+    fail bad_patch("invalid patch: missing *** End Patch")
+}
+
+/// Go `daemonParseAddPatch`.
+priv fn parse_add(lines: Vec<str>, start: u64, mut ops: Vec<POp>) -> u64 fails { FsError } {
+    let path = std.text.trim(after_prefix(lines[start], "*** Add File: "))
+    if path.is_empty() {
+        fail bad_patch("invalid patch: add file path is required")
+    }
+    let add_lines: Vec<str> = []
+    let index = start + 1u64
+    while index < lines.len() {
+        let line = lines[index].clone()
+        if line.starts_with("*** ") {
+            break
+        }
+        if !line.starts_with("+") {
+            fail bad_patch("invalid patch: add file $path contains non-add line ${gh_copilot_codespace.gotext.quote(line)}")
+        }
+        add_lines.push(after_prefix(line, "+"))
+        index += 1u64
+    }
+    if add_lines.is_empty() {
+        fail bad_patch("invalid patch: add file $path has no content")
+    }
+    ops.push(POp { kind: .Add, path, add_lines })
+    index
+}
+
+/// Go `daemonParseUpdatePatch`.
+priv fn parse_update(lines: Vec<str>, start: u64, mut ops: Vec<POp>) -> u64 fails { FsError } {
+    let path = std.text.trim(after_prefix(lines[start], "*** Update File: "))
+    if path.is_empty() {
+        fail bad_patch("invalid patch: update file path is required")
+    }
+    let index = start + 1u64
+    let move_to = ""
+    if index < lines.len() && lines[index].starts_with("*** Move to: ") {
+        move_to = std.text.trim(after_prefix(lines[index], "*** Move to: "))
+        if move_to.is_empty() {
+            fail bad_patch("invalid patch: move target is required for $path")
+        }
+        index += 1u64
+    }
+
+    let hunks: Vec<PHunk> = []
+    while index < lines.len() {
+        let line = lines[index].clone()
+        if line.starts_with("*** ") {
+            break
+        }
+        if line != "@@" && !line.starts_with("@@ ") {
+            fail bad_patch("invalid patch: expected @@ for $path, got ${gh_copilot_codespace.gotext.quote(line)}")
+        }
+        let hunk = PHunk { context: if line.starts_with("@@ ") { after_prefix(line, "@@ ") } else { "" } }
+        index += 1u64
+        while index < lines.len() {
+            let body = lines[index].clone()
+            if body == "*** End of File" {
+                hunk.end_of_file = true
+                index += 1u64
+                break
+            }
+            if body == "@@" || body.starts_with("@@ ") || body.starts_with("*** ") {
+                break
+            }
+            if body.is_empty() {
+                fail bad_patch("invalid patch: unexpected blank line in hunk for $path")
+            }
+            let prefix = body.byte(0u64)
+            if prefix != 32u8 && prefix != 43u8 && prefix != 45u8 {
+                fail bad_patch("invalid patch: bad hunk line ${gh_copilot_codespace.gotext.quote(body)}")
+            }
+            hunk.lines.push(PLine { op: prefix, text: after_prefix(body, " ") })
+            index += 1u64
+        }
+        if hunk.lines.is_empty() {
+            fail bad_patch("invalid patch: empty hunk for $path")
+        }
+        hunks.push(hunk)
+    }
+    if hunks.is_empty() && move_to.is_empty() {
+        fail bad_patch("invalid patch: update file $path has no changes")
+    }
+    ops.push(POp { kind: .Update, path, move_to, hunks })
+    index
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------------------------
+
+priv struct PathReservation {
+    path: str
+    description: str
+}
+
+priv struct FileReservation {
+    dev: u64
+    ino: u64
+    description: str
+}
+
+priv struct Reservations {
+    paths: Vec<PathReservation> = []
+    files: Vec<FileReservation> = []
+}
+
+priv fn reserve_path(mut r: Reservations, resolved: str, description: str) fails { FsError } {
+    for previous in r.paths {
+        if previous.path == resolved {
+            fail bad_patch("invalid patch: $description conflicts with ${previous.description}")
+        }
+    }
+    r.paths.push(PathReservation { path: resolved.clone(), description: description.clone() })
+}
+
+priv fn reserve_file(mut r: Reservations, state: PState, description: str) fails { FsError } {
+    for previous in r.files {
+        if previous.dev == state.dev && previous.ino == state.ino {
+            fail bad_patch("invalid patch: $description conflicts with ${previous.description}")
+        }
+    }
+    r.files.push(FileReservation { dev: state.dev, ino: state.ino, description: description.clone() })
+}
+
+/// Go `daemonResolvePatchPath`.
+priv fn resolve_patch_path(cwd: str, patch_path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { OsErr } {
+    let absolute = abs(resolve_path(cwd, patch_path))?
+    let parent = resolve_path_symlinks(dir(absolute))?
+    join(parent, base(absolute))
+}
+
+priv fn lstat_result(path: str) -> std.Result<std.sys.Stat, OsErr> needs { std.os.Libc } {
+    try {
+        .Ok(lstat(path)?)
+    } catch {
+        OsErr { code, message } => .Err(OsErr { code, message }),
+    }
+}
+
+/// Go `daemonBuildPatchPlan`.
+priv fn build_patch_plan(mut cx: Cx, ops: Vec<POp>, cwd_in: str, hook: Ev -> Out, mut summaries: Vec<str>) -> Vec<PAction> needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let cwd = if cwd_in.is_empty() { "." } else { cwd_in.clone() }
+    let actions: Vec<PAction> = []
+    let reservations = Reservations {}
+    for op in ops {
+        check_cancel(cx)?
+        let source_path = try {
+            resolve_patch_path(cwd, op.path)?
+        } catch {
+            OsErr { code, message } => fail wrap_os("apply patch: resolve ${op.path}", OsErr { code, message }),
+        }
+        match op.kind {
+            .Add => {
+                reserve_path(mut reservations, source_path, "add ${op.path}")?
+                match lstat_result(source_path) {
+                    .Ok(_) => fail failed("apply patch: add file ${op.path} already exists"),
+                    .Err(e) => {
+                        if e.code != std.os.ENOENT {
+                            fail wrap_os("apply patch: add file ${op.path}", e)
+                        }
+                    },
+                }
+                let content = std.bytes.Bytes.new()
+                content.push_str(join_lines(op.add_lines))
+                actions.push(PAction {
+                    kind: .Add,
+                    target_path: source_path,
+                    target_display: op.path.clone(),
+                    content,
+                    mode: 0o644u32,
+                })
+                summaries.push("Added ${op.path}")
+            },
+            .Delete => {
+                let description = "delete ${op.path}"
+                reserve_path(mut reservations, source_path, description)?
+                let read = try {
+                    read_patch_file(mut cx, source_path, false, hook)?
+                } catch {
+                    FsError { kind, message } => fail wrap("apply patch: delete file ${op.path}", FsError { kind, message }),
+                }
+                reserve_file(mut reservations, read.state, description)?
+                actions.push(PAction {
+                    kind: .Delete,
+                    source_path,
+                    source_display: op.path.clone(),
+                    source_state: read.state.clone(),
+                })
+                summaries.push("Deleted ${op.path}")
+            },
+            .Update => {
+                let target_display = op.path.clone()
+                let target_path = source_path.clone()
+                if !op.move_to.is_empty() {
+                    target_display = op.move_to.clone()
+                    target_path = try {
+                        resolve_patch_path(cwd, op.move_to)?
+                    } catch {
+                        OsErr { code, message } => fail wrap_os("apply patch: resolve ${op.move_to}", OsErr { code, message }),
+                    }
+                }
+                let description = "update ${op.path}"
+                reserve_path(mut reservations, source_path, description)?
+                if !op.move_to.is_empty() {
+                    reserve_path(mut reservations, target_path, "move target ${op.move_to}")?
+                }
+                let read_content = !op.hunks.is_empty()
+                let read = try {
+                    read_patch_file(mut cx, source_path, read_content, hook)?
+                } catch {
+                    FsError { kind, message } => fail wrap("apply patch: update file ${op.path}", FsError { kind, message }),
+                }
+                reserve_file(mut reservations, read.state, description)?
+                if target_path != source_path {
+                    match lstat_result(target_path) {
+                        .Ok(_) => fail failed("apply patch: move target ${op.move_to} already exists"),
+                        .Err(e) => {
+                            if e.code != std.os.ENOENT {
+                                fail wrap_os("apply patch: move target ${op.move_to}", e)
+                            }
+                        },
+                    }
+                }
+                let updated = std.bytes.Bytes.new()
+                if read_content {
+                    updated = try {
+                        apply_patch_hunks(cx, read.data, op.hunks)?
+                    } catch {
+                        FsError { kind, message } => fail wrap("apply patch: update ${op.path}", FsError { kind, message }),
+                    }
+                }
+                let same_target = target_path == source_path
+                actions.push(PAction {
+                    kind: .Update,
+                    source_path: source_path.clone(),
+                    target_path,
+                    source_display: op.path.clone(),
+                    target_display,
+                    source_state: read.state.clone(),
+                    content: updated,
+                    mode: read.state.mode.to_u32() & 0o777u32,
+                    rename_only: !same_target && op.hunks.is_empty(),
+                })
+                if same_target {
+                    summaries.push("Updated ${op.path}")
+                } else {
+                    summaries.push("Updated ${op.path} -> ${op.move_to}")
+                }
+            },
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verified reads
+// ---------------------------------------------------------------------------------------------
+
+priv fn pstate(st: std.sys.Stat, move digest: Vec<u8>) -> PState {
+    PState { dev: st.dev, ino: st.inode, mode: st.mode, size: st.len, mtime: st.modified.ns, digest }
+}
+
+/// Go `daemonSamePatchFileMetadata` (`os.SameFile`, mode, size and modification time).
+priv fn same_meta(a: PState, b: PState) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.mode == b.mode && a.size == b.size && a.mtime == b.mtime
+}
+
+/// Go `daemonSamePatchFileState`.
+priv fn same_state(a: PState, b: PState) -> bool {
+    same_meta(a, b) && a.digest == b.digest
+}
+
+/// Go `daemonSamePatchFileSnapshot` (content and metadata, not identity).
+priv fn same_snapshot(a: PState, b: PState) -> bool {
+    a.mode == b.mode && a.size == b.size && a.mtime == b.mtime && a.digest == b.digest
+}
+
+priv fn meta_of(st: std.sys.Stat) -> PState {
+    pstate(st, move [])
+}
+
+/// Go `daemonReadPatchFile`. When `read_content` is set the [[Ev.PatchContentRead]] hook runs
+/// before the content is materialized (Go's injectable `readFileContent`).
+priv fn read_patch_file(mut cx: Cx, path: str, read_content: bool, hook: Ev -> Out) -> PRead needs { std.os.Libc } fails { FsError } {
+    let before = try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    if before.kind is .Symlink {
+        fail failed("symbolic link paths are not supported")
+    }
+    if !is_regular(before) {
+        fail failed("is not a regular file")
+    }
+    let fd = try {
+        open_path(path, std.os.O_RDONLY, 0u32)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let opened: std.Result<std.sys.Stat, OsErr> = try {
+        .Ok(fstat(fd, path)?)
+    } catch {
+        OsErr { code, message } => .Err(OsErr { code, message }),
+    }
+    match opened {
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            fail from_os(e)
+        },
+        .Ok(st) => {
+            if !same_meta(meta_of(before), meta_of(st)) {
+                std.os.close_quiet(move fd)
+                fail failed("file changed while opening")
+            }
+        },
+    }
+
+    let h = std.crypto.Sha256.new()
+    let data = std.bytes.Bytes.new()
+    let copied: std.Result<(), FsError> = try {
+        if read_content {
+            fire(mut cx, hook, .PatchContentRead { n: 0u64 })?
+        }
+        copy_patch_content(cx, fd, path, mut h, mut data, read_content)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let closed: i32 = try {
+        std.os.close(move fd)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if copied is .Err(e) {
+        fail e
+    }
+    if closed != 0i32 {
+        fail from_os(os_err("close", path, closed))
+    }
+
+    let after = try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    if after.kind is .Symlink || !same_meta(meta_of(before), meta_of(after)) {
+        fail failed("file changed while reading")
+    }
+    PRead { data, state: pstate(after, move finish_digest(mut h)) }
+}
+
+/// Go `daemonCopyPatchContent` into the hasher (and `data` when `keep`).
+priv fn copy_patch_content(cx: Cx, fd: std.os.Fd, path: str, mut h: std.crypto.Sha256, mut data: std.bytes.Bytes, keep: bool) needs { std.os.Libc } fails { FsError } {
+    let buf = std.bytes.Bytes.with_capacity(patch_chunk)
+    loop {
+        check_cancel(cx)?
+        buf.clear()
+        let n = match read_some(mut buf, fd, patch_chunk) {
+            .Ok(n) => n,
+            .Err(code) => fail from_os(os_err("read", path, code)),
+        }
+        if n == 0u64 {
+            return
+        }
+        h.update(buf.view_of())
+        if keep {
+            data.push_bytes(buf.view_of())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hunks
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonApplyPatchHunks` over raw bytes (file content need not be UTF-8).
+priv fn apply_patch_hunks(cx: Cx, original: [u8], hunks: Vec<PHunk>) -> std.bytes.Bytes fails { FsError } {
+    let out = std.bytes.Bytes.new()
+    if hunks.is_empty() {
+        out.push_bytes(original)
+        return out
+    }
+    let crlf = false
+    let lf = false
+    let bare_cr = false
+    let i = 0u64
+    while i < original.len() {
+        let c = original[i]
+        if c == 13u8 && i + 1u64 < original.len() && original[i + 1u64] == 10u8 {
+            crlf = true
+            i += 2u64
+            continue
+        }
+        if c == 10u8 {
+            lf = true
+        } else if c == 13u8 {
+            bare_cr = true
+        }
+        i += 1u64
+    }
+    if (crlf && lf) || bare_cr {
+        fail failed("mixed line endings are not supported")
+    }
+    let ending = if crlf { "\r\n" } else { "\n" }
+    let lines = split_byte_lines(original, crlf)
+    let final_newline = original.len() > 0u64 && original[original.len() - 1u64] == 10u8
+
+    let output: Vec<std.bytes.Bytes> = []
+    let cursor = 0u64
+    for hunk in hunks {
+        check_cancel(cx)?
+        let old_lines: Vec<str> = []
+        let new_lines: Vec<str> = []
+        for line in hunk.lines {
+            if line.op == 32u8 {
+                old_lines.push(line.text.clone())
+                new_lines.push(line.text.clone())
+            } else if line.op == 45u8 {
+                old_lines.push(line.text.clone())
+            } else {
+                new_lines.push(line.text.clone())
+            }
+        }
+        let search_start = cursor
+        if !hunk.context.is_empty() {
+            search_start = find_patch_context(lines, hunk.context, cursor)? + 1u64
+        }
+        let at = find_patch_hunk(lines, old_lines, search_start, hunk.end_of_file)?
+        let k = cursor
+        while k < at {
+            output.push(lines[k].clone())
+            k += 1u64
+        }
+        for line in new_lines {
+            let b = std.bytes.Bytes.new()
+            b.push_str(line)
+            output.push(b)
+        }
+        cursor = at + old_lines.len()
+    }
+    while cursor < lines.len() {
+        output.push(lines[cursor].clone())
+        cursor += 1u64
+    }
+    let n = 0u64
+    while n < output.len() {
+        if n > 0u64 {
+            out.push_str(ending)
+        }
+        out.push_bytes(output[n].view_of())
+        n += 1u64
+    }
+    if final_newline && output.len() > 0u64 {
+        out.push_str(ending)
+    }
+    out
+}
+
+/// Go `daemonSplitTextLines` after CRLF normalization.
+priv fn split_byte_lines(text: [u8], crlf: bool) -> Vec<std.bytes.Bytes> {
+    let lines: Vec<std.bytes.Bytes> = []
+    if text.is_empty() {
+        return lines
+    }
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text[i] == 10u8 {
+            let end = if crlf && i > start && text[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(text[start..end])
+            lines.push(b)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(text[start..])
+        lines.push(b)
+    }
+    lines
+}
+
+/// Go `daemonFindPatchHunk`.
+priv fn find_patch_hunk(lines: Vec<std.bytes.Bytes>, old_lines: Vec<str>, start: u64, end_of_file: bool) -> u64 fails { FsError } {
+    if old_lines.is_empty() {
+        return if end_of_file { lines.len() } else { start }
+    }
+    let index = start
+    while index + old_lines.len() <= lines.len() {
+        if !end_of_file || index + old_lines.len() == lines.len() {
+            let all = true
+            let k = 0u64
+            while k < old_lines.len() {
+                if !std.bytes.eq(lines[index + k].view_of(), old_lines[k]) {
+                    all = false
+                    break
+                }
+                k += 1u64
+            }
+            if all {
+                return index
+            }
+        }
+        index += 1u64
+    }
+    fail failed("hunk did not match file contents")
+}
+
+/// Go `daemonFindPatchContext`.
+priv fn find_patch_context(lines: Vec<std.bytes.Bytes>, context: str, start: u64) -> u64 fails { FsError } {
+    let index = start
+    while index < lines.len() {
+        if std.bytes.eq(lines[index].view_of(), context) {
+            return index
+        }
+        index += 1u64
+    }
+    fail failed("context ${gh_copilot_codespace.gotext.quote(context)} did not match file contents")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commit
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonCommitPatchPlanWithHooks`.
+priv fn commit_patch_plan(mut cx: Cx, mut actions: Vec<PAction>, hook: Ev -> Out) needs { std.os.Libc } fails { FsError } {
+    stage_patch_plan(cx, mut actions)?
+    let rollbacks: Vec<Rollback> = []
+    let outcome: std.Result<(), FsError> = try {
+        commit_patch_steps(mut cx, mut actions, hook, mut rollbacks)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    match outcome {
+        .Ok(_) => {
+            for rollback in rollbacks {
+                if !rollback.backup.is_empty() {
+                    remove_quiet(rollback.backup)
+                }
+            }
+            cleanup_patch_stages(actions)
+        },
+        .Err(e) => {
+            let problems = rollback_patch_plan(rollbacks)
+            cleanup_patch_stages(actions)
+            for problem in cleanup_patch_directories(actions) {
+                problems.push(problem.clone())
+            }
+            if !problems.is_empty() {
+                fail FsError { kind: e.kind, message: "${e.message} (rollback failed: ${std.text.join(problems, "\n")})" }
+            }
+            fail e
+        },
+    }
+}
+
+priv fn commit_patch_steps(mut cx: Cx, mut actions: Vec<PAction>, hook: Ev -> Out, mut rollbacks: Vec<Rollback>) needs { std.os.Libc } fails { FsError } {
+    try {
+        fire(mut cx, hook, .PatchAfterStage)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: after staging", FsError { kind, message }),
+    }
+    let v = 0u64
+    while v < actions.len() {
+        revalidate_patch_action(mut cx, actions[v])?
+        v += 1u64
+    }
+    let index = 0u64
+    while index < actions.len() {
+        check_cancel(cx)?
+        revalidate_patch_action(mut cx, actions[index])?
+        try {
+            fire(mut cx, hook, .PatchActionValidated { index })?
+        } catch {
+            FsError { kind, message } => fail wrap("apply patch: after validating action $index", FsError { kind, message }),
+        }
+        commit_patch_action(mut cx, mut actions, index, hook, mut rollbacks)?
+        try {
+            fire(mut cx, hook, .PatchAfterActionCommit { index })?
+        } catch {
+            FsError { kind, message } => fail wrap("apply patch: after action $index", FsError { kind, message }),
+        }
+        index += 1u64
+    }
+    check_cancel(cx)?
+}
+
+/// Go `daemonRevalidatePatchAction`.
+priv fn revalidate_patch_action(mut cx: Cx, action: PAction) needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    if action.kind is .Add {
+        match lstat_result(action.target_path) {
+            .Ok(_) => fail failed("apply patch: add ${action.target_display}: target appeared during patch"),
+            .Err(e) => {
+                if e.code != std.os.ENOENT {
+                    fail wrap_os("apply patch: add ${action.target_display}: revalidate target", e)
+                }
+            },
+        }
+        return
+    }
+    let current = try {
+        read_patch_file(mut cx, action.source_path, false, no_hook)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: file changed during patch: ${action.source_display}", FsError { kind, message }),
+    }
+    if !same_state(action.source_state, current.state) {
+        fail failed("apply patch: file changed during patch: ${action.source_display}")
+    }
+    if action.kind is .Update && action.target_path != action.source_path {
+        match lstat_result(action.target_path) {
+            .Ok(_) => fail failed("apply patch: move target ${action.target_display} already exists"),
+            .Err(e) => {
+                if e.code != std.os.ENOENT {
+                    fail wrap_os("apply patch: revalidate move target ${action.target_display}", e)
+                }
+            },
+        }
+    }
+}
+
+/// Runs an error-returning hook whose failure is reported later (Go `afterInstallErr`).
+priv fn hook_failure(mut cx: Cx, hook: Ev -> Out, ev: Ev) -> Option<str> {
+    match hook(ev) {
+        .Continue => .None,
+        .Cancel => {
+            cx.cancelled = true
+            .None
+        },
+        .Fail { message } => .Some(message),
+    }
+}
+
+/// Go `daemonCommitPatchAction`; a returned rollback is appended to `rollbacks` even when the
+/// action then fails.
+priv fn commit_patch_action(mut cx: Cx, mut actions: Vec<PAction>, index: u64, hook: Ev -> Out, mut rollbacks: Vec<Rollback>) needs { std.os.Libc } fails { FsError } {
+    let action = actions[index].clone()
+    match action.kind {
+        .Add => {
+            try {
+                commit_staged_file(action.target_path, action.staged)?
+            } catch {
+                FsError { kind, message } => fail wrap("apply patch: add ${action.target_display}", FsError { kind, message }),
+            }
+            actions[index].staged = ""
+            rollbacks.push(Rollback { backup: "", undo: .Added { path: action.target_path.clone(), installed: action.staged_state.clone() } })
+        },
+        .Delete => {
+            let backup = try {
+                create_patch_backup(mut cx, action)?
+            } catch {
+                FsError { kind, message } => fail wrap("apply patch: delete ${action.source_display}", FsError { kind, message }),
+            }
+            let restore = Rollback { backup: backup.clone(), undo: .RestoreDeleted { backup: backup.clone(), source: action.source_path.clone() } }
+            try {
+                remove_validated_patch_source(mut cx, action)?
+            } catch {
+                FsError { kind, message } => {
+                    remove_quiet(backup)
+                    fail wrap("apply patch: delete ${action.source_display}", FsError { kind, message })
+                },
+            }
+            rollbacks.push(restore)
+        },
+        .Update => commit_patch_update(mut cx, mut actions, index, action, hook, mut rollbacks)?,
+    }
+}
+
+priv fn commit_patch_update(mut cx: Cx, mut actions: Vec<PAction>, index: u64, action: PAction, hook: Ev -> Out, mut rollbacks: Vec<Rollback>) needs { std.os.Libc } fails { FsError } {
+    let sd = action.source_display.clone()
+    let td = action.target_display.clone()
+    let source = action.source_path.clone()
+    let target = action.target_path.clone()
+    if action.rename_only {
+        try {
+            fire(mut cx, hook, .PatchBeforeMoveOnly { source: source.clone(), target: target.clone() })?
+        } catch {
+            FsError { kind, message } => fail wrap("apply patch: before move $sd -> $td", FsError { kind, message }),
+        }
+    }
+    let backup = try {
+        create_patch_backup(mut cx, action)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: update $sd", FsError { kind, message }),
+    }
+    try {
+        fire(mut cx, hook, .PatchBeforeActionInstall { index })?
+    } catch {
+        FsError { kind, message } => {
+            remove_quiet(backup)
+            fail wrap("apply patch: before installing action $index", FsError { kind, message })
+        },
+    }
+    let revalidated: std.Result<(), FsError> = try {
+        revalidate_patch_action(mut cx, action)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    if revalidated is .Err(e) {
+        let removed: std.Result<(), OsErr> = try {
+            remove_path(backup)?
+            .Ok(())
+        } catch {
+            OsErr { code, message } => .Err(OsErr { code, message }),
+        }
+        if removed is .Err(re) {
+            fail FsError { kind: e.kind, message: "${e.message}; recovery backup preserved at $backup: cleanup failed: ${re.message}" }
+        }
+        fail e
+    }
+
+    if action.rename_only {
+        try {
+            move_patch_path_noreplace(source, target)?
+        } catch {
+            FsError { kind, message } => {
+                remove_quiet(backup)
+                fail wrap("apply patch: move $sd -> $td", FsError { kind, message })
+            },
+        }
+        let after_install = hook_failure(mut cx, hook, .PatchAfterActionInstall { index })
+        let m = patch_path_matches_state(target, action.source_state)
+        if after_install.is_some() || !m.ok {
+            let restored: std.Result<(), FsError> = try {
+                move_patch_path_noreplace(target, source)?
+                .Ok(())
+            } catch {
+                FsError { kind, message } => .Err(FsError { kind, message }),
+            }
+            match restored {
+                .Ok(_) => {
+                    if after_install is .Some(message) && m.ok {
+                        remove_quiet(backup)
+                        fail failed("apply patch: after installing action $index: $message")
+                    }
+                    fail failed("apply patch: move $sd -> $td raced with a concurrent source change (${m.err}); recovery backup preserved at $backup")
+                },
+                .Err(re) => fail failed("apply patch: move $sd -> $td raced with a concurrent source change (${m.err}); moved path and recovery backup preserved at $target and $backup: ${re.message}"),
+            }
+        }
+        rollbacks.push(Rollback {
+            backup: backup.clone(),
+            undo: .Moved { source, target, backup: backup.clone(), original: action.source_state.clone(), installed: action.source_state.clone(), rename_only: true },
+        })
+        return
+    }
+
+    if target == source {
+        let swapped = rename_exchange(action.staged, source)
+        if swapped != 0i32 {
+            remove_quiet(backup)
+            fail failed("apply patch: write $td: ${gh_copilot_codespace.gotext.errno_code(swapped)}")
+        }
+        let displaced = action.staged.clone()
+        let after_install = hook_failure(mut cx, hook, .PatchAfterActionInstall { index })
+        let m = patch_path_matches_state(displaced, action.source_state)
+        let live = patch_path_matches_state(source, action.staged_state)
+        if after_install.is_some() || !m.ok || !live.ok {
+            if live.ok && rename_exchange(displaced, source) == 0i32 {
+                if after_install is .Some(message) && m.ok {
+                    remove_quiet(backup)
+                    fail failed("apply patch: after installing action $index: $message")
+                }
+                fail failed("apply patch: file changed during atomic replacement: $sd (displaced: ${m.err}, live: ${live.err}); recovery backup preserved at $backup")
+            }
+            actions[index].staged = ""
+            fail failed("apply patch: file changed during atomic replacement: $sd (displaced: ${m.err}, live: ${live.err}); displaced path and recovery backup preserved at $displaced and $backup")
+        }
+        actions[index].staged = ""
+        rollbacks.push(Rollback { backup: backup.clone(), undo: .Updated { path: target.clone(), backup: backup.clone(), installed: action.staged_state.clone() } })
+        try {
+            remove_path(displaced)?
+        } catch {
+            OsErr { code, message } => fail failed("apply patch: write $td: remove displaced source $displaced: $message"),
+        }
+        return
+    }
+
+    try {
+        commit_staged_file(target, action.staged)?
+    } catch {
+        FsError { kind, message } => {
+            remove_quiet(backup)
+            fail wrap("apply patch: write $td", FsError { kind, message })
+        },
+    }
+    actions[index].staged = ""
+    rollbacks.push(Rollback {
+        backup: backup.clone(),
+        undo: .Moved { source: source.clone(), target: target.clone(), backup: backup.clone(), original: action.source_state.clone(), installed: action.staged_state.clone(), rename_only: false },
+    })
+    try {
+        fire(mut cx, hook, .PatchAfterActionInstall { index })?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: after installing action $index", FsError { kind, message }),
+    }
+    try {
+        remove_validated_patch_source(mut cx, action)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: remove updated source $sd", FsError { kind, message }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backups and verified removal
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonCreatePatchBackup`.
+priv fn create_patch_backup(mut cx: Cx, action: PAction) -> str needs { std.os.Libc } fails { FsError } {
+    let backup = copy_patch_backup(cx, action.source_path, action.source_state)?
+    let validated: std.Result<(), FsError> = try {
+        let current: std.Result<PRead, FsError> = try {
+            .Ok(read_patch_file(mut cx, action.source_path, false, no_hook)?)
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+        match current {
+            .Err(e) => fail wrap("file changed during patch", e),
+            .Ok(c) => {
+                if !same_state(action.source_state, c.state) {
+                    fail failed("file changed during patch")
+                }
+            },
+        }
+        let copy = try {
+            read_patch_file(mut cx, backup, false, no_hook)?
+        } catch {
+            FsError { kind, message } => fail wrap("validate recovery backup", FsError { kind, message }),
+        }
+        if !same_snapshot(action.source_state, copy.state) {
+            fail failed("recovery backup does not match source")
+        }
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    if validated is .Err(e) {
+        remove_quiet(backup)
+        fail e
+    }
+    backup
+}
+
+/// Go `daemonCopyPatchBackup`.
+priv fn copy_patch_backup(cx: Cx, path: str, expected: PState) -> str needs { std.os.Libc } fails { FsError } {
+    let before = try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    if before.kind is .Symlink || !is_regular(before) {
+        fail failed("source is not a regular file")
+    }
+    if !same_meta(expected, meta_of(before)) {
+        fail failed("file changed during patch")
+    }
+    let source = try {
+        open_path(path, std.os.O_RDONLY, 0u32)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    defer std.os.close_quiet(move source)
+    let opened = try {
+        fstat(source, path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    if !same_meta(meta_of(before), meta_of(opened)) {
+        fail failed("file changed during patch")
+    }
+    let temp = try {
+        create_temp_file(dir(path), "${base(path)}.backup")?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let NamedTemp { name, fd } = temp
+    let copied: std.Result<(), FsError> = try {
+        copy_backup_content(cx, source, path, fd, name, before, expected)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let closed: i32 = try {
+        std.os.close(move fd)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if copied is .Err(e) {
+        remove_quiet(name)
+        fail e
+    }
+    if closed != 0i32 {
+        remove_quiet(name)
+        fail from_os(os_err("close", name, closed))
+    }
+    let ts = timespec_of(expected.mtime)
+    let touched: i32 = try {
+        std.os.utimens(name, std.os.FileTimes { access: ts, modified: ts }, 0i32)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if touched != 0i32 {
+        remove_quiet(name)
+        fail from_os(os_err("chtimes", name, touched))
+    }
+    name
+}
+
+priv fn timespec_of(ns: i64) -> std.os.Timespec {
+    let billion = 1000000000i64
+    let sec = ns / billion
+    let nsec = ns % billion
+    if nsec < 0i64 {
+        sec -= 1i64
+        nsec += billion
+    }
+    std.os.Timespec { sec, nsec }
+}
+
+priv fn copy_backup_content(cx: Cx, source: std.os.Fd, path: str, backup: std.os.Fd, backup_name: str, before: std.sys.Stat, expected: PState) needs { std.os.Libc } fails { FsError } {
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(patch_chunk)
+    loop {
+        check_cancel(cx)?
+        buf.clear()
+        let n = match read_some(mut buf, source, patch_chunk) {
+            .Ok(n) => n,
+            .Err(code) => fail from_os(os_err("read", path, code)),
+        }
+        if n == 0u64 {
+            break
+        }
+        try {
+            write_fd_all(backup, buf.view_of(), backup_name)?
+        } catch {
+            OsErr { code, message } => fail from_os(OsErr { code, message }),
+        }
+        h.update(buf.view_of())
+    }
+    let after_open = try {
+        fstat(source, path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let after_path = try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let digest = finish_digest(mut h)
+    if !same_meta(meta_of(before), meta_of(after_open)) || !same_meta(meta_of(before), meta_of(after_path)) || digest != expected.digest {
+        fail failed("file changed during patch")
+    }
+    try {
+        chmod_fd(backup, expected.mode.to_u32() & 0o777u32, backup_name)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+}
+
+/// Go `daemonRemoveValidatedPatchSource`.
+priv fn remove_validated_patch_source(mut cx: Cx, action: PAction) needs { std.os.Libc } fails { FsError } {
+    let removed = reserve_patch_sibling(action.source_path, "removed")?
+    move_patch_path_noreplace(action.source_path, removed)?
+    let m = patch_path_matches_state(removed, action.source_state)
+    if !m.ok {
+        let restored: std.Result<(), FsError> = try {
+            move_patch_path_noreplace(removed, action.source_path)?
+            .Ok(())
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+        if restored is .Err(re) {
+            fail failed("file changed during patch (${m.err}); changed source preserved at $removed: ${re.message}")
+        }
+        fail failed("file changed during patch")
+    }
+    if is_cancelled(cx) {
+        let restored: std.Result<(), FsError> = try {
+            move_patch_path_noreplace(removed, action.source_path)?
+            .Ok(())
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+        if restored is .Err(re) {
+            fail FsError { kind: .Canceled, message: "$canceled_message; restore source failed, source preserved at $removed: ${re.message}" }
+        }
+        fail canceled()
+    }
+    try {
+        remove_path(removed)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+}
+
+/// Go `daemonMovePatchPathNoReplace`.
+priv fn move_patch_path_noreplace(source: str, target: str) needs { std.os.Libc } fails { FsError } {
+    let code = rename_noreplace(source, target)
+    if code == 0i32 {
+        return
+    }
+    if code == std.os.EEXIST {
+        fail failed("$target already exists")
+    }
+    fail failed(gh_copilot_codespace.gotext.errno_code(code))
+}
+
+/// Go `daemonLinkPatchPathNoReplace`.
+priv fn link_patch_path_noreplace(source: str, target: str) needs { std.os.Libc } fails { FsError } {
+    let code: i32 = try {
+        std.os.link(source, target)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if code == 0i32 {
+        return
+    }
+    if code == std.os.EEXIST {
+        fail failed("$target already exists")
+    }
+    fail from_os(link_err("link", source, target, code))
+}
+
+/// Go `daemonPatchPathMatchesState` (with a never-cancelled context).
+priv fn patch_path_matches_state(path: str, expected: PState) -> PMatch needs { std.os.Libc } {
+    let info = match lstat_result(path) {
+        .Ok(st) => st,
+        .Err(e) => return PMatch { ok: false, err: e.message },
+    }
+    if !same_meta(meta_of(info), expected) {
+        return PMatch { ok: false }
+    }
+    let cx = background_cx()
+    let got: std.Result<PRead, FsError> = try {
+        .Ok(read_patch_file(mut cx, path, false, no_hook)?)
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    match got {
+        .Err(e) => PMatch { ok: false, err: e.message },
+        .Ok(r) => PMatch { ok: same_state(r.state, expected) },
+    }
+}
+
+/// Go `daemonReservePatchSiblingPath`.
+priv fn reserve_patch_sibling(path: str, purpose: str) -> str needs { std.os.Libc } fails { FsError } {
+    let temp = try {
+        create_temp_file(dir(path), "${base(path)}.$purpose")?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let NamedTemp { name, fd } = temp
+    let closed: i32 = try {
+        std.os.close(move fd)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if closed != 0i32 {
+        remove_quiet(name)
+        fail from_os(os_err("close", name, closed))
+    }
+    try {
+        remove_path(name)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    name
+}
+
+/// Go `daemonCommitStagedFile` without overwrite.
+priv fn commit_staged_file(path: str, staged: str) needs { std.os.Libc } fails { FsError } {
+    if staged.is_empty() {
+        fail failed("missing staged file for $path")
+    }
+    move_patch_path_noreplace(staged, path)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Staging and cleanup
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonStagePatchPlan`.
+priv fn stage_patch_plan(cx: Cx, mut actions: Vec<PAction>) needs { std.os.Libc } fails { FsError } {
+    let index = 0u64
+    while index < actions.len() {
+        let staged: std.Result<(), FsError> = try {
+            stage_patch_action(cx, mut actions, index)?
+            .Ok(())
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+        if staged is .Err(e) {
+            cleanup_patch_stages(actions)
+            let _ = cleanup_patch_directories(actions)
+            fail e
+        }
+        index += 1u64
+    }
+}
+
+priv fn stage_patch_action(cx: Cx, mut actions: Vec<PAction>, index: u64) needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    let action = actions[index].clone()
+    if action.kind is .Delete {
+        return
+    }
+    let created = try {
+        ensure_patch_target_directory(action.target_path)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: stage ${action.target_display}", FsError { kind, message }),
+    }
+    for d in created {
+        actions[index].created_dirs.push(d.clone())
+    }
+    if action.rename_only {
+        return
+    }
+    let staged = try {
+        stage_file(action.target_path, action.content.view_of(), action.mode, cx)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: stage ${action.target_display}", FsError { kind, message }),
+    }
+    actions[index].staged = staged.clone()
+    let inner = Cx { cancelled: cx.cancelled, background: cx.background }
+    let read = try {
+        read_patch_file(mut inner, staged, false, no_hook)?
+    } catch {
+        FsError { kind, message } => fail wrap("apply patch: stage ${action.target_display}: inspect staged file", FsError { kind, message }),
+    }
+    actions[index].staged_state = read.state
+}
+
+priv fn cleanup_patch_stages(actions: Vec<PAction>) needs { std.os.Libc } {
+    for action in actions {
+        if !action.staged.is_empty() {
+            remove_quiet(action.staged)
+        }
+    }
+}
+
+/// Go `daemonCleanupPatchDirectories`: the failures that are not "does not exist".
+priv fn cleanup_patch_directories(actions: Vec<PAction>) -> Vec<str> needs { std.os.Libc } {
+    let problems: Vec<str> = []
+    let a = actions.len()
+    while a > 0u64 {
+        a -= 1u64
+        let dirs = actions[a].created_dirs.clone()
+        let d = dirs.len()
+        while d > 0u64 {
+            d -= 1u64
+            let removed: std.Result<(), OsErr> = try {
+                remove_path(dirs[d])?
+                .Ok(())
+            } catch {
+                OsErr { code, message } => .Err(OsErr { code, message }),
+            }
+            if removed is .Err(e) && e.code != std.os.ENOENT {
+                problems.push(e.message)
+            }
+        }
+    }
+    problems
+}
+
+/// Go `daemonEnsurePatchTargetDirectory`: creates missing parents, returning the ones made.
+priv fn ensure_patch_target_directory(target: str) -> Vec<str> needs { std.os.Libc } fails { FsError } {
+    let directory = dir(target)
+    let missing: Vec<str> = []
+    let current = if directory.is_empty() { "." } else { directory }
+    loop {
+        let got: std.Result<std.sys.Stat, OsErr> = try {
+            .Ok(stat(current)?)
+        } catch {
+            OsErr { code, message } => .Err(OsErr { code, message }),
+        }
+        match got {
+            .Ok(st) => {
+                if !(st.kind is .Dir) {
+                    fail failed("$current is not a directory")
+                }
+                break
+            },
+            .Err(e) => {
+                if e.code != std.os.ENOENT {
+                    fail from_os(e)
+                }
+                missing.push(current.clone())
+                let parent = dir(current)
+                if parent == current {
+                    fail from_os(e)
+                }
+                current = parent
+            },
+        }
+    }
+    let created: Vec<str> = []
+    let i = missing.len()
+    while i > 0u64 {
+        i -= 1u64
+        let made: std.Result<(), OsErr> = try {
+            mkdir_one(missing[i], 0o755u32)?
+            .Ok(())
+        } catch {
+            OsErr { code, message } => .Err(OsErr { code, message }),
+        }
+        if made is .Err(e) {
+            if e.code == std.os.EEXIST {
+                let is_dir: bool = try {
+                    stat(missing[i])?.kind is .Dir
+                } catch {
+                    OsErr { .. } => false,
+                }
+                if is_dir {
+                    continue
+                }
+            }
+            let c = created.len()
+            while c > 0u64 {
+                c -= 1u64
+                remove_quiet(created[c])
+            }
+            fail from_os(e)
+        }
+        created.push(missing[i].clone())
+    }
+    created
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rollback
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonRollbackPatchPlan`: undo in reverse order, collecting failures.
+priv fn rollback_patch_plan(rollbacks: Vec<Rollback>) -> Vec<str> needs { std.os.Libc } {
+    let problems: Vec<str> = []
+    let i = rollbacks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let result: std.Result<(), FsError> = try {
+            undo_rollback(rollbacks[i].undo)?
+            .Ok(())
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+        if result is .Err(e) {
+            problems.push(e.message)
+        }
+    }
+    problems
+}
+
+priv fn undo_rollback(undo: Undo) needs { std.os.Libc } fails { FsError } {
+    match undo {
+        .Added { path, installed } => rollback_added_path(path, installed)?,
+        .RestoreDeleted { backup, source } => {
+            try {
+                restore_patch_backup_noreplace(backup, source)?
+            } catch {
+                FsError { kind, message } => fail failed("rollback delete $source: $message; original backup preserved at $backup"),
+            }
+        },
+        .Moved { source, target, backup, original, installed, rename_only } => rollback_moved_path(source, target, backup, original, installed, rename_only)?,
+        .Updated { path, backup, installed } => rollback_updated_path(path, backup, installed)?,
+    }
+}
+
+/// Go `daemonRestorePatchBackupNoReplace`.
+priv fn restore_patch_backup_noreplace(backup: str, target: str) needs { std.os.Libc } fails { FsError } {
+    try {
+        move_patch_path_noreplace(backup, target)?
+    } catch {
+        FsError { kind, message } => fail wrap("restore backup", FsError { kind, message }),
+    }
+}
+
+/// Go `daemonRollbackAddedPath`.
+priv fn rollback_added_path(path: str, installed: PState) needs { std.os.Libc } fails { FsError } {
+    match lstat_result(path) {
+        .Err(e) => {
+            if e.code == std.os.ENOENT {
+                return
+            }
+            fail wrap_os("rollback add $path: inspect path", e)
+        },
+        .Ok(_) => {},
+    }
+    let m = patch_path_matches_state(path, installed)
+    if m.ok {
+        try {
+            remove_path(path)?
+        } catch {
+            OsErr { code, message } => fail failed("rollback add $path: remove patch-installed content: $message"),
+        }
+        return
+    }
+    fail failed("rollback conflict at $path: path no longer matches patch-installed content (${m.err}); concurrent replacement preserved at $path")
+}
+
+/// Go `daemonRollbackUpdatedPath`.
+priv fn rollback_updated_path(path: str, backup: str, installed: PState) needs { std.os.Libc } fails { FsError } {
+    match lstat_result(path) {
+        .Err(e) => {
+            if e.code == std.os.ENOENT {
+                try {
+                    restore_patch_backup_noreplace(backup, path)?
+                } catch {
+                    FsError { kind, message } => fail failed("rollback update $path: $message; original backup preserved at $backup"),
+                }
+                return
+            }
+            fail failed("rollback update $path: inspect installed path: ${e.message}; original backup preserved at $backup")
+        },
+        .Ok(_) => {},
+    }
+    let cx = background_cx()
+    let original = try {
+        read_patch_file(mut cx, backup, false, no_hook)?
+    } catch {
+        FsError { kind, message } => fail failed("rollback update $path: inspect original backup: $message; original backup preserved at $backup"),
+    }
+    let m = patch_path_matches_state(path, installed)
+    if !m.ok {
+        fail failed("rollback conflict at $path: installed content changed (${m.err}); concurrent replacement preserved at $path and original backup preserved at $backup")
+    }
+    let swapped = rename_exchange(backup, path)
+    if swapped != 0i32 {
+        fail failed("rollback update $path: atomically restore original: ${gh_copilot_codespace.gotext.errno_code(swapped)}; original backup preserved at $backup")
+    }
+    let back = patch_path_matches_state(backup, installed)
+    if back.ok {
+        try {
+            remove_path(backup)?
+        } catch {
+            OsErr { code, message } => fail failed("rollback update $path: remove patch-installed recovery path $backup: $message"),
+        }
+        return
+    }
+    let restored = patch_path_matches_state(path, original.state)
+    if restored.ok && rename_exchange(backup, path) == 0i32 {
+        fail failed("rollback conflict at $path: installed content changed (${back.err}); concurrent replacement preserved at $path and original backup preserved at $backup")
+    }
+    fail failed("rollback conflict at $path: installed content changed (${back.err}); original restore state changed (${restored.err}); paths preserved at $path and $backup")
+}
+
+/// Go `daemonRollbackMovedPath`.
+priv fn rollback_moved_path(source: str, target: str, backup: str, original: PState, installed: PState, rename_only: bool) needs { std.os.Libc } fails { FsError } {
+    let failures: Vec<str> = []
+    let source_info = lstat_result(source)
+    let source_missing = source_info is .Err(e) && e.code == std.os.ENOENT
+    let target_match = patch_path_matches_state(target, installed)
+    if rename_only && source_missing && target_match.ok {
+        let moved: bool = try {
+            move_patch_path_noreplace(target, source)?
+            true
+        } catch {
+            FsError { .. } => false,
+        }
+        if moved {
+            try {
+                remove_path(backup)?
+            } catch {
+                OsErr { code, message } => fail failed("rollback move $source -> $target: restored source but could not remove recovery backup $backup: $message"),
+            }
+            return
+        }
+    }
+
+    match source_info {
+        .Err(e) => {
+            if e.code == std.os.ENOENT {
+                let linked: std.Result<(), FsError> = try {
+                    link_patch_path_noreplace(backup, source)?
+                    .Ok(())
+                } catch {
+                    FsError { kind, message } => .Err(FsError { kind, message }),
+                }
+                if linked is .Err(le) {
+                    failures.push("restore source without replacement: ${le.message}")
+                }
+            } else {
+                failures.push("inspect source: ${e.message}")
+            }
+        },
+        .Ok(_) => {
+            let m = patch_path_matches_state(source, original)
+            if !m.ok {
+                failures.push("concurrent source replacement preserved at $source (${m.err})")
+            }
+        },
+    }
+
+    match lstat_result(target) {
+        .Err(e) => {
+            if e.code != std.os.ENOENT {
+                failures.push("inspect target: ${e.message}")
+            }
+        },
+        .Ok(_) => {
+            if target_match.ok {
+                let removed: std.Result<(), OsErr> = try {
+                    remove_path(target)?
+                    .Ok(())
+                } catch {
+                    OsErr { code, message } => .Err(OsErr { code, message }),
+                }
+                if removed is .Err(re) {
+                    failures.push("remove patch-installed target: ${re.message}")
+                }
+            } else {
+                failures.push("concurrent target replacement preserved at $target (${target_match.err})")
+            }
+        },
+    }
+
+    if failures.is_empty() {
+        try {
+            remove_path(backup)?
+        } catch {
+            OsErr { code, message } => fail failed("rollback move $source -> $target: remove recovery backup $backup: $message"),
+        }
+        return
+    }
+    fail failed("rollback move $source -> $target conflicted: ${std.text.join(failures, "; ")}; original backup preserved at $backup")
+}

@@ -1,0 +1,523 @@
+namespace gh_copilot_codespace.daemon
+
+// Retained process sessions (`daemon_process_sessions_test.go`). Each test runs the dispatcher
+// so monitor and stop jobs execute on its worker pool, then ends it like end of input does.
+
+/// Stale-cgroup operations that record what cleanup does: pid 4242's daemon is gone, 4343's is
+/// alive, and any other owner check is reported as unexpected.
+pub layer StaleCgroupOps.Recording(calls: std.sync.Channel<str>): StaleCgroupOps needs { std.sys.Fs } {
+    fn owner_alive(pid: i64) -> bool fails { DaemonError } {
+        if pid == 4242 {
+            return false
+        }
+        if pid != 4343 {
+            let _ = calls.send("unexpected owner check $pid")
+        }
+        true
+    }
+    fn kill(cgroup: str) fails { DaemonError } {
+        let _ = calls.send("kill ${base_name(cgroup)}")
+    }
+    fn remove(cgroup: str) fails { DaemonError } {
+        let _ = calls.send("remove ${base_name(cgroup)}")
+        remove_path(cgroup)?
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+priv fn remove_path(path: str) needs { std.sys.Fs } fails { DaemonError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("remove $path"),
+    }
+}
+
+priv fn new_test_state() -> std.sync.Shared<std.sync.Mutex<DaemonState>> needs { std.sys.Env, std.sys.Clock } {
+    std.sync.Shared.new_mutex(DaemonState.new(test_config(""), false))
+}
+
+/// Starts a process session; returns the error message, or `""` on success.
+priv fn start_text(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, session_id: str, command: str, cwd: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, DaemonIo } {
+    try {
+        start_process_session(state, ctl, Ctx.background(), session_id, command, cwd)?
+        ""
+    } catch {
+        e => e.message(),
+    }
+}
+
+/// Waits for a process session; an error comes back as `error: <message>` output.
+priv fn wait_state(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, timeout_ns: u64) -> SessionState needs { std.sys.Clock, std.tasks.Tasks } {
+    try {
+        wait_process_session(state, Ctx.background(), session_id, timeout_ns)?
+    } catch {
+        e => SessionState { output: "error: ${e.message()}", completed: false },
+    }
+}
+
+priv fn stop_text(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, session_id: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        stop_process_session(state, ctl, Ctx.background(), session_id)?
+        ""
+    } catch {
+        e => e.message(),
+    }
+}
+
+/// Polls `path` for up to a second; returns its trimmed content or `""`.
+priv fn await_file(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + second_ns
+    loop {
+        let text = std.text.trim(std.sys.Fs.read_text(path) ?? "")
+        if !text.is_empty() || std.sys.Clock.now() >= deadline {
+            return text
+        }
+        nap(10 * ms_ns)
+    }
+}
+
+/// Polls for up to two seconds until `pid` no longer exists.
+priv fn await_exit(pid: str) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 2 * second_ns
+    while std.sys.Clock.now() < deadline {
+        if !process_alive(pid) {
+            return true
+        }
+        nap(10 * ms_ns)
+    }
+    !process_alive(pid)
+}
+
+test "process environment prepends mise paths" {
+    let got = process_environment(["HOME=/home/codespace", "PATH=/usr/local/bin:/usr/bin", "OTHER=value"])
+    assert got.contains("PATH=/home/codespace/.local/bin:/home/codespace/.local/share/mise/shims:/usr/local/bin:/usr/bin")
+    assert got.contains("OTHER=value")
+    assert process_environment(["PATH=/usr/bin"]) == ["PATH=/usr/bin"]
+    assert process_environment(["HOME=/h"]) == ["HOME=/h", "PATH=/h/.local/bin:/h/.local/share/mise/shims:"]
+}
+
+test "process output keeps the bounded tail" {
+    let data = Vec.new<u8>()
+    append_bounded(mut data, std.bytes.of_str("ab").view_of())
+    assert data.len() == 2
+    let big = Vec.new<u8>()
+    let i: u64 = 0
+    while i < process_output_limit {
+        big.push('x')
+        i += 1
+    }
+    append_bounded(mut data, big.view_of())
+    assert data.len() == process_output_limit
+    assert data[0] == 'x'
+    let lines = Vec.new<str>()
+    let n: u64 = 0
+    while n < 150 {
+        lines.push("line $n")
+        n += 1
+    }
+    let tail = output_tail(std.bytes.of_str("${std.text.join(lines, "\n")}\n \n"))
+    assert std.text.starts_with(tail, "line 51\n")
+    assert std.text.ends_with(tail, "line 149")
+    assert output_tail(std.bytes.of_str("done\n\n")) == "done"
+}
+
+test "session id reservation rejects a cross-backend duplicate" {
+    let config = DaemonConfig { secrets_path: "", cgroup_root: "", pid: 1, started_at: "", env: ProcessEnv.empty() }
+    let st = DaemonState.new(config, false)
+    st.reserve_session_id("cross-backend-reservation", "process")?
+    let second = try {
+        st.reserve_session_id("cross-backend-reservation", "tmux")?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    assert second == "session \"cross-backend-reservation\" already exists with backend process"
+    let empty = try {
+        st.reserve_session_id("", "tmux")?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    assert empty == "session id is required"
+    st.release_session_id("cross-backend-reservation")
+    st.reserve_session_id("cross-backend-reservation", "tmux")?
+}
+
+test "stale cgroup cleanup kills only cgroups of dead owners" {
+    let calls = std.sync.Channel.new<str>(0)
+    defer calls.release()
+    provide { std.sys.Host, StaleCgroupOps.Recording(calls) } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        for name in ["4242-0123456789abcdef", "4343-fedcba9876543210", ".probe-4242", "not-a-session"] {
+            std.sys.Fs.create_dir_mode(root.join(name)?, 0o755)?
+        }
+        std.sys.write_text(root.join("4444-0123456789abcdef")?, "a file, not a cgroup")?
+        cleanup_stale_process_cgroups(root.path())?
+        calls.close()
+        let seen = Vec.new<str>()
+        loop {
+            let call = try {
+                Option.Some(calls.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => Option.None<str>,
+            }
+            let .Some(c) = call else { break }
+            seen.push(c)
+        }
+        assert seen == ["kill 4242-0123456789abcdef", "remove 4242-0123456789abcdef"]
+        assert std.sys.Fs.stat(root.join("4343-fedcba9876543210")?)?.kind is .Dir
+        assert !std.sys.Fs.exists(root.join("4242-0123456789abcdef")?)?
+        cleanup_stale_process_cgroups(root.join("missing")?)?
+    }
+}
+
+test "stale cgroup owner parsing and proc stat state" {
+    assert cgroup_owner_pid("4242-0123456789abcdef") == .Some(4242)
+    assert cgroup_owner_pid("4242-0123456789ABCDEF") == .Some(4242)
+    assert cgroup_owner_pid(".probe-4242") == .None
+    assert cgroup_owner_pid("not-a-session") == .None
+    assert cgroup_owner_pid("0-0123456789abcdef") == .None
+    assert cgroup_owner_pid("4242-0123456789abcdeg") == .None
+    assert owner_alive_from_stat("42 (sleep) S 1 42")?
+    assert owner_alive_from_stat("42 (a) b) R 1")?
+    assert !owner_alive_from_stat("42 (sh) Z 1 42")?
+    assert !owner_alive_from_stat("42 (sh) X")?
+    let malformed = try {
+        owner_alive_from_stat("garbage")?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    assert malformed == "malformed /proc stat"
+}
+
+test "process session completes without tmux" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-quick", "printf process-done", dir.path()) == ""
+            let done = wait_state(state, "process-quick", second_ns)
+            assert done.completed
+            assert done.output == "process-done\n[session exited]"
+            assert std.text.contains(list_process_sessions(state), "copilot-process-quick ")
+            assert stop_text(state, ctl, "process-quick") == ""
+            assert !has_process_session(state, "process-quick")
+            assert wait_state(state, "process-quick", 0).output == "error: session \"process-quick\" does not exist"
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "process session survives the initial wait" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-slow", "printf started; sleep 0.2; printf finished", dir.path()) == ""
+            let first = wait_state(state, "process-slow", 25 * ms_ns)
+            assert !first.completed
+            assert !std.text.starts_with(first.output, "error:")
+            let second = wait_state(state, "process-slow", second_ns)
+            assert second.completed
+            assert std.text.contains(second.output, "started")
+            assert std.text.contains(second.output, "finished")
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+            assert !has_process_session(state, "process-slow")
+        }
+    }
+}
+
+test "process session rejects a duplicate without rerunning" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let runs = dir.join("runs")?
+        let command = "printf x >> ${std.os.shell_quote(runs)}; sleep 0.2"
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-duplicate", command, dir.path()) == ""
+            assert start_text(state, ctl, "process-duplicate", command, dir.path()) == "session \"process-duplicate\" already exists with backend process"
+            assert wait_state(state, "process-duplicate", second_ns).completed
+            assert (std.sys.Fs.read_text(runs) ?? "") == "x"
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "process session rejects input and reports exit codes" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-input", "sleep 30", dir.path()) == ""
+            let rejected = try {
+                write_process_session(state, Ctx.background(), "process-input")?
+                ""
+            } catch {
+                e => e.message(),
+            }
+            assert rejected == "session \"process-input\" is non-interactive; use remote_bash mode=async for stdin or PTY support"
+            assert start_text(state, ctl, "process-exit-code", "printf failed; exit 7", dir.path()) == ""
+            let failed_run = wait_state(state, "process-exit-code", second_ns)
+            assert failed_run.completed
+            assert failed_run.output == "failed\n[session exited]\n[exit code: 7]"
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+            assert !has_process_session(state, "process-input")
+        }
+    }
+}
+
+test "process session treats the wait delay as a successful shell exit" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-wait-delay", "sleep 30 & printf background-started", dir.path()) == ""
+            let done = wait_state(state, "process-wait-delay", second_ns)
+            assert done.completed
+            assert done.output == "background-started\n[session exited]"
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "process session stop kills the process tree" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_path = dir.join("child.pid")?
+        let command = "sleep 30 & child=$$!; printf %s \"$$child\" > ${std.os.shell_quote(pid_path)}; wait"
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-stop-tree", command, dir.path()) == ""
+            let child = await_file(pid_path)
+            assert !child.is_empty()
+            assert process_alive(child)
+            assert stop_text(state, ctl, "process-stop-tree") == ""
+            assert await_exit(child)
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "process session stop kills a setsid descendant" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        if look_path("setsid", std.sys.Env.var("PATH") ?? "", "") is .None {
+            // setsid is not installed (macOS): nothing to verify.
+            return
+        }
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_path = dir.join("child.pid")?
+        let command = "setsid sh -c 'sleep 30' & child=$$!; printf %s \"$$child\" > ${std.os.shell_quote(pid_path)}; wait"
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-stop-setsid", command, dir.path()) == ""
+            let child = await_file(pid_path)
+            assert !child.is_empty()
+            assert stop_text(state, ctl, "process-stop-setsid") == ""
+            assert await_exit(child)
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "forced process session stop skips the grace period" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-force-stop", "trap '' TERM; sleep 30", dir.path()) == ""
+            force_stop_process_session(state, "process-force-stop")
+            let started = std.sys.Clock.now()
+            assert stop_text(state, ctl, "process-force-stop") == ""
+            assert std.sys.Clock.now() - started <= second_ns
+            assert stop_text(state, ctl, "process-force-stop") == "session \"process-force-stop\" does not exist"
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+        }
+    }
+}
+
+test "end of input stops every process session" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_path = dir.join("child.pid")?
+        let command = "sleep 30 & child=$$!; printf %s \"$$child\" > ${std.os.shell_quote(pid_path)}; wait"
+        let state = new_test_state()
+        defer state.release_mutex()
+        let ctl = std.sync.Channel.new<Ctl>(0)
+        defer ctl.release()
+        let out = std.sync.Channel.new<OutLine>(0)
+        defer out.release()
+        scope {
+            let dispatcher = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                run_dispatcher(s, ctl, out)
+            }
+            assert start_text(state, ctl, "process-shutdown", command, dir.path()) == ""
+            let child = await_file(pid_path)
+            assert !child.is_empty()
+            let started = std.sys.Clock.now()
+            let _ = ctl.send(Ctl.Eof)
+            assert dispatcher.join_ok().is_none()
+            assert std.sys.Clock.now() - started < 3 * second_ns
+            assert !has_process_session(state, "process-shutdown")
+            assert await_exit(child)
+        }
+    }
+}

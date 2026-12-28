@@ -1,0 +1,219 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of the per-Codespace connection in cmd/gh-copilot-codespace/main.go:
+// `connectSelectedCodespace`, `startCodespace`, `detectWorkdir`, `chooseWorkdir`,
+// `selectWorkdir`, `repoBaseName` and `detectRemoteBranch`.
+
+/// Creates the SSH client for a selected Codespace; tests hand out scripted clients.
+pub service ClientFactory {
+    fn new_client(name: str) -> gh_copilot_codespace.ssh.Client;
+}
+
+pub layer ClientFactory.Live: ClientFactory {
+    fn new_client(name: str) -> gh_copilot_codespace.ssh.Client {
+        gh_copilot_codespace.ssh.Client.new(name)
+    }
+}
+
+/// Go `startCodespace`: waits for a stopped Codespace to accept SSH (up to ~63 s).
+pub fn start_codespace(name: str) needs { gh_copilot_codespace.gh.Gh, std.sys.Clock, std.sys.Stdio } fails { LauncherError } {
+    out("Starting codespace (this may take a moment)...\n")
+    std.time.sleep(std.time.seconds(3))
+    let attempt: u64 = 0
+    while attempt < 30 {
+        let probe = try gh_copilot_codespace.gh.Gh.run(["codespace", "ssh", "-c", name.clone(), "--", "echo ready"])
+        if probe is .Ok(_) {
+            out("Codespace is ready!\n")
+            return
+        }
+        std.time.sleep(std.time.seconds(2))
+        attempt += 1
+    }
+    fail LauncherError { message: "timed out waiting for codespace SSH" }
+}
+
+/// Go `repoBaseName`: the part after the last `/`.
+pub fn repo_base_name(repository: str) -> str {
+    let i = repository.len()
+    while i > 0 {
+        if repository.byte(i - 1) == 47u8 {
+            return repository[i..].clone()
+        }
+        i -= 1
+    }
+    repository.clone()
+}
+
+/// Go `filepath.Base` for the absolute directory names `ls -d` prints.
+priv fn path_base(path: str) -> str {
+    let trimmed = trim_right_chars(path, "/")
+    if trimmed.is_empty() {
+        return if path.is_empty() { "." } else { "/" }
+    }
+    repo_base_name(trimmed)
+}
+
+/// Go `chooseWorkdir`: the only directory, or the one named after the repository; "" means the
+/// user must choose.
+pub fn choose_workdir(dirs: Vec<str>, repo_name: str) -> str {
+    if dirs.len() == 1 {
+        return dirs[0].clone()
+    }
+    if repo_name.is_empty() {
+        return ""
+    }
+    for d in dirs {
+        if path_base(d) == repo_name {
+            return d.clone()
+        }
+    }
+    ""
+}
+
+/// Go `selectWorkdir`: `gum filter`, else a numbered prompt.
+pub fn select_workdir(dirs: Vec<str>) -> str needs { Gum, std.sys.Stdio } fails { LauncherError } {
+    if dirs.is_empty() {
+        return "/workspaces"
+    }
+    if Gum.run(["filter", "--placeholder", "Choose workspace directory..."], std.text.join(dirs, "\n")) is .Selected { stdout } {
+        let choice = stdout.trim()
+        if !choice.is_empty() {
+            return choice
+        }
+    }
+    out("Multiple workspace directories found:\n")
+    let i: u64 = 0
+    while i < dirs.len() {
+        out("  ${pad2(i + 1)}) ${dirs[i]}\n")
+        i += 1
+    }
+    out("\nSelect [1-${dirs.len()}]: ")
+    let input = read_line()?
+    let .Some(n) = atoi(input.trim()) else {
+        fail LauncherError { message: "invalid selection" }
+    }
+    if n < 1 || n > dirs.len().to_i64() {
+        fail LauncherError { message: "invalid selection" }
+    }
+    dirs[(n - 1).to_u64()].clone()
+}
+
+/// Go `detectWorkdir`: the repository's directory under `/workspaces`, else `/workspaces`.
+pub fn detect_workdir(client: view gh_copilot_codespace.ssh.Client, repository: str) -> str needs { std.sys.Process, Gum, std.sys.Stdio } {
+    let result = try client.exec("ls -d /workspaces/*/ 2>/dev/null")
+    let .Ok(output) = result else {
+        return "/workspaces"
+    }
+    if output.exit_code != 0 {
+        return "/workspaces"
+    }
+    let raw = output.stdout.trim()
+    if raw.is_empty() {
+        return "/workspaces"
+    }
+    let dirs: Vec<str> = []
+    for line in raw.split("\n") {
+        let d = trim_right_chars(line.trim(), "/")
+        if !d.is_empty() {
+            dirs.push(d)
+        }
+    }
+    if dirs.is_empty() {
+        return "/workspaces"
+    }
+    let chosen = choose_workdir(dirs, repo_base_name(repository))
+    if !chosen.is_empty() {
+        return chosen
+    }
+    let picked = try select_workdir(dirs)
+    match move picked {
+        .Ok(dir) => if dir.is_empty() { "/workspaces" } else { dir },
+        .Err(_) => "/workspaces",
+    }
+}
+
+/// Go `detectRemoteBranch`: the checked-out branch, or "" when unknown.
+pub fn detect_remote_branch(client: view gh_copilot_codespace.ssh.Client, workdir: str) -> str needs { std.sys.Process } {
+    let command = "git -C ${std.os.shell_quote(workdir)} rev-parse --abbrev-ref HEAD 2>/dev/null"
+    let result = try exec_ssh(client, command)
+    match move result {
+        .Ok(stdout) => stdout.trim(),
+        .Err(_) => "",
+    }
+}
+
+/// Go `connectSelectedCodespace`: starts, multiplexes, deploys the helper, detects the workdir
+/// and branch, registers the Codespace and runs provisioners. Returns a handle on the SSH client
+/// (for IDE forwarding); the registry owns the connection itself.
+pub fn connect_selected_codespace(reg: view gh_copilot_codespace.registry.Registry, selected: Codespace, provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>) -> gh_copilot_codespace.ssh.Client needs { ClientFactory, gh_copilot_codespace.gh.Gh, Gum, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { LauncherError } {
+    out("Selected: ${selected.display_name} (${selected.repository})\n")
+    let trace = gh_copilot_codespace.connecttiming.Session.from_env("launcher connection ${selected.name}")
+    defer trace.finish()
+
+    if selected.state != "Available" {
+        let start = trace.begin()
+        let started = try start_codespace(selected.name)
+        if started is .Err(e) {
+            trace.failed("start codespace", start, e.message)
+            fail e
+        }
+        trace.completed("start codespace", start)
+    }
+
+    let client = ClientFactory.new_client(selected.name)
+    let start = trace.begin()
+    let multiplexed = try client.setup_multiplexing()
+    match move multiplexed {
+        .Ok(_) => trace.completed(gh_copilot_codespace.connecttiming.stage_ssh_multiplexing, start),
+        .Err(e) => {
+            err_out("Warning: SSH multiplexing failed for ${selected.name}: ${e.message}\n")
+            trace.failed(gh_copilot_codespace.connecttiming.stage_ssh_multiplexing, start, e.message)
+        },
+    }
+
+    let start = trace.begin()
+    let deployed = try client.deploy_helper()
+    let helper_path = match move deployed {
+        .Ok(path) => {
+            trace.completed(gh_copilot_codespace.connecttiming.stage_helper_deployment, start)
+            path
+        },
+        .Err(e) => {
+            err_out("Warning: could not deploy exec agent for ${selected.name}: ${e.message}\n")
+            trace.failed(gh_copilot_codespace.connecttiming.stage_helper_deployment, start, e.message)
+            ""
+        },
+    }
+
+    let start = trace.begin()
+    let workdir = detect_workdir(client, selected.repository)
+    trace.completed(gh_copilot_codespace.connecttiming.stage_workdir_detection, start)
+    out("  Workspace: $workdir\n")
+
+    let start = trace.begin()
+    let branch = detect_remote_branch(client, workdir)
+    trace.completed(gh_copilot_codespace.connecttiming.stage_branch_detection, start)
+
+    let alias = gh_copilot_codespace.registry.default_alias(selected.repository, reg.aliases())
+    client.set_workdir(workdir)
+    let info = gh_copilot_codespace.registry.CodespaceInfo {
+        alias,
+        name: selected.name.clone(),
+        repository: selected.repository.clone(),
+        branch,
+        workdir: workdir.clone(),
+        helper_path,
+    }
+    let managed = gh_copilot_codespace.registry.ManagedCodespace.live(info, gh_copilot_codespace.transport.Conn.direct(client.share()))
+    let registered = try reg.register(move managed)
+    if registered is .Err(e) {
+        client.release()
+        fail LauncherError { message: "registering selected codespace ${gh_copilot_codespace.gotext.quote(selected.name)}: ${e.message}" }
+    }
+    if !provisioners.is_empty() {
+        let start = trace.begin()
+        run_provisioners(provisioners, client, selected.name, selected.repository, workdir, false)
+        trace.completed(gh_copilot_codespace.connecttiming.stage_provisioning, start)
+    }
+    client
+}

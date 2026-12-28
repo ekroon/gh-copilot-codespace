@@ -1,0 +1,508 @@
+namespace gh_copilot_codespace.daemon
+
+// tmux-backed terminal sessions (`daemon.go` 640-1180).
+
+/// `daemonNewTmuxChannel`: `copilot-<kind>-<16 hex digits>`.
+pub fn new_tmux_channel(kind: str) -> str needs { std.sys.Random } fails { DaemonError } {
+    let nonce = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        std.os.Errno { code } => fail failed("generate tmux $kind channel: ${gh_copilot_codespace.gotext.errno(std.os.Errno { code }.message())}"),
+    }
+    "copilot-$kind-${std.enc.hex_str(nonce)}"
+}
+
+
+/// The tmux session and wait-for channels that `supervisor_command` coordinates.
+pub struct SupervisorChannels {
+    pub session_name: str
+    pub start_channel: str
+    pub completion_channel: str
+}
+
+/// `daemonSessionSupervisorCommand`: waits for the start channel, runs the command, records its
+/// exit status as a session option and signals the completion channel.
+pub fn supervisor_command(channels: SupervisorChannels, command: str) -> str {
+    let script = "${gh_copilot_codespace.tmux.mise_path} && tmux wait-for ${std.os.shell_quote(channels.start_channel)} && bash -c ${std.os.shell_quote(command)}; copilot_exit_code=$$?; tmux set-option -t ${std.os.shell_quote(channels.session_name)} $exit_status_option \"$$copilot_exit_code\"; tmux wait-for -S ${std.os.shell_quote(channels.completion_channel)}; exit $$copilot_exit_code"
+    "bash -c ${std.os.shell_quote(script)}"
+}
+
+pub fn update_environment_command(keys: Vec<str>) -> str {
+    "tmux set-option -g update-environment ${std.os.shell_quote(std.text.join(keys, " "))}"
+}
+
+/// `daemonMergeTmuxEnvironmentKeys`: the sorted union.
+pub fn merge_environment_keys(existing: str, required: Vec<str>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for key in std.text.split_whitespace(existing) {
+        keys.push(key.clone())
+    }
+    for key in required {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+/// `daemonExecTmux`.
+pub fn exec_tmux(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, tmux_cmd: str) -> ProcessOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    run_process(state, ctx, "", ["bash", "-c", "${gh_copilot_codespace.tmux.mise_path} && $tmux_cmd"])?
+}
+
+/// `exec_tmux` for probes whose failure to run counts as a failed command.
+pub fn probe_tmux(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, tmux_cmd: str) -> ProcessOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    exec_tmux(state, ctx, tmux_cmd) ?? ProcessOutput.unavailable()
+}
+
+/// `daemonConfigureRunningTmuxEnvironment`: whether a tmux server is running.
+pub fn configure_running_tmux_environment(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, keys: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let current = try {
+        exec_tmux(state, ctx, "tmux show-options -gqv update-environment")?
+    } catch {
+        e => fail wrap("inspect tmux environment updates", e),
+    }
+    if current.exit_code != 0 {
+        return false
+    }
+    let merged = merge_environment_keys(current.stdout, keys)
+    let configured = try {
+        exec_tmux(state, ctx, update_environment_command(merged))?
+    } catch {
+        e => fail wrap("configure tmux environment updates", e),
+    }
+    if configured.exit_code != 0 {
+        fail format_command_failure("configure tmux environment updates", configured.exit_code, configured.stderr)
+    }
+    true
+}
+
+/// `daemonLogDiagnostic`.
+pub fn log_diagnostic(label: str, text: str) needs { DaemonIo } {
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() {
+        return
+    }
+    DaemonIo.log("codespace-mcp: $label: $trimmed")
+}
+
+/// `daemonEnsureTmux`: installs tmux through mise when it is missing.
+pub fn ensure_tmux(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, DaemonIo } fails { DaemonError } {
+    if probe_tmux(state, ctx, "command -v tmux").exit_code == 0 {
+        return
+    }
+    DaemonIo.log("codespace-mcp: tmux not found, installing via mise...")
+    let installed = try {
+        run_process(state, ctx, "", ["bash", "-c", gh_copilot_codespace.tmux.install_command()])?
+    } catch {
+        e => fail wrap("installing tmux", e),
+    }
+    if installed.exit_code != 0 {
+        log_diagnostic("tmux install via mise failed", installed.stderr)
+        fail failed("failed to install tmux via mise (exit ${installed.exit_code}); verify that the codespace can run `mise use -g tmux`")
+    }
+    let verified = try {
+        exec_tmux(state, ctx, gh_copilot_codespace.tmux.verify_command)?
+    } catch {
+        e => fail wrap("verifying tmux installation", e),
+    }
+    if verified.exit_code != 0 {
+        log_diagnostic("tmux verification after mise install failed", verified.stderr)
+        fail failed("tmux installation completed but tmux is still unavailable; ${gh_copilot_codespace.tmux.summarize_verification_failure(verified.stderr)}")
+    }
+}
+
+/// Acquires `daemonTmuxStartMu`.
+priv fn lock_tmux_start(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs { std.tasks.Tasks } {
+    loop {
+        let acquired = state.with_mutex { st =>
+            if st.tmux_start_busy {
+                false
+            } else {
+                st.tmux_start_busy = true
+                true
+            }
+        }
+        if acquired {
+            return
+        }
+        nap(5 * ms_ns)
+    }
+}
+
+priv fn unlock_tmux_start(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) {
+    state.with_mutex { st => st.tmux_start_busy = false }
+}
+
+/// `daemonStartSession`.
+pub fn start_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str, command: str, cwd: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo } fails { DaemonError } {
+    lock_tmux_start(state)
+    defer unlock_tmux_start(state)
+
+    state.with_mutex { st => st.reserve_session_id(session_id, "tmux")? }
+    let kept = try {
+        start_reserved_session(state, ctl, ctx, session_id, command, cwd)?
+    } catch {
+        e => {
+            state.with_mutex { st => st.release_session_id(session_id) }
+            fail e
+        },
+    }
+    if !kept {
+        state.with_mutex { st => st.release_session_id(session_id) }
+    }
+}
+
+priv fn kill_tmux_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = probe_tmux(state, Ctx.background(), "tmux kill-session -t ${std.os.shell_quote(name)}")
+}
+
+priv fn cleanup_created_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, name: str, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    kill_tmux_session(state, name)
+    state.with_mutex { st => st.remove_tmux_session(session_id) }
+}
+
+/// The body of `daemonStartSession` after the id is reserved; returns whether the reservation
+/// is kept.
+priv fn start_reserved_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str, command: str, cwd: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DaemonIo } fails { DaemonError } {
+    let name = gh_copilot_codespace.tmux.session_name(session_id)
+    let completion_channel = new_tmux_channel("exit")?
+    let start_channel = new_tmux_channel("start")?
+    ensure_tmux(state, ctx)?
+    let secrets = state.with_mutex { st => st.config.secrets_path.clone() }
+    let bootstrap_keys = gh_copilot_codespace.codespaceenv.bootstrap_keys(secrets)
+    let tmux_running = configure_running_tmux_environment(state, ctx, bootstrap_keys)?
+
+    let session_command = wrap_command_in_workdir(command, cwd)
+    let wrapped = supervisor_command(SupervisorChannels { session_name: name.clone(), start_channel: start_channel.clone(), completion_channel: completion_channel.clone() }, session_command)
+    let create_cmd = "tmux new-session -d -s ${std.os.shell_quote(name)} -x 200 -y 50 ${std.os.shell_quote(wrapped)}"
+    let created = try {
+        exec_tmux(state, ctx, create_cmd)?
+    } catch {
+        e => fail wrap("start session", e),
+    }
+    if created.exit_code != 0 {
+        fail format_command_failure("start session", created.exit_code, created.stderr)
+    }
+    if !tmux_running {
+        let running = try {
+            configure_running_tmux_environment(state, ctx, bootstrap_keys)?
+        } catch {
+            e => {
+                kill_tmux_session(state, name)
+                fail wrap("configure tmux environment updates", e)
+            },
+        }
+        if !running {
+            kill_tmux_session(state, name)
+            fail failed("configure tmux environment updates: tmux server did not remain running")
+        }
+    }
+
+    let q = std.os.shell_quote(name)
+    let configure_cmd = "tmux set-option -t $q remain-on-exit on && tmux set-option -t $q $completion_option ${std.os.shell_quote(completion_channel)} && tmux set-option -t $q $exit_status_option ''"
+    let configured = try {
+        exec_tmux(state, ctx, configure_cmd)?
+    } catch {
+        e => {
+            cleanup_created_session(state, name, session_id)
+            fail wrap("configure session", e)
+        },
+    }
+    if configured.exit_code != 0 {
+        cleanup_created_session(state, name, session_id)
+        fail format_command_failure("configure session", configured.exit_code, configured.stderr)
+    }
+
+    let tracked = state.with_mutex { st =>
+        if st.tmux.contains(session_id) {
+            false
+        } else {
+            st.tmux.insert(session_id.clone(), TmuxSession { done: false, waiter: .None })
+            true
+        }
+    }
+    if !tracked {
+        cleanup_created_session(state, name, session_id)
+        fail failed("session ${gh_copilot_codespace.gotext.quote(session_id)} is already tracked")
+    }
+    start_completion_waiter(state, ctl, session_id, completion_channel)
+
+    let released = try {
+        exec_tmux(state, ctx, "tmux wait-for -S ${std.os.shell_quote(start_channel)}")?
+    } catch {
+        e => {
+            cleanup_created_session(state, name, session_id)
+            fail wrap("release session start", e)
+        },
+    }
+    if released.exit_code != 0 {
+        cleanup_created_session(state, name, session_id)
+        fail format_command_failure("release session start", released.exit_code, released.stderr)
+    }
+    true
+}
+
+/// `daemonStartSessionCompletionWaiter`: a background `tmux wait-for <channel>` that completes
+/// the session state; removing the state cancels it.
+pub fn start_completion_waiter(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, session_id: str, channel: str) {
+    let key = state.with_mutex { st =>
+        let key = st.new_internal()
+        let attached = match st.tmux.get_view(session_id) {
+            .Some(session) => !session.done,
+            .None => false,
+        }
+        if attached {
+            let _ = st.tmux.modify(session_id) { session => session.waiter = .Some(key) }
+        } else {
+            st.cancel_internal(key)
+        }
+        key
+    }
+    let job = Job.TmuxWaiter { session_id: session_id.clone(), channel: channel.clone(), key }
+    try {
+        spawn_job(ctl, job)?
+    } catch {
+        DaemonError.Canceled | DaemonError.Failed { .. } => complete_tmux_waiter(state, session_id, key),
+    }
+}
+
+/// The completion waiter job body.
+pub fn run_tmux_waiter(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, channel: str, key: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = probe_tmux(state, Ctx.internal(key), "tmux wait-for ${std.os.shell_quote(channel)}")
+    complete_tmux_waiter(state, session_id, key)
+}
+
+priv fn complete_tmux_waiter(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, key: u64) {
+    state.with_mutex { st =>
+        let _ = st.tmux.modify(session_id) { session =>
+            if session.waiter == .Some(key) {
+                session.done = true
+                session.waiter = .None
+            }
+        }
+        let _ = st.internal.remove(key)
+    }
+}
+
+/// `daemonWriteSession` for tmux sessions.
+pub fn write_tmux_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str, input: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let q = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    for seg in gh_copilot_codespace.tmux.parse_input(input) {
+        let arg = match seg {
+            .Key { name } => name.clone(),
+            .Text { text } => std.os.shell_quote(text),
+        }
+        let sent = try {
+            exec_tmux(state, ctx, "tmux send-keys -t $q $arg")?
+        } catch {
+            e => fail wrap("write session", e),
+        }
+        if sent.exit_code != 0 {
+            fail format_command_failure("write session", sent.exit_code, sent.stderr)
+        }
+    }
+}
+
+/// `daemonAppendSessionExit`.
+pub fn append_session_exit(output: str, exit_code: i64) -> str {
+    let out = output.clone()
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(session_exit_marker)
+    if exit_code != 0 {
+        out.push("\n[exit code: $exit_code]")
+    }
+    out
+}
+
+/// Output and completion of a session.
+pub struct SessionState {
+    pub output: str
+    pub completed: bool
+}
+
+/// `daemonReadSessionState`.
+pub fn read_session_state(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str) -> SessionState needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    if has_process_session(state, session_id) {
+        return read_process_session(state, session_id)?
+    }
+    let q = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    if probe_tmux(state, ctx, "tmux has-session -t $q 2>/dev/null").exit_code != 0 {
+        fail failed("session ${gh_copilot_codespace.gotext.quote(session_id)} does not exist (command may have exited and been cleaned up)")
+    }
+    let capture_cmd = "tmux capture-pane -t $q -p -S -100"
+    let captured = try {
+        exec_tmux(state, ctx, capture_cmd)?
+    } catch {
+        e => fail wrap("read session", e),
+    }
+    if captured.exit_code != 0 {
+        fail format_command_failure("read session", captured.exit_code, captured.stderr)
+    }
+    let output = gh_copilot_codespace.tmux.clean_pane_output(captured.stdout)
+    let exit_status = std.text.trim(probe_tmux(state, ctx, "tmux show-options -t $q -v $exit_status_option 2>/dev/null").stdout)
+    if !exit_status.is_empty() {
+        let .Some(exit_code) = parse_int(exit_status) else {
+            fail failed("parse session exit status: strconv.Atoi: parsing ${gh_copilot_codespace.gotext.quote(exit_status)}: invalid syntax")
+        }
+        let recaptured = try {
+            exec_tmux(state, ctx, capture_cmd)?
+        } catch {
+            e => fail wrap("capture completed session", e),
+        }
+        if recaptured.exit_code != 0 {
+            fail format_command_failure("capture completed session", recaptured.exit_code, recaptured.stderr)
+        }
+        return SessionState { output: append_session_exit(gh_copilot_codespace.tmux.clean_pane_output(recaptured.stdout), exit_code), completed: true }
+    }
+    let status_out = probe_tmux(state, ctx, "tmux list-panes -t $q -F '#{pane_dead} #{pane_dead_status}' 2>/dev/null").stdout
+    let (pane_dead, pane_exit_code) = gh_copilot_codespace.tmux.parse_pane_status(status_out, false) ?? (false, 0)
+    if pane_dead {
+        return SessionState { output: append_session_exit(output, pane_exit_code), completed: true }
+    }
+    SessionState { output, completed: false }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WaitOutcome {
+    Completed,
+    TimedOut,
+    Canceled,
+}
+
+/// The wait in `daemonWaitForSessionCompletion`: until the tracked session completes (or its
+/// state is removed), the timeout elapses, or `ctx` is cancelled.
+pub fn wait_for_tmux_completion(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str, timeout_ns: u64) -> WaitOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        let (done, status) = state.with_mutex { st =>
+            let done = match st.tmux.get_view(session_id) {
+                .Some(session) => session.done,
+                .None => true,
+            }
+            (done, st.status(ctx, now))
+        }
+        if done {
+            return .Completed
+        }
+        if status != .Active {
+            return .Canceled
+        }
+        if now >= deadline {
+            return .TimedOut
+        }
+        let remaining = deadline - now
+        nap(if remaining < poll_ns { remaining } else { poll_ns })
+    }
+}
+
+/// `daemonWaitSession`.
+pub fn wait_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str, timeout_ns: u64) -> SessionState needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    if has_process_session(state, session_id) {
+        return wait_process_session(state, ctx, session_id, timeout_ns)?
+    }
+    if timeout_ns == 0 {
+        return read_session_state(state, ctx, session_id)?
+    }
+    let wait_ctx = ctx.with_timeout(timeout_ns)
+    let deadline = wait_ctx.deadline_ns ?? 0
+    let q = std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))
+    let channel_out = try {
+        exec_tmux(state, wait_ctx, "tmux show-options -t $q -v $completion_option")?
+    } catch {
+        e => {
+            if !ctx_active(state, ctx) {
+                fail DaemonError.Canceled
+            }
+            if ctx_status(state, wait_ctx) == .DeadlineExceeded {
+                return read_session_state(state, ctx, session_id)?
+            }
+            fail wrap("read session completion channel", e)
+        },
+    }
+    if channel_out.exit_code != 0 {
+        fail format_command_failure("read session completion channel", channel_out.exit_code, channel_out.stderr)
+    }
+    let channel = std.text.trim(channel_out.stdout)
+    if channel.is_empty() {
+        fail failed("session completion channel is empty")
+    }
+    let current = try {
+        read_session_state(state, wait_ctx, session_id)?
+    } catch {
+        e => {
+            if !ctx_active(state, ctx) {
+                fail DaemonError.Canceled
+            }
+            if ctx_status(state, wait_ctx) == .DeadlineExceeded {
+                return read_session_state(state, ctx, session_id)?
+            }
+            fail e
+        },
+    }
+    if current.completed {
+        return current
+    }
+    let created = state.with_mutex { st =>
+        if st.tmux.contains(session_id) {
+            false
+        } else {
+            st.tmux.insert(session_id.clone(), TmuxSession { done: false, waiter: .None })
+            true
+        }
+    }
+    if created {
+        start_completion_waiter(state, ctl, session_id, channel)
+    }
+    let now = std.sys.Clock.now()
+    let remaining = if deadline > now { deadline - now } else { 0 }
+    wait_for_session_completion(state, ctx, session_id, remaining)?
+}
+
+/// `daemonWaitForSessionCompletion`.
+pub fn wait_for_session_completion(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str, timeout_ns: u64) -> SessionState needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    if timeout_ns == 0 {
+        return read_session_state(state, ctx, session_id)?
+    }
+    if wait_for_tmux_completion(state, ctx, session_id, timeout_ns) == .Canceled {
+        fail DaemonError.Canceled
+    }
+    read_session_state(state, ctx, session_id)?
+}
+
+/// `daemonStopSession` for tmux sessions.
+pub fn stop_tmux_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let stopped = try {
+        exec_tmux(state, ctx, "tmux kill-session -t ${std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))}")?
+    } catch {
+        e => fail wrap("stop session", e),
+    }
+    if stopped.exit_code != 0 {
+        fail format_command_failure("stop session", stopped.exit_code, stopped.stderr)
+    }
+    state.with_mutex { st => st.remove_tmux_session(session_id) }
+}
+
+/// `daemonListSessions`: tmux sessions with the `copilot-` prefix, then process sessions.
+pub fn list_sessions(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let cmd = "tmux list-sessions -F '#{session_name} #{session_created} #{session_activity}' 2>/dev/null | grep '^${gh_copilot_codespace.tmux.session_prefix}'"
+    let listed = try {
+        exec_tmux(state, ctx, cmd)?
+    } catch {
+        e => fail wrap("list sessions", e),
+    }
+    if listed.exit_code > 1 {
+        fail failed("list sessions failed with exit code ${listed.exit_code}")
+    }
+    let process_sessions = list_process_sessions(state)
+    if std.text.trim(listed.stdout).is_empty() {
+        return process_sessions
+    }
+    if process_sessions.is_empty() {
+        return listed.stdout.clone()
+    }
+    "${trim_right_set(listed.stdout, "\n")}\n$process_sessions"
+}

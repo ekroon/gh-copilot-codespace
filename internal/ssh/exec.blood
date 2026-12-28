@@ -1,0 +1,191 @@
+namespace gh_copilot_codespace.ssh
+
+/// A finished local process. A nonzero exit is a result, not an error.
+@derive(std.Eq, std.Show)
+pub struct ExecOutput {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    /// The exit status; -1 when the process ended by signal or its status is unknown.
+    pub exit_code: i64 = 0
+}
+
+/// The process could not be launched or did not finish (missing binary, denied, timed out).
+@derive(std.Eq, std.Show)
+pub struct ExecError {
+    pub message: str
+}
+
+priv fn run_process(argv: Vec<str>, stdin: Option<str>, timeout_ns: u64) -> ExecOutput needs { std.sys.Process } fails { ExecError } {
+    if argv.is_empty() {
+        fail ExecError { message: "empty command" }
+    }
+    let program = argv[0].clone()
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ns
+    let output = try {
+        match stdin {
+            .Some(input) => gh_copilot_codespace.goos.run_with_stdin(cmd, input)?,
+            .None => std.sys.Process.run_status(cmd)?,
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                fail ExecError { message: "$program: timed out after ${timeout_ns / 1_000_000}ms" }
+            }
+            let target = if path.is_empty() { program.clone() } else { path.clone() }
+            fail ExecError { message: "exec $target: ${kind.message()}" }
+        },
+    }
+    if output.timed_out {
+        fail ExecError { message: "$program: timed out after ${timeout_ns / 1_000_000}ms" }
+    }
+    ExecOutput { stdout: output.stdout.clone(), stderr: output.stderr.clone(), exit_code: gh_copilot_codespace.goos.exit_code(output.status) }
+}
+
+/// One scripted reply, consumed in call order.
+@derive(std.Eq, std.Show)
+pub struct ExecReply {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub exit_code: i64 = 0
+    /// When non-empty, the launch itself fails with this message.
+    pub launch_error: str = ""
+}
+
+/// One recorded process launch.
+@derive(std.Eq, std.Show)
+pub struct ExecCall {
+    pub argv: Vec<str>
+    pub stdin: Option<str> = .None
+    pub timeout_ns: u64 = 0
+}
+
+
+/// How a `Client` launches local processes. Production clients are `Live`; the other runners exist
+/// so tests never spawn a real `ssh` or `gh`.
+@derive(Copy, std.Eq, std.Show)
+priv enum RunMode {
+    /// Spawns real `ssh`, `gh codespace ssh` and `infocmp` processes.
+    Live,
+    /// Answers every launch from a script of replies and records it.
+    Scripted,
+    /// Runs "remote" commands in a local `sh` with `HOME` overridden; local commands run for real.
+    LocalShell,
+}
+
+/// The most diagnostics a client buffers before dropping the oldest.
+priv const max_buffered_logs: u64 = 200
+
+/// Launches `argv`, answering from the script when the client is scripted. Every non-live launch
+/// is recorded.
+priv fn launch(c: view Client, argv: Vec<str>, stdin: Option<str>, timeout_ns: u64) -> ExecOutput needs { std.sys.Process } fails { ExecError } {
+    let mode: RunMode = c.state.with_mutex { s => s.mode }
+    match mode {
+        .Live => run_process(argv, stdin, timeout_ns)?,
+        .Scripted => scripted_launch(c, argv, stdin, timeout_ns)?,
+        .LocalShell => {
+            record_call(c, ExecCall { argv: argv.clone(), stdin: stdin.clone(), timeout_ns })
+            run_process(argv, stdin, timeout_ns)?
+        },
+    }
+}
+
+priv fn record_call(c: view Client, call: ExecCall) {
+    c.state.with_mutex { s => s.calls.push(call.clone()) }
+}
+
+priv fn scripted_launch(c: view Client, argv: Vec<str>, stdin: Option<str>, timeout_ns: u64) -> ExecOutput fails { ExecError } {
+    let reply: Option<ExecReply> = c.state.with_mutex { s =>
+        s.calls.push(ExecCall { argv: argv.clone(), stdin: stdin.clone(), timeout_ns })
+        if s.next_reply >= s.replies.len() {
+            .None
+        } else {
+            let r = s.replies[s.next_reply].clone()
+            s.next_reply = s.next_reply + 1
+            .Some(r)
+        }
+    }
+    match reply {
+        .None => fail ExecError { message: "unexpected command: ${std.text.join(argv, " ")}" },
+        .Some(r) => {
+            if !r.launch_error.is_empty() {
+                fail ExecError { message: r.launch_error.clone() }
+            }
+            ExecOutput { stdout: r.stdout.clone(), stderr: r.stderr.clone(), exit_code: r.exit_code }
+        },
+    }
+}
+
+/// The argv that runs the already-wrapped `command` on the Codespace, over the multiplexed master
+/// when `multiplexed` is set.
+priv fn remote_command_argv(c: view Client, command: str, multiplexed: bool) -> Vec<str> {
+    c.state.with_mutex { s =>
+        if s.mode is .LocalShell {
+            ["env", "HOME=${s.local_home}", "sh", "-c", command.clone()]
+        } else if multiplexed {
+            ["ssh", "-F", s.config_path.clone(), s.host.clone(), command.clone()]
+        } else {
+            ["gh", "codespace", "ssh", "-c", s.codespace_name.clone(), "--", command.clone()]
+        }
+    }
+}
+
+/// Buffers one `codespace-mcp:` diagnostic; callers that own stderr print `take_logs()`.
+priv fn log(c: view Client, line: str) {
+    c.state.with_mutex { s =>
+        if s.logs.len() >= max_buffered_logs {
+            s.logs.drop_front(1)
+        }
+        s.logs.push(line.clone())
+    }
+}
+
+/// Logs `label: text` when `text` is not blank.
+priv fn log_diagnostic(c: view Client, label: str, text: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    log(c, "codespace-mcp: $label: $trimmed")
+}
+
+/// Waits `ms` before a retry. Non-live runners record the pause instead of sleeping.
+priv fn pause(c: view Client, ms: u64) {
+    let live: bool = c.state.with_mutex { s =>
+        if s.mode is .Live {
+            true
+        } else {
+            s.pauses.push(ms)
+            false
+        }
+    }
+    if live {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_timeout(ms * 1_000_000)
+        flag.close()
+    }
+}
+
+/// Drains the buffered `codespace-mcp:` diagnostics (Go wrote these straight to stderr).
+pub fn Client.take_logs(c: view Client) -> Vec<str> {
+    c.state.with_mutex { s =>
+        std.mem.take(mut s.logs)
+    }
+}
+
+/// Runs a local command (e.g. `gh release download`) through this client's runner, so scripted
+/// and local-shell clients cover it too. A nonzero exit is a result.
+pub fn Client.run_local(c: view Client, argv: Vec<str>) -> ExecOutput needs { std.sys.Process } fails { SshError } {
+    try {
+        launch(c, argv, .None, 0)?
+    } catch {
+        ExecError { message } => fail SshError { message: message.clone() },
+    }
+}
+
+/// Buffers one progress or diagnostic line for the owner of stderr (see `take_logs`).
+pub fn Client.log_line(c: view Client, line: str) {
+    log(c, line)
+}

@@ -1,0 +1,53 @@
+namespace gh_copilot_codespace.connecttiming
+
+test "a disabled session is silent" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let sess = Session.new("existing codespace connection", false)
+        let start = sess.begin()
+        sess.completed(stage_ssh_multiplexing, start)
+        sess.finish()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "an enabled session formats steps" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let sess = Session.new("existing codespace connection", true)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let start = sess.begin()
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        sess.completed(stage_ssh_multiplexing, start)
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        sess.finish()
+        assert std.sys.Stdio.Capture.stderr_text()? == std.text.join([
+            "  ✓ ssh multiplexing completed in 3s\n",
+            "  • existing codespace connection total: 10s\n",
+        ], "")
+    }
+}
+
+test "a failed step reports its error" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let sess = Session.new("connection", true)
+        let start = sess.begin()
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        sess.failed(stage_helper_deployment, start, "boom")
+        assert std.sys.Stdio.Capture.stderr_text()? == "  ⚠ helper deployment failed after 1.5s: boom\n"
+    }
+}
+
+test "timings are enabled from the environment" {
+    let cases: Vec<(str, bool)> = [
+        ("", false), ("0", false), ("false", false), ("off", false), ("NO", false), (" 1 ", true), ("true", true),
+    ]
+    for (value, want) in cases {
+        provide { std.sys.Env.Test, std.sys.Clock.Test } {
+            std.sys.Env.Test.set(timings_env, value)
+            assert enabled_from_env() == want
+            assert Session.from_env("test").enabled == want
+        }
+    }
+    provide { std.sys.Env.Empty } {
+        assert !enabled_from_env()
+    }
+}

@@ -1,0 +1,104 @@
+namespace gh_copilot_codespace.exthost
+
+// Go `extensionHostRuntime` (extension_host.go:19-23): the narrow seam between the protocol
+// server and the tool runtime. Production wires `Tools` (legacy mode) or `Workspace`
+// (remote-native mode); tests supply scripted layers.
+
+/// A failed call; `message` becomes the response's `error` string.
+@derive(std.Eq, std.Show)
+pub struct HostCallError {
+    pub message: str
+}
+
+pub service HostRuntime {
+    fn definitions() -> Vec<gh_copilot_codespace.mcp.ToolDefinition>;
+    fn call(name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult fails { HostCallError };
+}
+
+/// The legacy runtime (Go `mcp.NewToolRuntime`).
+pub layer HostRuntime.Tools(rt: gh_copilot_codespace.mcp.ToolRuntime): HostRuntime needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} {
+    fn definitions() -> Vec<gh_copilot_codespace.mcp.ToolDefinition> {
+        rt.definitions()
+    }
+    fn call(name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult fails { HostCallError } {
+        call_tools(rt, name, args)?
+    }
+}
+
+/// The remote-native runtime (Go `mcp.NewWorkspaceRuntime`).
+pub layer HostRuntime.Workspace(w: gh_copilot_codespace.mcp.WorkspaceRuntime): HostRuntime needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} {
+    fn definitions() -> Vec<gh_copilot_codespace.mcp.ToolDefinition> {
+        w.definitions()
+    }
+    fn call(name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult fails { HostCallError } {
+        call_workspace(w, name, args)?
+    }
+}
+
+priv fn call_tools(rt: view gh_copilot_codespace.mcp.ToolRuntime, name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} fails { HostCallError } {
+    try {
+        rt.call(name, args)?
+    } catch {
+        e => fail HostCallError { message: e.message() },
+    }
+}
+
+priv fn call_workspace(w: view gh_copilot_codespace.mcp.WorkspaceRuntime, name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} fails { HostCallError } {
+    try {
+        w.call(name, args)?
+    } catch {
+        e => fail HostCallError { message: e.message() },
+    }
+}

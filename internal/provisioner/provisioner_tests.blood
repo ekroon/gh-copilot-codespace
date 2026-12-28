@@ -1,0 +1,268 @@
+namespace gh_copilot_codespace.provisioner
+
+// Ports internal/provisioner/provisioner_test.go. `Target.Script` replaces Go's mockCSInfo and
+// `std.sys.Clock.Test` replaces the sequence clock: each scripted command advances the clock.
+
+priv struct Reply {
+    result: Result<str, ProvisionError> = .Ok("")
+    advance_secs: i64 = 0
+}
+
+priv struct ScriptState {
+    workdir: str = ""
+    replies: Vec<Reply> = []
+    commands: Vec<str> = []
+    uploaded: Vec<str> = []
+}
+
+priv struct Script {
+    state: std.sync.Shared<std.sync.Mutex<ScriptState>>,
+}
+
+priv fn Script.new(workdir: str, replies: Vec<Reply>) -> Script {
+    Script { state: std.sync.Shared.new_mutex<ScriptState>(ScriptState { workdir: workdir.clone(), replies: replies.clone() }) }
+}
+
+priv fn Script.release(move s: Script) {
+    let Script { state } = move s
+    state.release_mutex()
+}
+
+priv fn Script.commands(s: view Script) -> Vec<str> {
+    s.state.with_mutex { st => st.commands.clone() }
+}
+
+priv fn Script.uploaded(s: view Script) -> Vec<str> {
+    s.state.with_mutex { st => st.uploaded.clone() }
+}
+
+priv layer Target.Script(script: view Script): Target needs { std.sys.Clock.TestControl } {
+    fn codespace_name() -> str { "test-cs" }
+    fn repository() -> str { "" }
+    fn workdir() -> str { script.state.with_mutex { st => st.workdir.clone() } }
+    fn run_ssh(command: str) -> str fails { ProvisionError } { script_run(script, command)? }
+    fn upload_terminfo(term: str) fails { ProvisionError } {
+        script.state.with_mutex { st => st.uploaded.push(term.clone()) }
+    }
+}
+
+priv fn script_run(script: view Script, command: str) -> str needs { std.sys.Clock.TestControl } fails { ProvisionError } {
+    let reply = script.state.with_mutex { st =>
+        st.commands.push(command.clone())
+        if st.replies.is_empty() { Reply {} } else { st.replies.remove(0) ?? Reply {} }
+    }
+    std.sys.Clock.TestControl.advance(std.time.seconds(reply.advance_secs))
+    match reply.result {
+        .Ok(out) => out.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn ghostty_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("TERM", "xterm-color"), ("TERM_PROGRAM", "ghostty"), ("GHOSTTY_RESOURCES_DIR", "/tmp/ghostty")])?
+}
+
+priv fn plain_env(term: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("TERM", term.clone())])?
+}
+
+priv fn run_one(p: Provisioner, script: view Script, env: std.sys.EnvMap) -> Result<(), ProvisionError> {
+    provide { std.sys.Clock.Test, Target.Script(script), std.sys.Env.Fixed(env.clone()) } {
+        try {
+            p.run()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+    }
+}
+
+priv fn run_all_captured(provisioners: Vec<Provisioner>, script: view Script) -> str fails { std.Malformed } {
+    provide { std.sys.Clock.Test, Target.Script(script), std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        run_all(provisioners, RunContext {})
+        std.sys.Stdio.Capture.stderr_text()?
+    }
+}
+
+priv fn bash(name: str, command: str) -> Provisioner {
+    Provisioner.Config { entry: ConfigEntry { name: name.clone(), bash: command.clone() } }
+}
+
+test "terminfo should run for a ghostty session with overridden TERM" {
+    let term = provide { std.sys.Env.Fixed(ghostty_env()?) } { detected_terminal(std.sys.Env.var("TERM") ?? "") }
+    assert Provisioner.Terminfo.should_run(RunContext { terminal: term })
+}
+
+test "terminfo should not run for a standard terminal without ghostty" {
+    let term = provide { std.sys.Env.Fixed(plain_env("xterm-color")?) } { detected_terminal(std.sys.Env.var("TERM") ?? "") }
+    assert !Provisioner.Terminfo.should_run(RunContext { terminal: term })
+}
+
+test "terminfo should not run when the terminal is empty" {
+    let term = provide { std.sys.Env.Fixed(plain_env("xterm-color")?) } { detected_terminal("") }
+    assert !Provisioner.Terminfo.should_run(RunContext { terminal: term })
+}
+
+test "detected terminal normalizes ghostty to xterm-ghostty" {
+    let term = provide { std.sys.Env.Fixed(ghostty_env()?) } { detected_terminal(std.sys.Env.var("TERM") ?? "") }
+    assert term == "xterm-ghostty"
+}
+
+test "terminfo run uploads ghostty terminfo when TERM is overridden" {
+    let script = Script.new("", [])
+    defer script.release()
+    assert run_one(Provisioner.Terminfo, script, ghostty_env()?) == .Ok(())
+    assert script.uploaded() == ["xterm-ghostty"]
+}
+
+test "terminfo run uploads the current non-standard TERM" {
+    let script = Script.new("", [])
+    defer script.release()
+    assert run_one(Provisioner.Terminfo, script, plain_env("wezterm")?) == .Ok(())
+    assert script.uploaded() == ["wezterm"]
+}
+
+test "terminfo run uploads ghostty terminfo once" {
+    let script = Script.new("", [])
+    defer script.release()
+    let env = std.sys.EnvMap.from([("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "ghostty"), ("GHOSTTY_RESOURCES_DIR", "/tmp/ghostty")])?
+    assert run_one(Provisioner.Terminfo, script, env) == .Ok(())
+    assert script.uploaded() == ["xterm-ghostty"]
+}
+
+test "terminfo upload failures name the terminal" {
+    let got: Result<(), ProvisionError> = provide { std.sys.Clock.Test, Target.UploadFails, std.sys.Env.Fixed(plain_env("wezterm")?) } {
+        try {
+            Provisioner.Terminfo.run()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+    }
+    assert got == .Err(ProvisionError { message: "wezterm: tic missing" })
+}
+
+priv layer Target.UploadFails: Target {
+    fn codespace_name() -> str { "" }
+    fn repository() -> str { "" }
+    fn workdir() -> str { "" }
+    fn run_ssh(command: str) -> str fails { ProvisionError } { command.clone() }
+    fn upload_terminfo(term: str) fails { ProvisionError } { fail ProvisionError { message: "tic missing" } }
+}
+
+test "provisioner names" {
+    assert Provisioner.Terminfo.name() == "terminfo"
+    assert Provisioner.GitFetch {}.name() == "git-fetch"
+    assert Provisioner.WaitForConfig {}.name() == "wait-for-config"
+}
+
+test "git-fetch always runs" {
+    assert Provisioner.GitFetch {}.should_run(RunContext {})
+}
+
+test "git-fetch by default starts a detached fetch" {
+    let script = Script.new("/workspaces/repo", [])
+    defer script.release()
+    assert run_one(Provisioner.GitFetch {}, script, std.sys.EnvMap.empty()) == .Ok(())
+    let commands = script.commands()
+    assert commands.len() == 1
+    for want in ["cd '/workspaces/repo'", "nohup", "git fetch origin", "git-fetch.log", "</dev/null", "&"] {
+        assert commands[0].contains(want)
+    }
+    assert commands[0] == r#"cd '/workspaces/repo' && state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/gh-copilot-codespace" && mkdir -p "$state_dir" && nohup sh -c 'if command -v flock >/dev/null 2>&1; then exec 9>"$1/git-fetch.lock"; flock -n 9 || exit 0; fi; exec git fetch origin' sh "$state_dir" >"$state_dir/git-fetch.log" 2>&1 </dev/null &"#
+}
+
+test "git-fetch with an existing local branch does not fetch" {
+    let script = Script.new("/workspaces/repo", [])
+    defer script.release()
+    assert run_one(Provisioner.GitFetch { branch: "feature" }, script, std.sys.EnvMap.empty()) == .Ok(())
+    assert script.commands() == ["cd '/workspaces/repo' && git checkout 'feature'"]
+}
+
+test "git-fetch with a missing local branch fetches the remote branch synchronously" {
+    let script = Script.new("/workspaces/repo", [
+        Reply { result: .Err(ProvisionError { message: "local branch missing" }) },
+        Reply { result: .Ok("abc refs/heads/feature\n") },
+    ])
+    defer script.release()
+    assert run_one(Provisioner.GitFetch { branch: "feature" }, script, std.sys.EnvMap.empty()) == .Ok(())
+    let commands = script.commands()
+    assert commands.len() == 4
+    let wants = [
+        "git checkout 'feature'",
+        "git ls-remote --heads origin 'feature'",
+        "git fetch origin 'refs/heads/feature:refs/remotes/origin/feature'",
+        "git checkout --track -b 'feature' 'origin/feature'",
+    ]
+    for i in 0..4 {
+        assert commands[i].contains(wants[i])
+    }
+}
+
+test "git-fetch creates a branch missing locally and remotely" {
+    let script = Script.new("/workspaces/repo", [
+        Reply { result: .Err(ProvisionError { message: "local branch missing" }) },
+        Reply { result: .Ok("  \n") },
+    ])
+    defer script.release()
+    assert run_one(Provisioner.GitFetch { branch: "new" }, script, std.sys.EnvMap.empty()) == .Ok(())
+    assert script.commands()[2] == "cd '/workspaces/repo' && git checkout -b 'new'"
+}
+
+test "git-fetch wraps remote branch failures" {
+    let script = Script.new("/workspaces/repo", [
+        Reply { result: .Err(ProvisionError { message: "missing" }) },
+        Reply { result: .Err(ProvisionError { message: "exit 128: no remote" }) },
+    ])
+    defer script.release()
+    assert run_one(Provisioner.GitFetch { branch: "feature" }, script, std.sys.EnvMap.empty()) == .Err(ProvisionError { message: "checking remote branch feature: exit 128: no remote" })
+}
+
+test "run_all reports a background git-fetch start" {
+    let script = Script.new("/workspaces/repo", [Reply { advance_secs: 2 }])
+    defer script.release()
+    let out = run_all_captured([Provisioner.GitFetch {}], script)?
+    assert out.contains("provisioner git-fetch started in background in 2s")
+}
+
+test "wait-for-config name and should_run" {
+    assert Provisioner.WaitForConfig {}.name() == "wait-for-config"
+    assert Provisioner.WaitForConfig {}.should_run(RunContext { is_new_codespace: true })
+    assert !Provisioner.WaitForConfig {}.should_run(RunContext { is_new_codespace: false })
+}
+
+test "run_all skips provisioners that should not run" {
+    let script = Script.new("", [])
+    defer script.release()
+    let skipped = Provisioner.Config { entry: ConfigEntry { name: "test", bash: "echo test", match_condition: .Some(MatchCondition { terminal: "never" }) } }
+    let out = run_all_captured([skipped], script)?
+    assert script.commands().is_empty()
+    assert out == ""
+}
+
+test "run_all runs matching provisioners" {
+    let script = Script.new("", [])
+    defer script.release()
+    let _ = run_all_captured([bash("test", "echo test")], script)?
+    assert script.commands() == ["echo test"]
+}
+
+test "run_all preserves order and reports durations" {
+    let script = Script.new("", [Reply { advance_secs: 2 }, Reply { advance_secs: 5 }])
+    defer script.release()
+    let skip = Provisioner.Config { entry: ConfigEntry { name: "skip", bash: "skip", match_condition: .Some(MatchCondition { repository: "other/repo" }) } }
+    let out = run_all_captured([bash("first", "first"), skip, bash("second", "second")], script)?
+    assert script.commands() == ["first", "second"]
+    assert out == "  ✓ provisioner first completed in 2s\n  ✓ provisioner second completed in 5s\n"
+}
+
+test "run_all continues after a failure" {
+    let script = Script.new("", [
+        Reply { result: .Err(ProvisionError { message: "context canceled" }), advance_secs: 2 },
+        Reply { advance_secs: 5 },
+    ])
+    defer script.release()
+    let out = run_all_captured([bash("failing", "failing"), bash("later", "later")], script)?
+    assert script.commands() == ["failing", "later"]
+    assert out == "  ⚠ provisioner failing failed after 2s: context canceled\n  ✓ provisioner later completed in 5s\n"
+}

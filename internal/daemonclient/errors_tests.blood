@@ -1,0 +1,51 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Pure error and policy helpers. Go: reconnect_test.go 1229, 1270 and 1300.
+
+test "a lost connection explains retry safety" {
+    let reconnected = gh_copilot_codespace.remote.ConnectionLost { cause: "ssh exited with status 255", reconnected: true, outcome_unknown: true, old_generation: 1, new_generation: 2 }
+    let text = to_remote(CallError.Lost { lost: reconnected }).message()
+    for want in ["not retried", "outcome may be unknown", "ssh exited with status 255"] {
+        std.test.assert_msg(std.text.contains(text, want), "reconnected text = $text, want $want")
+    }
+    let failed = gh_copilot_codespace.remote.ConnectionLost { cause: "ssh exited with status 255", reconnect_error: "codespace is shut down" }
+    let text = to_remote(CallError.Lost { lost: failed }).message()
+    for want in ["automatic wake/reconnect failed", "codespace is shut down"] {
+        std.test.assert_msg(std.text.contains(text, want), "failed text = $text, want $want")
+    }
+}
+
+test "a request that was never sent is unavailable, not lost" {
+    let lost = gh_copilot_codespace.remote.ConnectionLost { cause: "dial failed", reconnect_error: "codespace is shut down" }
+    match to_remote(CallError.NotSent { lost: lost }) {
+        gh_copilot_codespace.remote.RemoteError.Unavailable { message } => std.test.assert_msg(std.text.contains(message, "was not sent"), "unavailable text = $message"),
+        other => std.test.fail_msg("NotSent mapped to ${other.message()}, want Unavailable"),
+    }
+}
+
+test "the cause of a dead generation prefers what explains it" {
+    let terminal = gh_copilot_codespace.daemontransport.TerminalProcessError { transport: "ssh", wait_error: "exit status 255", exit_code: .Some(255) }
+    std.test.assert_eq("nothing known", cause_text("", false, .None), "daemonclient: daemon connection closed")
+    std.test.assert_eq("terminal only", cause_text("", false, .Some(terminal.clone())), terminal.message())
+    std.test.assert_eq("closed-stream symptom", cause_text("EOF", true, .Some(terminal.clone())), "EOF: ${terminal.message()}")
+    let recorded = "daemonclient: deliver cancel for request 1: blocked"
+    std.test.assert_eq("meaningful recorded cause", cause_text(recorded, false, .Some(terminal.clone())), recorded)
+}
+
+test "closed-stream symptoms are recognised" {
+    for symptom in ["EOF", "read: EOF", "daemonproto: decode frame: unexpected EOF", "write |1: read/write on closed pipe", "write: file already closed"] {
+        std.test.assert_msg(is_closed_stream_symptom(symptom), "$symptom is a closed-stream symptom")
+    }
+    for meaningful in ["daemonclient: deliver cancel for request 1: blocked", "EOF while decoding"] {
+        std.test.assert_msg(!is_closed_stream_symptom(meaningful), "$meaningful is not a closed-stream symptom")
+    }
+}
+
+test "reconnect backoff doubles up to its cap" {
+    let t = Timeouts { reconnect_cooldown_ns: 1000, max_cooldown_ns: 5000 }
+    std.test.assert_eq("first failure", reconnect_backoff_ns(t, 1u64), 1000)
+    std.test.assert_eq("third failure", reconnect_backoff_ns(t, 3u64), 4000)
+    std.test.assert_eq("capped", reconnect_backoff_ns(t, 10u64), 5000)
+    std.test.assert_eq("cap below base", reconnect_backoff_ns(Timeouts { reconnect_cooldown_ns: 1000, max_cooldown_ns: 500 }, 4u64), 1000)
+    std.test.assert_eq("defaults", reconnect_backoff_ns(Timeouts { reconnect_cooldown_ns: 0, max_cooldown_ns: 0 }, 100u64), 30000000000)
+}

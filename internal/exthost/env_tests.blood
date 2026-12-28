@@ -1,0 +1,163 @@
+namespace gh_copilot_codespace.exthost
+
+// Environment parsing (`main_test.go` registry/lifecycle cases): `CodespaceDialer.Fake`
+// registers scripted Codespaces so no entry opens SSH.
+
+/// Records each dial as `alias name workdir single` on `dialed`; the name "refuse-dial" fails.
+priv layer CodespaceDialer.Fake(fake: view gh_copilot_codespace.remote.Fake, dialed: std.sync.Channel<str>): CodespaceDialer {
+    fn dial(entry: gh_copilot_codespace.registry.Entry, single: bool) -> gh_copilot_codespace.registry.ManagedCodespace fails { HostSetupError } {
+        let _ = dialed.send("${entry.alias} ${entry.name} ${entry.workdir} $single")
+        if entry.name == "refuse-dial" {
+            fail HostSetupError { message: "dial refused" }
+        }
+        gh_copilot_codespace.registry.ManagedCodespace.fake(entry.info(), fake)
+    }
+}
+
+priv fn setup_error(r: view Result<gh_copilot_codespace.registry.Registry, HostSetupError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn release_result(move r: Result<gh_copilot_codespace.registry.Registry, HostSetupError>) -> u64 needs { std.sys.Process } {
+    match move r {
+        .Ok(reg) => {
+            let n = reg.len()
+            reg.release()
+            n
+        },
+        .Err(_) => 0,
+    }
+}
+
+priv fn entry(alias: str, name: str) -> gh_copilot_codespace.registry.Entry {
+    gh_copilot_codespace.registry.Entry { alias: alias.clone(), name: name.clone(), repository: "acme/graph-hopper" }
+}
+
+test "registry entries register in order; empty input dials nothing" {
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, CodespaceDialer.Fake(fake, dialed) } {
+        let empty = registry_from_entries([])?
+        assert empty.len() == 0
+        empty.release()
+        assert dialed.try_recv().is_err()
+        let reg = registry_from_json("[{\"alias\":\"github\",\"name\":\"cs-abc\",\"workdir\":\"/workspaces/github\"},{\"alias\":\"api\",\"name\":\"cs-def\"}]")?
+        assert reg.aliases() == ["api", "github"]
+        reg.release()
+        assert dialed.try_recv() == .Ok("github cs-abc /workspaces/github false")
+        let second = dialed.try_recv().unwrap_or("none")
+        assert second == "api cs-def  false"
+    }
+}
+
+test "a duplicate Codespace name names the alias it is already connected as" {
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, CodespaceDialer.Fake(fake, dialed) } {
+        let dup = try registry_from_entries([
+            entry("graph-hopper", "graph-hopper-pre-prod-97pxr4rj4cpg79"),
+            entry("graph-hopper-pre-prod-97pxr4rj4cpg79", "graph-hopper-pre-prod-97pxr4rj4cpg79"),
+        ])
+        let message = setup_error(dup)
+        assert release_result(dup) == 0
+        assert message.starts_with("registering registry entry \"graph-hopper-pre-prod-97pxr4rj4cpg79\": ")
+        assert message.contains("already connected as alias \"graph-hopper\"")
+        let refused = try registry_from_entries([entry("ok", "cs-ok"), entry("bad", "refuse-dial")])
+        assert setup_error(refused) == "building registry entry \"bad\": dial refused"
+        assert release_result(refused) == 0
+    }
+}
+
+test "the registry comes from CODESPACE_REGISTRY or the single-Codespace fallback" {
+    let dialed = std.sync.Channel.new<str>(0)
+    defer dialed.release()
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host, CodespaceDialer.Fake(fake, dialed) } { provide { std.sys.Env.Test } {
+        let missing = try registry_from_env()
+        assert setup_error(missing) == "CODESPACE_NAME or CODESPACE_REGISTRY environment variable is required"
+        let _ = release_result(missing)
+        std.sys.Env.Test.set("CODESPACE_NAME", "solo-codespace")
+        std.sys.Env.Test.set("CODESPACE_WORKDIR", "/workspaces/solo")
+        let single = registry_from_env()?
+        let all = single.all()
+        single.release()
+        assert all.len() == 1 && all[0].name == "solo-codespace" && all[0].workdir == "/workspaces/solo"
+        assert dialed.try_recv() == .Ok("${all[0].alias} solo-codespace /workspaces/solo true")
+        std.sys.Env.Test.set(gh_copilot_codespace.extension.REGISTRY_ENV, "{not json")
+        let bad = try registry_from_env()
+        assert setup_error(bad).starts_with("invalid CODESPACE_REGISTRY: ")
+        let _ = release_result(bad)
+        assert dialed.try_recv().is_err()
+    } }
+}
+
+test "an invalid lifecycle config is rejected with the variable name" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set(gh_copilot_codespace.extension.LIFECYCLE_CONFIG_ENV, "{")
+        let bad = try lifecycle_config_from_env()
+        assert bad is .Err(_)
+        if bad is .Err(e) {
+            assert e.message.starts_with("invalid CODESPACE_LIFECYCLE_CONFIG: ")
+        }
+        std.sys.Env.Test.set(gh_copilot_codespace.extension.LIFECYCLE_CONFIG_ENV, "{\"accessPolicy\":{\"selectedOnly\":true,\"allowedCodespaceNames\":[\"cs-abc\"]}}")
+        std.sys.Env.Test.set(gh_copilot_codespace.extension.LOCAL_WORKDIR_ENV, "/Users/dev/project")
+        let cfg = lifecycle_config_from_env()?
+        assert cfg.access_policy.selected_only && cfg.access_policy.allowed_codespace_names == ["cs-abc"]
+        assert cfg.local_workdir == "/Users/dev/project"
+    } }
+}
+
+test "remote-native refuses to fall back without a workspace config" {
+    provide { std.sys.Env.Test } {
+        assert workspace_from_env()? == .None
+        std.sys.Env.Test.set(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV, "1")
+        assert try { workspace_from_env()? } == .Err(HostSetupError { message: "remote-native requires CODESPACE_WORKSPACE_CONFIG; refusing legacy fallback" })
+        std.sys.Env.Test.set(WORKSPACE_CONFIG_ENV, "[]")
+        let bad = try workspace_from_env()
+        assert bad is .Err(_)
+        if bad is .Err(e) {
+            assert e.message.starts_with("invalid CODESPACE_WORKSPACE_CONFIG: ")
+        }
+        std.sys.Env.Test.set(WORKSPACE_CONFIG_ENV, "{\"alias\":\"github\",\"artifactDir\":\"/tmp/a\",\"skillRoots\":[\"/workspaces/skills\"]}")
+        assert workspace_from_env()? == .Some(gh_copilot_codespace.mcp.WorkspaceConfig { alias: "github", artifact_dir: "/tmp/a", skill_roots: ["/workspaces/skills"] })
+    }
+}
+
+test "the legacy bootstrap advertises the explorer only with a Codespace connected" {
+    let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    defer fake.release()
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        defer reg.release()
+        let open = gh_copilot_codespace.mcp.CodespaceAccessPolicy {}
+        let none = legacy_bootstrap(reg, open)
+        assert none is .Some(_)
+        if none is .Some(b) {
+            assert b.custom_agents.is_empty()
+            assert b.system_message is .Some(_)
+            if b.system_message is .Some(m) {
+                assert m.mode == "append" && m.content.contains("list_available_codespaces")
+            }
+        }
+        reg.register(gh_copilot_codespace.registry.ManagedCodespace.fake(gh_copilot_codespace.registry.CodespaceInfo { alias: "github", name: "cs-abc", workdir: "/workspaces/github" }, fake))?
+        let selected = gh_copilot_codespace.mcp.CodespaceAccessPolicy { selected_only: true, allowed_codespace_names: ["cs-abc"] }
+        let one = legacy_bootstrap(reg, selected)
+        assert one is .Some(_)
+        if one is .Some(b) {
+            assert b.custom_agents.len() == 1 && b.custom_agents[0].name == "remote-explorer"
+            assert b.custom_agents[0].tools == gh_copilot_codespace.extension.remote_explorer_tools()
+            if b.system_message is .Some(m) {
+                assert m.content.contains("limited to the codespaces connected at startup")
+            }
+        }
+        assert preamble_codespaces(reg) == [gh_copilot_codespace.extension.PreambleCodespace { alias: "github", repository: "", branch: "", workdir: "/workspaces/github" }]
+    } }
+}

@@ -1,0 +1,787 @@
+namespace gh_copilot_codespace.fsops
+
+// Grep and glob: the native walkers against real trees, and the ripgrep/fd fast paths against
+// small shell scripts standing in for the tools (Go swaps PATH; here the program path is
+// injected, which is the same seam).
+
+priv fn grep_req(pattern: str, paths: Vec<str>) -> gh_copilot_codespace.remote.GrepRequest {
+    gh_copilot_codespace.remote.GrepRequest { pattern: pattern.clone(), paths: paths.clone() }
+}
+
+priv fn glob_req(pattern: str, paths: Vec<str>) -> gh_copilot_codespace.remote.GlobRequest {
+    gh_copilot_codespace.remote.GlobRequest { pattern: pattern.clone(), paths: paths.clone() }
+}
+
+/// The native fallback walker (Go tests with `PATH=""`).
+priv fn grep_native(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    grep_with(req, mut background_cx(), no_hook, native_tools().rg)?
+}
+
+/// The native fallback with a test hook (Go `daemonGrepFilesFallbackWithHooks`).
+priv fn grep_hooked(req: gh_copilot_codespace.remote.GrepRequest, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    grep_with(req, mut cx, hook, native_tools().rg)?
+}
+
+priv fn grep_using(rg: str, req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    grep_with(req, mut background_cx(), no_hook, rg)?
+}
+
+priv fn glob_native(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    glob_with(req, background_cx(), native_tools().fd)?
+}
+
+/// A fake tool that prints the exact bytes of `output`.
+priv fn fake_printing_tool(dir: str, name: str, output: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let payload = std.path.join(dir, "$name.out")
+    put(payload, output)?
+    let tool = std.path.join(dir, name)
+    put_script(tool, "#!/bin/sh\ncat '$payload'\n")?
+    tool
+}
+
+/// A fake tool that prints numbered lines forever and records a stop marker when signalled.
+priv fn fake_endless_tool(dir: str, name: str, line_format: str) -> (str, str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let stopped = std.path.join(dir, "$name.stopped")
+    let tool = std.path.join(dir, name)
+    put_script(tool, "#!/bin/sh\ntrap 'printf stopped > \"$stopped\"; exit 0' TERM INT\ni=0\nwhile :; do\n\tprintf '$line_format\\n' \"$$i\"\n\ti=$$((i + 1))\ndone\n")?
+    (tool, stopped)
+}
+
+priv fn output_lines(output: str) -> Vec<str> {
+    let trimmed = if output.ends_with("\n") { output[0u64..output.len() - 1u64].clone() } else { output.clone() }
+    std.text.split(trimmed, "\n")
+}
+
+priv fn assert_grep_limits(got: gh_copilot_codespace.remote.GrepResult) {
+    let max = gh_copilot_codespace.remote.max_grep_output_bytes.to_i64()
+    assert got.limit == .Some(max)
+    assert got.byte_limit == .Some(max)
+    let json = std.json.encode(got)
+    assert std.text.contains(json, "\"limit\":1048576")
+    assert std.text.contains(json, "\"byte_limit\":1048576")
+}
+
+/// Writes `n` copies of `unit` followed by `tail` without building the whole file in memory twice.
+priv fn put_repeated(path: str, unit: str, n: u64, tail: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.with_capacity(unit.len() * n + tail.len())
+    let i = 0u64
+    while i < n {
+        body.push_str(unit)
+        i += 1u64
+    }
+    body.push_str(tail)
+    std.sys.Fs.write(path, body.into_vec())?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grep: native fallback
+// ---------------------------------------------------------------------------------------------
+
+test "grep fallback applies glob, case, multiline and head limit across roots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let one = std.path.join(root, "one")
+            let two = std.path.join(root, "two")
+            let _ = put_in(one, "match.go", "Alpha\nBeta\n")?
+            let _ = put_in(one, "skip.txt", "Alpha\nBeta\n")?
+            let _ = put_in(two, "match.go", "ALPHA\nBETA\n")?
+            let req = grep_req("alpha\\nbeta", [one.clone(), two.clone()])
+            req.glob = "*.go"
+            req.output_mode = gh_copilot_codespace.remote.grep_mode_files_with_matches
+            req.case_insensitive = true
+            req.head_limit = .Some(1i64)
+            req.multiline = true
+            let got = grep_native(req)?
+            assert got.output_mode == gh_copilot_codespace.remote.grep_mode_files_with_matches
+            assert got.paths == [one.clone(), two.clone()]
+            let lines = output_lines(got.output)
+            assert lines.len() == 1u64
+            assert lines[0] == std.path.join(one, "match.go") || lines[0] == std.path.join(two, "match.go")
+        }?
+    }
+}
+
+test "grep fallback head limit truncates only when output is omitted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let modes: Vec<str> = [gh_copilot_codespace.remote.grep_mode_content, gh_copilot_codespace.remote.grep_mode_files_with_matches, gh_copilot_codespace.remote.grep_mode_count]
+        for mode in modes {
+            for overflow in [false, true] {
+                std.r#test.with_temp_dir("fsops") { root =>
+                    put(std.path.join(root, "a.txt"), "match\n")?
+                    put(std.path.join(root, "b.txt"), if overflow { "match\n" } else { "other\n" })?
+                    let req = grep_req("match", [root.clone()])
+                    req.output_mode = mode.clone()
+                    req.head_limit = .Some(1i64)
+                    let got = grep_native(req)?
+                    assert got.truncated == overflow
+                    assert output_lines(got.output).len() == 1u64
+                }?
+            }
+        }
+        for overflow in [false, true] {
+            std.r#test.with_temp_dir("fsops") { root =>
+                let path = std.path.join(root, "context.txt")
+                put(path, if overflow { "before\nmatch\nafter\ngap\nmatch\n" } else { "before\nmatch\nafter\n" })?
+                let req = grep_req("match", [path])
+                req.before_context = .Some(1i64)
+                req.after_context = .Some(1i64)
+                req.head_limit = .Some(3i64)
+                let got = grep_native(req)?
+                assert got.truncated == overflow
+                assert output_lines(got.output).len() == 3u64
+            }?
+        }
+    }
+}
+
+test "grep fallback byte limit truncates only on overflow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let max = gh_copilot_codespace.remote.max_grep_output_bytes
+        for overflow in [false, true] {
+            std.r#test.with_temp_dir("fsops") { root =>
+                let path = std.path.join(root, "match.txt")
+                let prefix = "$path:1:"
+                let content_bytes = max - prefix.len() - 1u64 + (if overflow { 1u64 } else { 0u64 })
+                put_repeated(path, "x", content_bytes, "\n")?
+                let got = grep_native(grep_req("x", [path]))?
+                assert got.truncated == overflow
+                assert got.output.len() == max
+            }?
+        }
+    }
+}
+
+test "grep fallback skips FIFOs without blocking" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let fifo = std.path.join(root, "000-pipe")
+            let _ = sh("mkfifo '$fifo'")?
+            let match_path = std.path.join(root, "100-match.txt")
+            put(match_path, "match\n")?
+            // No writer ever opens the FIFO: a blocking open or read would hang the test.
+            let timer = std.time.Timer.start()
+            let got = grep_native(grep_req("match", [root.clone()]))?
+            assert timer.elapsed_ms() < 400u64
+            assert std.text.contains(got.output, "$match_path:1:match")
+        }?
+    }
+}
+
+test "grep fallback reads regular files and skips sockets and symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            std.r#test.with_temp_dir("fsops-outside") { outside =>
+                let outside_path = std.path.join(outside, "outside.txt")
+                put(outside_path, "needle\n")?
+                symlink(outside_path, std.path.join(root, "outside-link.txt"))?
+                put(std.path.join(root, "regular.txt"), "needle\n")?
+                // Socket paths are length limited, so bind through a short relative symlink.
+                let short_root = ".fsops-grep-socket-${base(root)}"
+                symlink(root, short_root)?
+                defer std.os.unlink_quiet(short_root)
+                let listener = std.os.unix_listen("$short_root/a-socket", 1i32)?
+                defer std.os.close_quiet(move listener)
+                let req = grep_req("needle", ["."])
+                req.output_mode = gh_copilot_codespace.remote.grep_mode_files_with_matches
+                req.cwd = root.clone()
+                let got = grep_native(req)?
+                assert got.output == "regular.txt\n"
+            }?
+        }?
+    }
+}
+
+test "grep fallback still excludes hidden files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let _ = put_in(root, "visible.md", "needle\n")?
+            let _ = put_in(root, ".github/hidden.md", "needle\n")?
+            let _ = put_in(root, ".git/ignored.md", "needle\n")?
+            let req = grep_req("needle", ["."])
+            req.glob = "**/*.md"
+            req.output_mode = gh_copilot_codespace.remote.grep_mode_files_with_matches
+            req.cwd = root.clone()
+            let got = grep_native(req)?
+            assert got.output == "visible.md\n"
+        }?
+    }
+}
+
+test "grep fallback honors cancellation while reading" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "large.txt")
+            put_repeated(path, "text without the needle\n", 4096u64, "")?
+            let e = fs_err(try {
+                let _ = grep_hooked(grep_req("missing", [path]), mut new_cx()) { ev => if ev is .GrepRead { .Cancel } else { .Continue } }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e == canceled()
+        }?
+    }
+}
+
+test "multiline grep skips a huge sparse file without reading it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "huge.txt")
+            put(path, repeat("text", 128u64))?
+            truncate_to(path, 1u64 << 40u64)?
+            let reads = 0u64
+            let req = grep_req("text", [path])
+            req.multiline = true
+            let timer = std.time.Timer.start()
+            let got = grep_hooked(req, mut new_cx()) { ev =>
+                if ev is .GrepRead {
+                    reads += 1u64
+                    if reads >= 4u64 {
+                        return .Cancel
+                    }
+                }
+                .Continue
+            }?
+            assert timer.elapsed_ms() < 1000u64
+            assert reads == 0u64
+            assert got.output == ""
+            assert got.truncated
+            assert got.skipped_files == .Some(1i64)
+            assert got.input_byte_limit == .Some(gh_copilot_codespace.remote.max_grep_input_bytes.to_i64())
+        }?
+    }
+}
+
+test "grep fallback skips an overlong line and continues" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "long-line.txt")
+            put_repeated(path, "x", grep_max_line_bytes + 1u64, "\nmatch\n")?
+            let got = grep_native(grep_req("match", [path.clone()]))?
+            assert got.output == "$path:2:match\n"
+            assert got.truncated
+            assert got.skipped_files == .Some(1i64)
+            assert got.input_byte_limit == .Some(gh_copilot_codespace.remote.max_grep_input_bytes.to_i64())
+        }?
+    }
+}
+
+test "grep fallback cancels promptly within a long line" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "long-line.txt")
+            put_repeated(path, "x", grep_max_line_bytes + 1u64, "")?
+            let reads = 0u64
+            let timer = std.time.Timer.start()
+            let e = fs_err(try {
+                let _ = grep_hooked(grep_req("missing", [path]), mut new_cx()) { ev =>
+                    if ev is .GrepRead {
+                        reads += 1u64
+                        if reads == 2u64 {
+                            return .Cancel
+                        }
+                    }
+                    .Continue
+                }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e == canceled()
+            assert timer.elapsed_ms() < 1000u64
+        }?
+    }
+}
+
+test "grep fallback byte limit stops the traversal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let max = gh_copilot_codespace.remote.max_grep_output_bytes
+            put(std.path.join(root, "000-match.txt"), "${repeat("😀", max / 4u64 + 100u64)}\n")?
+            put(std.path.join(root, "999-after.txt"), "😀\n")?
+            let got = grep_hooked(grep_req("😀", [root.clone()]), mut background_cx()) { ev =>
+                if ev is .GrepBeforeFile { resolved, .. } {
+                    if base(resolved) == "999-after.txt" {
+                        return .Fail { message: "walked past grep byte limit" }
+                    }
+                }
+                .Continue
+            }?
+            assert got.output.len() <= max
+            assert std.bytes.is_valid_utf8(std.bytes.of_str(got.output))
+            assert_grep_limits(got)
+        }?
+    }
+}
+
+test "grep fallback head limit stops the traversal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            for name in ["000-match.txt", "100-match.txt", "999-after.txt"] {
+                put(std.path.join(root, name), "match\n")?
+            }
+            let req = grep_req("match", [root.clone()])
+            req.output_mode = gh_copilot_codespace.remote.grep_mode_files_with_matches
+            req.head_limit = .Some(1i64)
+            let got = grep_hooked(req, mut background_cx()) { ev =>
+                if ev is .GrepBeforeFile { resolved, .. } {
+                    if base(resolved) == "999-after.txt" {
+                        return .Fail { message: "walked past grep truncation probe" }
+                    }
+                }
+                .Continue
+            }?
+            assert got.output == "${std.path.join(root, "000-match.txt")}\n"
+            assert got.truncated
+        }?
+    }
+}
+
+test "grep fallback head limit preserves context units" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "context.txt")
+            put(path, "one\nbefore\nmatch\nafter\ngap\nbefore2\nmatch\nafter2\n")?
+            let req = grep_req("match", [path.clone()])
+            req.before_context = .Some(1i64)
+            req.after_context = .Some(1i64)
+            req.head_limit = .Some(4i64)
+            let got = grep_native(req)?
+            assert got.output == "$path-2-before\n$path:3:match\n$path-4-after\n--\n"
+        }?
+    }
+}
+
+test "grep fallback treats a dash-prefixed pattern literally" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let path = std.path.join(root, "flags.txt")
+            put(path, "before\n--force\nafter\n")?
+            let got = grep_native(grep_req("--force", [root.clone()]))?
+            assert std.text.contains(got.output, "$path:2:--force")
+        }?
+    }
+}
+
+test "grep fallback renders content, count and line-number options" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let _ = put_in(root, "lines.txt", "skip\nmatch\nmatch again\n")?
+            let _ = put_in(root, "case.txt", "needle\nNeedle\n")?
+            let base_req = grep_req("match", ["lines.txt"])
+            base_req.cwd = root.clone()
+
+            assert grep_native(base_req)?.output == "lines.txt:2:match\nlines.txt:3:match again\n"
+
+            let no_numbers = base_req.clone()
+            no_numbers.line_numbers = .Some(false)
+            assert grep_native(no_numbers)?.output == "lines.txt:match\nlines.txt:match again\n"
+
+            let count = base_req.clone()
+            count.output_mode = gh_copilot_codespace.remote.grep_mode_count
+            assert grep_native(count)?.output == "lines.txt:2\n"
+
+            let insensitive = grep_req("NEEDLE", ["case.txt"])
+            insensitive.cwd = root.clone()
+            insensitive.case_insensitive = true
+            assert grep_native(insensitive)?.output == "case.txt:1:needle\ncase.txt:2:Needle\n"
+
+            let context = grep_req("match again", ["lines.txt"])
+            context.cwd = root.clone()
+            context.context = .Some(1i64)
+            assert grep_native(context)?.output == "lines.txt-2-match\nlines.txt:3:match again\n"
+        }?
+    }
+}
+
+test "grep rejects an empty pattern and an invalid regular expression" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let empty = fs_err(try { let _ = grep_native(grep_req("", ["."]))?; .Ok(()) } catch { e => .Err(e) })
+        assert empty == failed("grep: pattern is required")
+        let invalid = fs_err(try { let _ = grep_native(grep_req("(", ["."]))?; .Ok(()) } catch { e => .Err(e) })
+        assert invalid.kind == .Failed
+        assert invalid.message.starts_with("grep: ")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grep: ripgrep fast path
+// ---------------------------------------------------------------------------------------------
+
+test "ripgrep head limit truncates only when output is omitted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(i64, str, str)> = [
+            (1i64, "a.txt:1:match\n", "a.txt:1:match\nb.txt:1:match\n"),
+            (1i64, "a.txt\n", "a.txt\nb.txt\n"),
+            (1i64, "a.txt:1\n", "a.txt:1\nb.txt:1\n"),
+            (3i64, "a.txt-1-before\na.txt:2:match\na.txt-3-after\n", "a.txt-1-before\na.txt:2:match\na.txt-3-after\n--\n"),
+        ]
+        for (head, exact, overflow_output) in cases {
+            for overflow in [false, true] {
+                std.r#test.with_temp_dir("fsops") { bin =>
+                    let rg = fake_printing_tool(bin, "rg", if overflow { overflow_output } else { exact })?
+                    let req = grep_req("match", [])
+                    req.head_limit = .Some(head)
+                    let got = grep_using(rg, req)?
+                    assert got.truncated == overflow
+                    assert got.output == exact
+                }?
+            }
+        }
+    }
+}
+
+test "ripgrep byte limit truncates only on overflow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let max = gh_copilot_codespace.remote.max_grep_output_bytes
+        for overflow in [false, true] {
+            std.r#test.with_temp_dir("fsops") { bin =>
+                let size = max + (if overflow { 1u64 } else { 0u64 })
+                let rg = std.path.join(bin, "rg")
+                put_script(rg, "#!/bin/sh\nhead -c ${size - 1u64} /dev/zero | tr '\\000' x\nprintf '\\n'\n")?
+                let got = grep_using(rg, grep_req("match", []))?
+                assert got.truncated == overflow
+                assert got.output.len() == max
+            }?
+        }
+    }
+}
+
+test "ripgrep head limit stops the producer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { bin =>
+            let (rg, stopped) = fake_endless_tool(bin, "rg", "file.txt:%d:match")?
+            let req = grep_req("match", [])
+            req.head_limit = .Some(5i64)
+            let timer = std.time.Timer.start()
+            let got = grep_using(rg, req)?
+            assert timer.elapsed_ms() < 2000u64
+            assert output_lines(got.output).len() == 5u64
+            assert read_back(stopped)? == "stopped"
+        }?
+    }
+}
+
+test "ripgrep byte limit stops the producer with UTF-8 safe output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { bin =>
+            let (rg, stopped) = fake_endless_tool(bin, "rg", "file.txt:1:😀😀😀😀😀😀😀😀")?
+            let got = grep_using(rg, grep_req("match", []))?
+            assert got.output.len() <= gh_copilot_codespace.remote.max_grep_output_bytes
+            assert std.bytes.is_valid_utf8(std.bytes.of_str(got.output))
+            assert_grep_limits(got)
+            assert read_back(stopped)? == "stopped"
+        }?
+    }
+}
+
+test "ripgrep receives a dash-prefixed pattern after the argument separator" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { bin =>
+            let rg = std.path.join(bin, "rg")
+            put_script(rg, "#!/bin/sh\nwhile [ \"$$#\" -gt 0 ] && [ \"$$1\" != \"--\" ]; do\n\tshift\ndone\n[ \"$$#\" -eq 3 ] || exit 2\nshift\n[ \"$$1\" = \"--force\" ] || exit 3\n[ \"$$2\" = \"--search-root\" ] || exit 4\nprintf '%s\\n' \"$$2/file.txt:1:$$1\"\n")?
+            let req = grep_req("--force", ["--search-root"])
+            req.cwd = bin.clone()
+            let got = grep_using(rg, req)?
+            assert got.output == "--search-root/file.txt:1:--force\n"
+        }?
+    }
+}
+
+test "ripgrep failures report the exit code and stderr" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { bin =>
+            let rg = std.path.join(bin, "rg")
+            put_script(rg, "#!/bin/sh\nprintf 'regex parse error\\n' >&2\nexit 2\n")?
+            let e = fs_err(try { let _ = grep_using(rg, grep_req("(", []))?; .Ok(()) } catch { e => .Err(e) })
+            assert e.kind == .Failed
+            assert std.text.contains(e.message, "regex parse error")
+            // Exit status 1 is ripgrep's "no matches", not a failure.
+            put_script(rg, "#!/bin/sh\nexit 1\n")?
+            let none = grep_using(rg, grep_req("absent", []))?
+            assert none.output == ""
+            assert !none.truncated
+        }?
+    }
+}
+
+test "ripgrep arguments map the structured grep options" {
+    let req = grep_req("Needle", ["src", "pkg"])
+    req.glob = "*.go"
+    req.file_type = "TSX"
+    req.case_insensitive = true
+    req.context = .Some(3i64)
+    req.line_numbers = .Some(false)
+    req.multiline = true
+    let args = grep_rg_args(req.normalize())
+    let want: Vec<str> = ["--color=never", "--no-heading", "--with-filename", "--no-line-number", "-i", "-C", "3", "--multiline", "--glob", "*.go", "--type", "ts", "--", "Needle", "src", "pkg"]
+    assert args == want
+
+    let count = grep_req("needle", ["single.txt"])
+    count.output_mode = gh_copilot_codespace.remote.grep_mode_count
+    count.before_context = .Some(2i64)
+    count.after_context = .Some(1i64)
+    let count_want: Vec<str> = ["--color=never", "--no-heading", "--with-filename", "-c", "-B", "2", "-A", "1", "--", "needle", "single.txt"]
+    assert grep_rg_args(count.normalize()) == count_want
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glob
+// ---------------------------------------------------------------------------------------------
+
+test "glob fallback matches braces across multiple roots and skips .git" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let one = std.path.join(root, "one")
+            let two = std.path.join(root, "two")
+            let want: Vec<str> = [
+                put_in(one, "sub/a.go", "x\n")?,
+                put_in(one, "sub/b.txt", "x\n")?,
+                put_in(two, "sub/c.go", "x\n")?,
+            ]
+            let _ = put_in(two, ".git/ignored.go", "ignore\n")?
+            let got = glob_native(glob_req("**/*.{go,txt}", [one.clone(), two.clone()]))?
+            assert got.paths == [one, two]
+            assert output_lines(got.output) == want
+        }?
+    }
+}
+
+test "glob renders relative roots and reports no matches as empty output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            for rel in ["src/main.go", "src/sub/component.ts", "pkg/lib.go", "pkg/ignore.txt", ".git/config"] {
+                let _ = put_in(root, rel, "x\n")?
+            }
+            let req = glob_req("**/*.{go,ts}", ["src", "pkg"])
+            req.cwd = root.clone()
+            assert glob_native(req)?.output == "src/main.go\nsrc/sub/component.ts\npkg/lib.go\n"
+            let none = glob_req("**/*.py", ["src", "pkg"])
+            none.cwd = root.clone()
+            let got = glob_native(none)?
+            assert got.output == ""
+            assert !got.truncated
+        }?
+    }
+}
+
+test "glob includes hidden files except .git" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            for rel in ["README.md", "docs/guide.md", ".github/copilot.md", ".github/workflows/check.md", ".hidden/note.md", ".git/ignored.md"] {
+                let _ = put_in(root, rel, "needle\n")?
+            }
+            let cases: Vec<(str, str)> = [
+                ("**/*.md", ".github/copilot.md\n.github/workflows/check.md\n.hidden/note.md\nREADME.md\ndocs/guide.md\n"),
+                (".github/**/*.md", ".github/copilot.md\n.github/workflows/check.md\n"),
+                (".git/**/*.md", ""),
+            ]
+            for (pattern, want) in cases {
+                let req = glob_req(pattern, ["."])
+                req.cwd = root.clone()
+                assert glob_native(req)?.output == want
+            }
+        }?
+    }
+}
+
+test "glob limit uses deterministic hidden ordering" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            for rel in ["visible.txt", ".hidden/first.txt", ".git/ignored.txt"] {
+                let _ = put_in(root, rel, "x\n")?
+            }
+            let req = glob_req("**/*.txt", ["."])
+            req.cwd = root.clone()
+            req.limit = .Some(1i64)
+            let got = glob_native(req)?
+            assert got.output == ".hidden/first.txt\n"
+            assert got.limit == .Some(1i64)
+            assert got.truncated
+
+            let exact = glob_req(".hidden/**/*.txt", ["."])
+            exact.cwd = root.clone()
+            exact.limit = .Some(1i64)
+            let got_exact = glob_native(exact)?
+            assert got_exact.output == ".hidden/first.txt\n"
+            assert !got_exact.truncated
+        }?
+    }
+}
+
+test "glob slashless pattern matches base names recursively" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            for rel in ["root.go", "nested/child.go", "nested/skip.txt"] {
+                let _ = put_in(root, rel, "x\n")?
+            }
+            let req = glob_req("*.go", ["."])
+            req.cwd = root.clone()
+            assert glob_native(req)?.output == "nested/child.go\nroot.go\n"
+        }?
+    }
+}
+
+test "glob default limit truncates and stops the walker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let limit = gh_copilot_codespace.remote.default_glob_limit
+            let i = 0i64
+            while i <= limit {
+                put(std.path.join(root, "${pad4(i.to_u64())}.go"), "package test\n")?
+                i += 1i64
+            }
+            // The missing second root is never reached once the limit is hit.
+            let got = glob_native(glob_req("*.go", [root.clone(), std.path.join(root, "missing")]))?
+            assert got.truncated
+            assert got.limit == .Some(limit)
+            assert output_lines(got.output).len() == limit.to_u64()
+        }?
+    }
+}
+
+test "glob reports a missing root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let missing = std.path.join(root, "missing")
+            let e = fs_err(try { let _ = glob_native(glob_req("*.go", [missing.clone()]))?; .Ok(()) } catch { e => .Err(e) })
+            assert e == failed("glob: lstat $missing: no such file or directory")
+        }?
+    }
+}
+
+test "fd fast path matches the walker for hidden, ignored and dash patterns" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { root =>
+            let hidden_path = put_in(root, ".hidden/-hidden.go", "package test\n")?
+            let ignored_path = put_in(root, "-ignored.go", "package test\n")?
+            let _ = put_in(root, ".git/-excluded.go", "package test\n")?
+            put(std.path.join(root, ".gitignore"), "-ignored.go\n")?
+
+            let fallback = glob_native(glob_req("-*.go", [root.clone()]))?
+            assert fallback.output == "$ignored_path\n$hidden_path\n"
+
+            std.r#test.with_temp_dir("fsops-bin") { bin =>
+                let fd = std.path.join(bin, "fd")
+                put_script(fd, "#!/bin/sh\n[ \"$$#\" -eq 12 ] || exit 12\n[ \"$$1\" = \"--type\" ] && [ \"$$2\" = \"f\" ] || exit 21\n[ \"$$3\" = \"--color\" ] && [ \"$$4\" = \"never\" ] || exit 22\n[ \"$$5\" = \"--hidden\" ] || exit 23\n[ \"$$6\" = \"--no-ignore\" ] || exit 24\n[ \"$$7\" = \"--glob\" ] || exit 25\n[ \"$$8\" = \"--exclude\" ] && [ \"$$9\" = \".git\" ] || exit 26\n[ \"$${10}\" = \"--\" ] || exit 27\n[ \"$${11}\" = \"-*.go\" ] || exit 28\nprintf '%s\\n' \"$${12}/-ignored.go\" \"$${12}/.hidden/-hidden.go\"\n")?
+                let fast = glob_with(glob_req("-*.go", [root.clone()]), background_cx(), fd)?
+                assert fast.output == fallback.output
+            }?
+        }?
+    }
+}
+
+test "fd limit stops the producer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { bin =>
+            let (fd, stopped) = fake_endless_tool(bin, "fd", "file-%d.go")?
+            let req = glob_req("*.go", [])
+            req.limit = .Some(5i64)
+            let got = glob_with(req, background_cx(), fd)?
+            assert got.truncated
+            assert got.limit == .Some(5i64)
+            assert output_lines(got.output).len() == 5u64
+            assert read_back(stopped)? == "stopped"
+        }?
+    }
+}
+
+test "fd glob limits are normalized to the default and the maximum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(Option<i64>, i64)> = [
+            (.None, gh_copilot_codespace.remote.default_glob_limit),
+            (.Some(gh_copilot_codespace.remote.max_glob_limit + 1i64), gh_copilot_codespace.remote.max_glob_limit),
+        ]
+        for (requested, want) in cases {
+            std.r#test.with_temp_dir("fsops") { bin =>
+                let fd = std.path.join(bin, "fd")
+                put_script(fd, "#!/bin/sh\ni=0\nwhile [ \"$$i\" -le $want ]; do\n\tprintf 'file-%05d.go\\n' \"$$i\"\n\ti=$$((i + 1))\ndone\n")?
+                let req = glob_req("**/*.go", [])
+                req.limit = requested
+                let got = glob_with(req, background_cx(), fd)?
+                let lines = output_lines(got.output)
+                assert got.limit == .Some(want)
+                assert got.truncated
+                assert lines.len() == want.to_u64()
+                assert lines[0] == "file-00000.go"
+                assert lines[lines.len() - 1u64] == "file-${pad5(want - 1i64)}.go"
+            }?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glob matching units (Go `daemonMatchGlobPattern`, `daemonExpandBraces`, `path.Match`)
+// ---------------------------------------------------------------------------------------------
+
+priv fn pad5(n: i64) -> str {
+    let s = "$n"
+    while s.len() < 5u64 {
+        s = "0$s"
+    }
+    s
+}
+
+test "brace expansion handles nesting, empty alternatives and unbalanced braces" {
+    assert expand_braces("*.{go,txt}") == ["*.go", "*.txt"]
+    assert expand_braces("{a,b}/{c,d}") == ["a/c", "a/d", "b/c", "b/d"]
+    // Like Go, nested alternatives are kept literally rather than expanded again.
+    assert expand_braces("x{a,{b,c}}y") == ["xay", "x{b,c}y"]
+    assert expand_braces("file{,.bak}") == ["file", "file.bak"]
+    assert expand_braces("plain") == ["plain"]
+    assert expand_braces("open{a,b") == ["open{a,b"]
+}
+
+test "glob patterns match base names, segments and double stars" {
+    let cases: Vec<(str, str, bool)> = [
+        ("*.go", "main.go", true),
+        ("*.go", "nested/deep/main.go", true),
+        ("*.go", "main.txt", false),
+        ("src/*.go", "src/main.go", true),
+        ("src/*.go", "src/sub/main.go", false),
+        ("**/*.go", "main.go", true),
+        ("**/*.go", "a/b/c.go", true),
+        ("src/**", "src/a/b.txt", true),
+        ("src/**/test/*.go", "src/test/x.go", true),
+        ("src/**/test/*.go", "src/a/b/test/x.go", true),
+        ("./src/*.go", "./src/main.go", true),
+        ("**/*.{go,ts}", "web/app.ts", true),
+        ("", "anything", true),
+        ("[a-c]?.md", "b1.md", true),
+        ("[^a-c]?.md", "b1.md", false),
+        ("\\*.md", "*.md", true),
+    ]
+    let wrong: Vec<str> = []
+    for (pattern, rel, want) in cases {
+        if match_glob_pattern(pattern, rel) != want {
+            wrong.push("$pattern ~ $rel")
+        }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "path match follows Go path.Match semantics" {
+    assert path_match("a*", "abc")
+    assert !path_match("a*", "ab/c")
+    assert path_match("a?c", "abc")
+    assert !path_match("a?c", "a/c")
+    assert path_match("[^b]x", "ax")
+    assert path_match("[\\]]", "]")
+    assert path_match("*", "")
+    assert path_match("日?", "日本")
+    assert !path_match("[", "x")
+}
+
+test "type filters normalize aliases and extensions" {
+    assert normalize_search_type("TSX") == "ts"
+    assert normalize_search_type("jsx") == "js"
+    assert match_type("go", "pkg/main.GO")
+    assert match_type("ts", "web/app.mts")
+    assert match_type("js", "web/app.cjs")
+    assert match_type("rust", "src/lib.rs")
+    assert match_type("md", "README.md")
+    assert !match_type("py", "main.go")
+    assert match_type("", "anything")
+    assert search_file_matches("*.go", "go", "x/main.go")
+    assert !search_file_matches("*.txt", "go", "x/main.go")
+}

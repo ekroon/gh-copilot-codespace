@@ -1,0 +1,136 @@
+namespace gh_copilot_codespace.launcher
+
+// Shared test doubles for the launcher tests: a scripted `gh` keyed by argv prefix (the Go tests'
+// fake `gh` shell scripts), a fixed `gum` outcome and a recording browser opener.
+
+pub struct LauncherGhReply {
+    prefix: str,
+    result: Result<str, gh_copilot_codespace.gh.GhError>,
+}
+
+pub struct LauncherGhState {
+    replies: Vec<LauncherGhReply> = []
+    calls: Vec<str> = []
+}
+
+/// Replies to the first entry whose prefix starts the space-joined argv; unmatched calls fail
+/// like the Go fixtures' `*) exit 1`.
+pub struct LauncherGh {
+    state: std.sync.Shared<std.sync.Mutex<LauncherGhState>>,
+}
+
+pub fn LauncherGh.new(replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>) -> LauncherGh {
+    let rs: Vec<LauncherGhReply> = []
+    for (prefix, result) in replies {
+        rs.push(LauncherGhReply { prefix: prefix.clone(), result: result.clone() })
+    }
+    LauncherGh { state: std.sync.Shared.new_mutex<LauncherGhState>(LauncherGhState { replies: rs }) }
+}
+
+pub fn LauncherGh.release(move s: LauncherGh) {
+    let LauncherGh { state } = move s
+    state.release_mutex()
+}
+
+/// Every call as its space-joined argv, in order.
+pub fn LauncherGh.calls(s: view LauncherGh) -> Vec<str> {
+    s.state.with_mutex { st => st.calls.clone() }
+}
+
+pub fn launcher_gh_run(s: view LauncherGh, args: Vec<str>) -> str fails { gh_copilot_codespace.gh.GhError } {
+    let joined = std.text.join(args, " ")
+    let reply: Option<Result<str, gh_copilot_codespace.gh.GhError>> = s.state.with_mutex { st =>
+        st.calls.push(joined.clone())
+        let found: Option<Result<str, gh_copilot_codespace.gh.GhError>> = .None
+        for r in st.replies {
+            if found.is_none() && joined.starts_with(r.prefix) {
+                found = .Some(r.result.clone())
+            }
+        }
+        found
+    }
+    match reply {
+        .None => fail gh_copilot_codespace.gh.GhError { message: "exit status 1" },
+        .Some(.Ok(out)) => out.clone(),
+        .Some(.Err(e)) => fail e.clone(),
+    }
+}
+
+pub layer gh_copilot_codespace.gh.Gh.Launcher(script: view LauncherGh): gh_copilot_codespace.gh.Gh {
+    fn run(args: Vec<str>) -> str fails { gh_copilot_codespace.gh.GhError } { launcher_gh_run(script, args)? }
+}
+
+pub fn ok(out: str) -> Result<str, gh_copilot_codespace.gh.GhError> {
+    .Ok(out.clone())
+}
+
+pub fn gh_fails(message: str) -> Result<str, gh_copilot_codespace.gh.GhError> {
+    .Err(gh_copilot_codespace.gh.GhError { message: message.clone() })
+}
+
+/// A `gum` that always produces `outcome`.
+pub layer Gum.Fixed(outcome: view GumOutcome): Gum {
+    fn run(args: Vec<str>, input: str) -> GumOutcome { outcome.to_owned() }
+}
+
+pub struct BrowserRecord {
+    opened: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    fails: bool,
+}
+
+pub fn BrowserRecord.new(fails: bool) -> BrowserRecord {
+    BrowserRecord { opened: std.sync.Shared.new_mutex<Vec<str>>([]), fails }
+}
+
+pub fn BrowserRecord.release(move r: BrowserRecord) {
+    let BrowserRecord { opened, .. } = move r
+    opened.release_mutex()
+}
+
+pub fn BrowserRecord.opened(r: view BrowserRecord) -> Vec<str> {
+    r.opened.with_mutex { o => o.clone() }
+}
+
+pub fn browser_record_open(r: view BrowserRecord, url: str) fails { BrowserError } {
+    r.opened.with_mutex { o => o.push(url.clone()) }
+    if r.fails {
+        fail BrowserError { message: "exit status 1" }
+    }
+}
+
+pub layer Browser.Record(record: view BrowserRecord): Browser {
+    fn open(url: str) fails { BrowserError } { browser_record_open(record, url)? }
+}
+
+/// Captured stdout so far ("" when it is not UTF-8), usable while linear values are live.
+pub fn captured_stdout() -> str needs { std.sys.Stdio.CaptureControl } {
+    let text: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+    text ?? ""
+}
+
+/// Captured stderr so far ("" when it is not UTF-8).
+pub fn captured_stderr() -> str needs { std.sys.Stdio.CaptureControl } {
+    let text: Option<str> = try std.sys.Stdio.Capture.stderr_text()
+    text ?? ""
+}
+
+/// Writes an executable test script.
+pub fn write_executable(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o755)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    if written is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// A `bin` directory under `root` holding fake executables with the given names.
+pub fn fake_bin(root: str, programs: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    for p in programs {
+        write_executable(std.path.join(bin, p), "#!/bin/sh\nexit 0\n")?
+    }
+    bin
+}

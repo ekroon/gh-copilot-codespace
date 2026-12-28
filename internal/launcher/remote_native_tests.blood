@@ -1,0 +1,104 @@
+namespace gh_copilot_codespace.launcher
+
+// `prepare_remote_native_launch` (remote_native_test.go). A fake `copilot` stands in for the
+// private-profile config writer; no real Copilot executable or user configuration is touched.
+
+priv const FAKE_CONFIG_WRITER: str = "#!/bin/sh\nexit 0\n"
+
+/// Go `nativeTestRegistry`: one pinned Codespace backed by a remote fake.
+priv fn native_test_registry(fake: view gh_copilot_codespace.remote.Fake) -> gh_copilot_codespace.registry.Registry needs { std.sys.Process } fails { gh_copilot_codespace.registry.RegistryError } {
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    let info = gh_copilot_codespace.registry.CodespaceInfo { alias: "pinned", name: "one", repository: "owner/repo", branch: "topic", workdir: "/workspaces/repo" }
+    let registered = try reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(info, fake))
+    if registered is .Err(e) {
+        reg.release()
+        fail e
+    }
+    reg
+}
+
+priv fn native_opts(skill_roots: Vec<str>) -> LauncherOptions {
+    LauncherOptions { remote_native: true, skill_roots: skill_roots.clone() }
+}
+
+/// Runs `prepare_remote_native_launch`, returning its failure message or "" with the launch.
+priv fn native_failure(reg: view gh_copilot_codespace.registry.Registry) -> str needs { std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let r = try prepare_remote_native_launch("/self", reg, gh_copilot_codespace.mcp.LifecycleConfig {}, native_opts([]))
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "remote-native launch requires exactly one connected codespace" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        defer reg.release()
+        assert native_failure(reg) == "--remote-native requires exactly one initially connected codespace"
+    }
+}
+
+test "remote-native launch rejects a runtime directory inside a Git checkout" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.make_dir_all(std.path.join(root.path(), ".git"))?
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        defer fake.release()
+        let reg = native_test_registry(fake)?
+        defer reg.release()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", root.path())
+            assert native_failure(reg).starts_with("native host directory must not be beneath a Git checkout: ")
+        }
+    }
+}
+
+test "remote-native launch isolates host, artifacts and the private profile" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let home = std.path.join(root.path(), "home")
+        let runtime = std.path.join(root.path(), "runtime")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(runtime)?
+        let bin = std.path.join(root.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_executable(std.path.join(bin, "copilot"), FAKE_CONFIG_WRITER)?
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        defer fake.release()
+        let reg = native_test_registry(fake)?
+        defer reg.release()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", runtime)
+            std.sys.Env.Test.set("PATH", bin)
+            let cfg = gh_copilot_codespace.mcp.LifecycleConfig { local_workdir: "/original/source" }
+            let launch = prepare_remote_native_launch("/self", reg, cfg, native_opts(["/remote/skills"]))?
+            let runtime_root = gh_copilot_codespace.extension.runtime_dir()?
+            let resolved_root = std.sys.Fs.resolve(runtime_root)?
+            let session = std.path.parent(launch.local_workdir) ?? ""
+            assert launch.local_workdir.starts_with("$resolved_root/")
+            assert launch.local_workdir == std.path.join(session, "host")
+            assert launch.artifact_dir == std.path.join(session, "artifacts")
+            for dir in [session.clone(), launch.local_workdir.clone(), launch.artifact_dir.clone()] {
+                assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+            }
+            let workspace = std.json.decode<gh_copilot_codespace.mcp.WorkspaceConfig>(launch.host_env.get(WORKSPACE_CONFIG_ENV)?)?
+            assert workspace.alias == "pinned"
+            assert workspace.artifact_dir == launch.artifact_dir
+            assert workspace.skill_roots == ["/remote/skills"]
+            assert launch.host_env.get(gh_copilot_codespace.extension.LOCAL_WORKDIR_ENV)? == launch.local_workdir
+            assert launch.host_env.get(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV)? == "1"
+            assert launch.process_env.get(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV)? == "1"
+            assert !std.sys.Fs.exists(std.path.join(launch.local_workdir, ".github"))?
+            let profile = launch.process_env.get("COPILOT_HOME")?
+            assert profile == std.path.join(session, "profile")
+            assert std.sys.Fs.exists(std.path.join(profile, "extensions/${gh_copilot_codespace.extension.USER_EXTENSION_NAME}/extension.mjs"))?
+            assert !std.sys.Fs.exists(std.path.join(home, ".copilot"))?
+            let manifest = std.sys.Fs.read_text(launch.manifest_path)?
+            assert manifest.contains(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV)
+            assert manifest.contains(WORKSPACE_CONFIG_ENV)
+        }
+    }
+}

@@ -1,0 +1,129 @@
+namespace gh_copilot_codespace.launcher
+
+priv fn plan_failure(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let r = try plan_copilot_exec(args, "/here", "/here", std.Map.new())
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "plan_copilot_exec prefers the standalone copilot binary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), ["copilot", "gh"])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin)
+            let extra = std.Map.new<str, str>()
+            extra.insert("COPILOT_EXTRA", "1")
+            let plan = plan_copilot_exec(["--model", "m"], "/here", "/here", extra)?
+            assert plan.path == std.path.join(bin, "copilot")
+            assert plan.argv == ["copilot", "--model", "m"]
+            assert plan.env.contains("COPILOT_EXTRA=1")
+            assert plan.env.contains("PATH=$bin")
+        }
+    }
+}
+
+test "plan_copilot_exec falls back to gh copilot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), ["gh"])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin)
+            let plan = plan_copilot_exec(["--yolo"], "/here", "", std.Map.new())?
+            assert plan.path == std.path.join(bin, "gh")
+            assert plan.argv == ["gh", "copilot", "--", "--yolo"]
+        }
+    }
+}
+
+test "plan_copilot_exec fails without copilot or gh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), [])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin)
+            assert plan_failure([]) == "neither 'copilot' nor 'gh' found in PATH; install copilot CLI or gh CLI"
+        }
+    }
+}
+
+test "plan_copilot_exec enters a different workdir through a shell trampoline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), ["copilot", "bash"])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin)
+            let plan = plan_copilot_exec(["-p"], "/here", "/native/host", std.Map.new())?
+            assert plan.path == std.path.join(bin, "bash")
+            assert plan.argv.len() == 8
+            assert plan.argv[1] == "-c"
+            assert plan.argv[2].contains("exec -a")
+            assert plan.argv[4] == "/native/host"
+            assert plan.argv[5] == "copilot"
+            assert plan.argv[6] == std.path.join(bin, "copilot")
+            assert plan.argv[7] == "-p"
+        }
+    }
+}
+
+test "the trampoline really runs Copilot inside the workdir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), [])?
+        write_executable(std.path.join(bin, "copilot"), "#!/bin/sh\necho \"$(pwd) $*\"\n")?
+        let work = std.path.join(dir.path(), "work")
+        std.sys.Fs.make_dir_all(work)?
+        let plan = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin:/bin:/usr/bin")
+            plan_copilot_exec(["a b"], "/here", work, std.Map.new())?
+        }
+        let cmd = std.sys.argv_command(plan.argv)
+        cmd.stdout = .Capture
+        let output = std.sys.Process.run(cmd)?
+        assert output.stdout == "$work a b\n"
+    }
+}
+
+test "check_launch_directory requires an existing directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        check_launch_directory(dir.path())?
+        let file = std.path.join(dir.path(), "file")
+        std.sys.write_text(file, "x")?
+        let not_dir = try check_launch_directory(file)
+        assert not_dir is .Err(_)
+        let missing = try check_launch_directory(std.path.join(dir.path(), "missing"))
+        match move missing {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.starts_with("changing to copilot directory: chdir "),
+        }
+    }
+}
+
+test "exec_copilot hands the plan to ExecReplace" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = fake_bin(dir.path(), ["copilot"])?
+        provide { std.sys.Env.Test, gh_copilot_codespace.daemon.ExecReplace.Recording(calls) } {
+            std.sys.Env.Test.set("PATH", bin)
+            let r = try exec_copilot(["--yolo"], "/here", "/here", std.Map.new())
+            match move r {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message == "stop exec",
+            }
+        }
+        assert calls.recv_timeout(1000000000).unwrap_or("") == std.path.join(bin, "copilot")
+        assert calls.recv_timeout(1000000000).unwrap_or("") == "copilot\n--yolo"
+    }
+}

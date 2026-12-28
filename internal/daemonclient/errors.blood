@@ -1,0 +1,136 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Error vocabulary of the daemon client. Go: executor.go RemoteError, reconnect.go ErrClosed and
+// ConnectionLostError. Callers only ever see gh_copilot_codespace.remote.RemoteError, whose
+// `message()` (and ConnectionLost.summary()) renders the user-visible text.
+
+/// Go: ErrClosed.
+pub const err_closed: str = "daemonclient: executor is closed"
+
+/// Bounds how many reconnects one caller may trigger, so an unstable daemon cannot make one tool
+/// call spawn endlessly.
+pub const max_reconnect_attempts_per_call: u64 = 2
+
+/// How long a cancelled call may spend delivering its cancel frame, and then waiting for the
+/// daemon's answer (Go: cancelRequest).
+pub const cancel_grace_ns: u64 = 250000000
+
+/// How long a dying daemon may take to explain itself (Go: terminalCauseGrace).
+pub const terminal_cause_grace_ns: u64 = 250000000
+
+/// Client tuning; every field is in nanoseconds. A negative `idle_probe_after_ns` disables the
+/// preflight probe and a negative `in_flight_probe_after_ns` disables liveness probes. Go:
+/// reconnect.go default* constants.
+@derive(Copy, std.Eq, std.Show)
+pub struct Timeouts {
+    pub hello_ns: i64 = 10000000000
+    pub reconnect_ns: i64 = 90000000000
+    pub reconnect_cooldown_ns: i64 = 2000000000
+    pub max_cooldown_ns: i64 = 30000000000
+    pub idle_probe_after_ns: i64 = 5000000000
+    pub in_flight_probe_after_ns: i64 = 10000000000
+    pub probe_timeout_ns: i64 = 5000000000
+}
+
+/// How a single call ended when it did not produce a result.
+priv enum CallError {
+    /// The calling task scope was cancelled (Go: context.Canceled).
+    Canceled,
+    /// An internal deadline passed (Go: context.DeadlineExceeded); only probes have one.
+    Deadline,
+    /// The daemon answered with an error frame.
+    Daemon { code: str, message: str },
+    /// A local failure such as an undecodable result.
+    Local { message: str },
+    Closed,
+    /// The request was never sent because no generation could be obtained.
+    NotSent { lost: gh_copilot_codespace.remote.ConnectionLost },
+    /// The generation died with the request queued or in flight; it was not replayed.
+    Lost { lost: gh_copilot_codespace.remote.ConnectionLost },
+    /// Like `Lost`, for calls that must not reconnect (RunBashIfConnected).
+    Broken { lost: gh_copilot_codespace.remote.ConnectionLost },
+    /// The passive path found no usable generation.
+    Unavailable { message: str },
+}
+
+/// The error text Go's error value would print.
+priv fn call_error_text(e: CallError) -> str {
+    match e {
+        CallError.Canceled => "context canceled",
+        CallError.Deadline => "context deadline exceeded",
+        CallError.Daemon { code, message } => "daemonclient: $code: $message",
+        CallError.Local { message } => message.clone(),
+        CallError.Closed => err_closed,
+        CallError.NotSent { lost } => lost.summary(),
+        CallError.Lost { lost } => lost.summary(),
+        CallError.Broken { lost } => lost.cause.clone(),
+        CallError.Unavailable { message } => message.clone(),
+    }
+}
+
+priv fn to_remote(e: CallError) -> gh_copilot_codespace.remote.RemoteError {
+    match e {
+        CallError.Canceled => .Failed { code: gh_copilot_codespace.daemonproto.err_code_canceled, message: "context canceled" },
+        CallError.Deadline => .Failed { code: "", message: "context deadline exceeded" },
+        CallError.Daemon { code, message } => .Failed { code: code.clone(), message: message.clone() },
+        CallError.Local { message } => .Failed { code: "", message: message.clone() },
+        CallError.Closed => .Unavailable { message: err_closed },
+        CallError.NotSent { lost } => .Unavailable { message: lost.summary() },
+        CallError.Lost { lost } => .ConnectionLost { lost: lost.clone() },
+        CallError.Broken { lost } => .ConnectionLost { lost: lost.clone() },
+        CallError.Unavailable { message } => .Unavailable { message: message.clone() },
+    }
+}
+
+/// Explains a dead generation from what was recorded (`recorded`, "" when nothing) and what the
+/// transport reported. Closed-stream symptoms (EOF, closed pipes) defer to the terminal error.
+/// Go: connection.cause.
+priv fn cause_text(recorded: str, symptom: bool, terminal: Option<gh_copilot_codespace.daemontransport.TerminalProcessError>) -> str {
+    match terminal {
+        .None => if recorded.is_empty() { "daemonclient: daemon connection closed" } else { recorded.clone() },
+        .Some(t) => {
+            if recorded.is_empty() {
+                t.message()
+            } else if symptom {
+                "$recorded: ${t.message()}"
+            } else {
+                recorded.clone()
+            }
+        },
+    }
+}
+
+/// Whether a recorded error is only the symptom of a closed stream. Go: isClosedStreamSymptom.
+priv fn is_closed_stream_symptom(text: str) -> bool {
+    text == "EOF" || text.ends_with(": EOF") || text.ends_with("unexpected EOF") || text.ends_with("read/write on closed pipe") || text.ends_with("file already closed") || text.ends_with("use of closed network connection")
+}
+
+/// The cooldown after `failures` consecutive failed reconnects: doubling from the base, capped.
+/// Go: reconnectBackoff.
+priv fn reconnect_backoff_ns(t: Timeouts, failures: u64) -> i64 {
+    let base = if t.reconnect_cooldown_ns <= 0 { 2000000000 } else { t.reconnect_cooldown_ns }
+    let max = if t.max_cooldown_ns <= 0 { 30000000000 } else { t.max_cooldown_ns }
+    if max < base {
+        max = base
+    }
+    let backoff = base
+    let i = 1u64
+    while i < failures && backoff < max {
+        backoff = backoff * 2
+        i = i + 1u64
+    }
+    if backoff > max { max } else { backoff }
+}
+
+/// Mirrors Go's path.Join for the client's relative-path resolution.
+priv fn join_path(base: str, child: str) -> str {
+    std.path.normalize(std.path.join(base, child))
+}
+
+/// Go: resolvePath without the workdir lookup.
+priv fn resolve_in(dir: str, path: str) -> str {
+    if path.is_empty() || std.path.is_abs_in(.Posix, path) || dir.is_empty() {
+        return path.clone()
+    }
+    join_path(dir, path)
+}

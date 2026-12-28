@@ -1,0 +1,1048 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of the local side of remote_copy: internal/mcp/local_copy_open_unix.go plus the
+// endpoint, root and read helpers in internal/mcp/server.go:40-470. Every local path is opened
+// relative to a pinned descriptor of the local workdir, one component at a time without following
+// symbolic links, so a concurrent symlink swap cannot redirect a copy outside the workdir.
+//
+// Deviations:
+// - Go commits a new destination with renameat2(RENAME_NOREPLACE)/renameatx_np(RENAME_EXCL) on the
+//   pinned parent (local_copy_rename_{linux,darwin}.go). Blood's std exposes no dirfd-relative
+//   no-replace rename, so the staged file is hard-linked into place with linkat (which also fails
+//   EEXIST) and the staged name is then unlinked.
+// - Go exchanges files with renameat2(RENAME_EXCHANGE)/renameatx_np(RENAME_SWAP) on the pinned
+//   parent descriptor. std.os.exchange is path based, so Linux addresses the pinned parent through
+//   /proc/self/fd/<fd>, and macOS uses the parent's path after verifying it still names the pinned
+//   directory.
+// - There is no context cancellation (Go checks ctx.Err() between steps).
+// - The Windows variant (local_copy_open_other.go) is not ported.
+
+@derive(std.Eq, std.Show)
+pub struct LocalCopyError {
+    pub message: str
+}
+
+/// A test hook failed; its message is wrapped like Go wraps the hook's error.
+@derive(std.Eq, std.Show)
+pub struct LocalCopyHookError {
+    pub message: str
+}
+
+/// The parent of a local path is missing and was not created.
+@derive(Copy, std.Eq, std.Show)
+priv struct LocalCopyMissing {}
+
+/// Race-injection seam for tests (Go `localCopyReadHooks`/`localCopyWriteHooks`).
+priv service LocalCopyHooks {
+    fn after_parent_open() fails { LocalCopyHookError }
+    fn after_stat() fails { LocalCopyHookError }
+    fn after_temp_created() fails { LocalCopyHookError }
+    fn before_install() fails { LocalCopyHookError }
+    fn after_install() fails { LocalCopyHookError }
+}
+
+priv layer LocalCopyHooks.None: LocalCopyHooks {
+    fn after_parent_open() {}
+    fn after_stat() {}
+    fn after_temp_created() {}
+    fn before_install() {}
+    fn after_install() {}
+}
+
+priv const local_copy_mode_type: u32 = 0o170000u32
+priv const local_copy_mode_regular: u32 = 0o100000u32
+priv const local_copy_mode_symlink: u32 = 0o120000u32
+priv const local_copy_chunk: u64 = 65536u64
+
+/// Go `localCopyCandidate`: the cleaned absolute path for `value` under `root`, refusing lexical
+/// escapes.
+pub fn local_copy_candidate(root: str, value: str) -> str fails { LocalCopyError } {
+    let candidate = if value.starts_with("/") {
+        std.path.normalize(value)
+    } else {
+        std.path.normalize(std.path.join(root, value))
+    }
+    let rel = std.path.relative(root, candidate)
+    if rel == ".." || rel.starts_with("../") || rel.starts_with("/") {
+        fail LocalCopyError {
+            message: "local path ${gh_copilot_codespace.gotext.quote(value)} escapes local workdir ${gh_copilot_codespace.gotext.quote(root)}",
+        }
+    }
+    candidate
+}
+
+// --- rooted parent walk ---
+
+priv linear struct LocalCopyParent {
+    dir: std.os.DirFd,
+    name: str,
+    display: str,
+}
+
+priv fn close_local_copy_parent(move parent: LocalCopyParent) needs { std.os.Libc } {
+    let LocalCopyParent { dir, name: _, display: _ } = move parent
+    dir.close_quiet()
+}
+
+/// Go `openLocalCopyRootedParent`: opens the parent directory of `value` relative to a descriptor
+/// for `root`, refusing symlinked or non-directory components. Fails `LocalCopyMissing` when a
+/// parent is absent and `create` is false; with `create` missing parents are made 0755.
+priv fn open_local_copy_parent(root: str, value: str, create: bool) -> LocalCopyParent needs { std.os.Libc } fails { LocalCopyError, LocalCopyMissing } {
+    let display = local_copy_candidate(root, value)?
+    let rel = std.path.relative(root, display)
+    let parts = rel.split("/")
+    for part in parts {
+        if part.is_empty() || part == ".." {
+            fail LocalCopyError { message: "local path ${gh_copilot_codespace.gotext.quote(value)} is invalid" }
+        }
+    }
+    let current = try {
+        std.os.DirFd.open_dir_nofollow(root)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError {
+            message: "opening local workdir ${gh_copilot_codespace.gotext.quote(root)}: ${gh_copilot_codespace.gotext.errno_code(code)}",
+        },
+    }
+    walk_local_copy_parent(current, parts, 0u64, create, root, value, display)?
+}
+
+priv fn walk_local_copy_parent(
+    move current: std.os.DirFd,
+    parts: view Vec<str>,
+    idx: u64,
+    create: bool,
+    root: str,
+    value: str,
+    display: str,
+) -> LocalCopyParent needs { std.os.Libc } fails { LocalCopyError, LocalCopyMissing } {
+    if idx + 1 >= parts.len() {
+        return LocalCopyParent { dir: current, name: parts[idx].clone(), display: display.clone() }
+    }
+    let next = open_local_copy_child(current, parts[idx], create, root, value)?
+    walk_local_copy_parent(next, parts, idx + 1, create, root, value, display)?
+}
+
+/// Opens directory `part` under `current` (always closing `current`).
+priv fn open_local_copy_child(
+    move current: std.os.DirFd,
+    part: str,
+    create: bool,
+    root: str,
+    value: str,
+) -> std.os.DirFd needs { std.os.Libc } fails { LocalCopyError, LocalCopyMissing } {
+    defer std.os.DirFd.close_quiet(move current)
+    try {
+        current.borrow_dir().open_dir_at_nofollow(part)?
+    } catch {
+        std.os.Errno { code } => {
+            if !(create && code == std.os.ENOENT) {
+                if !create && code == std.os.ENOENT {
+                    fail LocalCopyMissing {}
+                }
+                fail local_copy_child_error(code, part, root, value)
+            }
+            let _ = try {
+                current.borrow_dir().mkdir_at_bytes(std.bytes.of_str(part), 0o755u32)?
+            } catch {
+                std.os.Errno { code: mk } => {
+                    if mk != std.os.EEXIST {
+                        fail LocalCopyError {
+                            message: "creating local destination parent ${gh_copilot_codespace.gotext.quote(part)}: ${gh_copilot_codespace.gotext.errno_code(mk)}",
+                        }
+                    }
+                },
+            }
+            try {
+                current.borrow_dir().open_dir_at_nofollow(part)?
+            } catch {
+                std.os.Errno { code: again } => fail local_copy_child_error(again, part, root, value),
+            }
+        },
+    }
+}
+
+priv fn local_copy_child_error(code: i32, part: str, root: str, value: str) -> LocalCopyError {
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return LocalCopyError {
+            message: "local path ${gh_copilot_codespace.gotext.quote(value)} escapes local workdir ${gh_copilot_codespace.gotext.quote(root)} through a symbolic link or non-directory parent",
+        }
+    }
+    LocalCopyError { message: "opening local path parent ${gh_copilot_codespace.gotext.quote(part)}: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+}
+
+priv fn local_copy_open_flags() -> i32 {
+    std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+}
+
+priv fn local_copy_type(st: std.sys.CStat) -> u32 {
+    std.sys.stat_mode(st).to_u32() & local_copy_mode_type
+}
+
+// --- source ---
+
+/// An opened, validated local source file.
+priv linear struct LocalCopySource {
+    fd: std.os.Fd,
+    display: str,
+}
+
+priv fn close_local_copy_source(move src: LocalCopySource) needs { std.os.Libc } {
+    let LocalCopySource { fd, display: _ } = move src
+    std.os.close_quiet(fd)
+}
+
+/// Go `openLocalCopySourceRooted`: opens `value` under `root` as a regular, non-symlinked file no
+/// larger than the transfer limit.
+priv fn open_local_copy_source(root: str, value: str) -> LocalCopySource needs { std.os.Libc, LocalCopyHooks } fails { LocalCopyError } {
+    let parent = try {
+        open_local_copy_parent(root, value, false)?
+    } catch {
+        LocalCopyError { message } => fail LocalCopyError { message: "reading local source: $message" },
+        LocalCopyMissing { .. } => fail LocalCopyError {
+            message: "reading local source: ${std.path.normalize(std.path.join(root, value))} does not exist",
+        },
+    }
+    defer close_local_copy_parent(move parent)
+    try {
+        LocalCopyHooks.after_parent_open()?
+    } catch {
+        LocalCopyHookError { message } => fail LocalCopyError { message: "reading local source: after opening parent: $message" },
+    }
+    let fd = try {
+        parent.dir.borrow_dir().open_at_bytes(std.bytes.of_str(parent.name), local_copy_open_flags(), 0u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                fail LocalCopyError { message: "reading local source: ${parent.display} is a symbolic link" }
+            }
+            fail LocalCopyError { message: "reading local source: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+        },
+    }
+    let checked: Option<LocalCopyError> = try {
+        check_local_copy_source(fd, parent.display)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if checked is .Some(e) {
+        std.os.close_quiet(fd)
+        fail e
+    }
+    LocalCopySource { fd, display: parent.display.clone() }
+}
+
+priv fn check_local_copy_source(fd: view std.os.Fd, display: str) needs { std.os.Libc } fails { LocalCopyError } {
+    let st = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "reading local source: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    if local_copy_type(st) != local_copy_mode_regular {
+        fail LocalCopyError { message: "reading local source: $display is not a regular file" }
+    }
+    let size = std.sys.stat_size(st)
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    if size > max.to_i64() {
+        fail LocalCopyError {
+            message: "ssh: file transfer exceeds safe maximum: local source has $size bytes, maximum is $max",
+        }
+    }
+}
+
+/// Go `readOpenedLocalCopySource`: reads at most one byte past the transfer limit and refuses a
+/// source that grew beyond it.
+priv fn read_local_copy_source(src: view LocalCopySource) -> std.bytes.Bytes needs { std.os.Libc, LocalCopyHooks } fails { LocalCopyError } {
+    try {
+        LocalCopyHooks.after_stat()?
+    } catch {
+        LocalCopyHookError { message } => fail LocalCopyError { message: "reading local source: $message" },
+    }
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    let content = std.bytes.Bytes.new()
+    let buf = std.Vec.zeroed_u8(local_copy_chunk)
+    loop {
+        let n = try {
+            std.os.read(src.fd, mut buf)?
+        } catch {
+            std.os.Errno { code } => fail LocalCopyError { message: "reading local source: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+        }
+        if n == 0 {
+            break
+        }
+        content.push_bytes(buf.view_range(0u64, n))
+        if content.len() > max {
+            fail LocalCopyError {
+                message: "ssh: file transfer exceeds safe maximum: local source grew beyond $max bytes",
+            }
+        }
+    }
+    content
+}
+
+/// Reads the local source `value` under `root` (Go `readLocalCopySourceRootedWithHooks`).
+priv fn read_local_copy_source_rooted(root: str, value: str) -> std.bytes.Bytes needs { std.os.Libc, LocalCopyHooks } fails { LocalCopyError } {
+    let src = open_local_copy_source(root, value)?
+    defer close_local_copy_source(move src)
+    read_local_copy_source(src)?
+}
+
+// --- destination inspection ---
+
+/// Go `localCopyDestinationState`.
+@derive(std.Eq, std.Show)
+priv struct LocalCopyState {
+    exists: bool = false,
+    device: u64 = 0,
+    inode: u64 = 0,
+    mode: u32 = 0,
+    size: i64 = 0,
+    digest: Vec<u8> = [],
+}
+
+priv fn LocalCopyState.permissions(s: view LocalCopyState) -> u32 {
+    if !s.exists { 0o644u32 } else { s.mode & 0o777u32 }
+}
+
+/// Go `inspectLocalCopyDestinationRooted`: the display path and whether a regular file exists
+/// there; a missing parent means it does not exist.
+pub fn inspect_local_copy_destination(root: str, value: str) -> (str, bool) needs { std.os.Libc } fails { LocalCopyError } {
+    let parent = try {
+        open_local_copy_parent(root, value, false)?
+    } catch {
+        LocalCopyError { message } => fail LocalCopyError { message },
+        LocalCopyMissing { .. } => return (local_copy_candidate(root, value)?, false),
+    }
+    defer close_local_copy_parent(move parent)
+    let st = try {
+        parent.dir.borrow_dir().fstatat(parent.name, std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return (parent.display.clone(), false)
+            }
+            fail LocalCopyError {
+                message: "checking local destination ${gh_copilot_codespace.gotext.quote(parent.display)}: ${gh_copilot_codespace.gotext.errno_code(code)}",
+            }
+        },
+    }
+    let kind = local_copy_type(st)
+    if kind == local_copy_mode_symlink {
+        fail LocalCopyError { message: "local destination ${gh_copilot_codespace.gotext.quote(parent.display)} is a symbolic link" }
+    }
+    if kind != local_copy_mode_regular {
+        fail LocalCopyError { message: "destination ${parent.display} is not a regular file" }
+    }
+    (parent.display.clone(), true)
+}
+
+/// Go `snapshotLocalCopyDestinationAt`: identity, mode, size and digest of the regular file `name`
+/// in the pinned parent, or a non-existing state when it is absent.
+priv fn snapshot_local_copy(parent: view LocalCopyParent, name: str) -> LocalCopyState needs { std.os.Libc } fails { LocalCopyError } {
+    let quoted = gh_copilot_codespace.gotext.quote(parent.display)
+    let fd = try {
+        parent.dir.borrow_dir().open_at_bytes(std.bytes.of_str(name), local_copy_open_flags(), 0u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return LocalCopyState {}
+            }
+            if code == std.os.ELOOP {
+                fail LocalCopyError { message: "local destination $quoted is a symbolic link" }
+            }
+            fail LocalCopyError { message: "checking local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let before = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "checking local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    if local_copy_type(before) != local_copy_mode_regular {
+        fail LocalCopyError { message: "destination ${parent.display} is not a regular file" }
+    }
+    let digest = std.crypto.Sha256.new()
+    let buf = std.Vec.zeroed_u8(local_copy_chunk)
+    loop {
+        let n = try {
+            std.os.read(fd, mut buf)?
+        } catch {
+            std.os.Errno { code } => fail LocalCopyError { message: "reading local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+        }
+        if n == 0 {
+            break
+        }
+        digest.update(buf.view_range(0u64, n))
+    }
+    let after = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "checking local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    if !same_local_copy_stat(before, after) {
+        fail LocalCopyError { message: "local destination $quoted changed while staging" }
+    }
+    local_copy_state(after, mut digest)
+}
+
+priv fn same_local_copy_stat(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b)
+        && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+        && std.sys.stat_mode(a) == std.sys.stat_mode(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b)
+}
+
+priv fn local_copy_state(st: std.sys.CStat, mut digest: std.crypto.Sha256) -> LocalCopyState {
+    let sum = std.Vec.zeroed_u8(32u64)
+    digest.finish_into(mut sum)
+    LocalCopyState {
+        exists: true,
+        device: std.sys.stat_dev(st),
+        inode: std.sys.stat_ino(st),
+        mode: std.sys.stat_mode(st).to_u32(),
+        size: std.sys.stat_size(st),
+        digest: sum,
+    }
+}
+
+// --- staged files ---
+
+priv linear struct LocalCopyTemp {
+    fd: std.os.Fd,
+    name: str,
+}
+
+/// Go `randomLocalCopyName`.
+priv fn random_local_copy_name(suffix: str) -> str needs { std.sys.Random } fails { LocalCopyError } {
+    let random = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: gh_copilot_codespace.gotext.errno_code(code) },
+    }
+    ".copilot-${std.text.to_hex(random)}$suffix"
+}
+
+/// Go `createLocalCopyNamedTemp`: an exclusively created, never-followed file in the pinned parent.
+priv fn create_local_copy_temp(parent: view LocalCopyParent, mode: u32, suffix: str) -> LocalCopyTemp needs { std.os.Libc, std.sys.Random } fails { LocalCopyError } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let attempt = 0u64
+    while attempt < 100 {
+        attempt = attempt + 1
+        let name = random_local_copy_name(suffix)?
+        let fd = try {
+            parent.dir.borrow_dir().open_at_bytes(std.bytes.of_str(name), flags, mode)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST {
+                    continue
+                }
+                fail LocalCopyError { message: gh_copilot_codespace.gotext.errno_code(code) }
+            },
+        }
+        return LocalCopyTemp { fd, name }
+    }
+    fail LocalCopyError { message: "could not reserve staged local destination" }
+}
+
+priv fn unlink_local_copy_quiet(parent: view LocalCopyParent, name: str) needs { std.os.Libc } {
+    if name.is_empty() {
+        return
+    }
+    let _ = try parent.dir.borrow_dir().unlink_at(name, 0)
+}
+
+/// Go `createLocalCopyRecovery`: copies the destination into a `.recover` file, verifying that the
+/// copied bytes and identity still match `expected`.
+priv fn create_local_copy_recovery(parent: view LocalCopyParent, expected: view LocalCopyState) -> str needs { std.os.Libc, std.sys.Random } fails { LocalCopyError } {
+    let recovery = try {
+        create_local_copy_temp(parent, expected.permissions(), ".recover")?
+    } catch {
+        LocalCopyError { message } => fail LocalCopyError { message: "creating local destination recovery snapshot: $message" },
+    }
+    let LocalCopyTemp { fd, name } = move recovery
+    let copied: Option<LocalCopyError> = try {
+        fill_local_copy_recovery(parent, fd, expected)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if copied is .Some(e) {
+        std.os.close_quiet(fd)
+        unlink_local_copy_quiet(parent, name)
+        fail e
+    }
+    let closed: Option<i32> = try {
+        std.os.close(fd)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if closed is .Some(code) {
+        unlink_local_copy_quiet(parent, name)
+        fail LocalCopyError { message: "creating local destination recovery snapshot: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+    }
+    name
+}
+
+priv fn fill_local_copy_recovery(parent: view LocalCopyParent, out: view std.os.Fd, expected: view LocalCopyState) needs { std.os.Libc } fails { LocalCopyError } {
+    let quoted = gh_copilot_codespace.gotext.quote(parent.display)
+    let src = try {
+        parent.dir.borrow_dir().open_at_bytes(std.bytes.of_str(parent.name), local_copy_open_flags(), 0u32)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "local destination $quoted changed while staging: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    defer std.os.close_quiet(move src)
+    let before = try {
+        src.fstat()?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "checking local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    if local_copy_type(before) != local_copy_mode_regular {
+        fail LocalCopyError { message: "destination ${parent.display} is not a regular file" }
+    }
+    let digest = std.crypto.Sha256.new()
+    let buf = std.Vec.zeroed_u8(local_copy_chunk)
+    loop {
+        let n = try {
+            std.os.read(src, mut buf)?
+        } catch {
+            std.os.Errno { code } => fail LocalCopyError { message: "creating local destination recovery snapshot: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+        }
+        if n == 0 {
+            break
+        }
+        try {
+            std.os.write_all(out, buf.view_range(0u64, n))?
+        } catch {
+            std.os.Errno { code } => fail LocalCopyError { message: "creating local destination recovery snapshot: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+        }
+        digest.update(buf.view_range(0u64, n))
+    }
+    let after = try {
+        src.fstat()?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "checking local destination $quoted: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+    let actual = local_copy_state(after, mut digest)
+    if !same_local_copy_stat(before, after) || actual != expected {
+        fail LocalCopyError { message: "local destination $quoted changed while staging" }
+    }
+    try {
+        std.os.fchmod(out.borrow().raw_fd(), expected.permissions())?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "creating local destination recovery snapshot: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+}
+
+/// Writes `content` to the staged file and applies `mode` (Go `writeLocalCopyContent` + Chmod +
+/// Close).
+priv fn finish_local_copy_temp(move fd: std.os.Fd, content: [u8], mode: u32) needs { std.os.Libc, LocalCopyHooks } fails { LocalCopyError } {
+    let written: Option<LocalCopyError> = try {
+        fill_local_copy_temp(fd, content, mode)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if written is .Some(e) {
+        std.os.close_quiet(fd)
+        fail e
+    }
+    try {
+        std.os.close(fd)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: gh_copilot_codespace.gotext.errno_code(code) },
+    }
+}
+
+priv fn fill_local_copy_temp(fd: view std.os.Fd, content: [u8], mode: u32) needs { std.os.Libc, LocalCopyHooks } fails { LocalCopyError } {
+    try {
+        LocalCopyHooks.after_temp_created()?
+    } catch {
+        LocalCopyHookError { message } => fail LocalCopyError { message: "after creating staged local destination: $message" },
+    }
+    try {
+        std.os.write_all(fd, content)?
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: gh_copilot_codespace.gotext.errno_code(code) },
+    }
+}
+
+/// Removes the staged file unless it was committed, and the recovery file unless preserved (the
+/// deferred cleanup in Go `writeLocalFileAtomicRootedWithHooks`).
+priv fn cleanup_local_copy_write(
+    parent: view LocalCopyParent,
+    temp_name: str,
+    committed: bool,
+    recovery_name: str,
+    preserve_recovery: bool,
+) needs { std.os.Libc } {
+    if !committed {
+        unlink_local_copy_quiet(parent, temp_name)
+    }
+    if !recovery_name.is_empty() && !preserve_recovery {
+        unlink_local_copy_quiet(parent, recovery_name)
+    }
+}
+
+/// The path through which `std.os.exchange` reaches entries of the pinned parent.
+priv fn local_copy_parent_path(parent: view LocalCopyParent) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        return "/proc/self/fd/${parent.dir.raw_fd()}"
+    }
+    let path = std.path.parent(parent.display) ?? "/"
+    let named = std.os.DirFd.open_dir(path)?
+    defer std.os.DirFd.close_quiet(move named)
+    let a = parent.dir.borrow().fstat()?
+    let b = named.borrow().fstat()?
+    if std.sys.stat_dev(a) != std.sys.stat_dev(b) || std.sys.stat_ino(a) != std.sys.stat_ino(b) {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    path
+}
+
+/// Atomically exchanges the entries `a` and `b` of the pinned parent.
+priv fn exchange_local_copy(parent: view LocalCopyParent, a: str, b: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let base = local_copy_parent_path(parent)?
+    std.os.exchange("$base/$a", "$base/$b")?
+}
+
+/// Installs the staged `temp` as `name` only if `name` does not exist.
+priv fn commit_local_copy_no_replace(parent: view LocalCopyParent, temp: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = parent.dir.borrow_dir()
+    std.os.BorrowedDirFd.link_at_bytes(dir, std.bytes.of_str(temp), dir, std.bytes.of_str(parent.name), 0)?
+    unlink_local_copy_quiet(parent, temp)
+}
+
+/// Writes `content` to `value` under `root` atomically (Go `writeLocalFileAtomicRootedWithHooks`
+/// without hooks).
+pub fn write_local_file_atomic_rooted(root: str, value: str, content: [u8], overwrite: bool) needs { std.os.Libc, std.sys.Random } fails { LocalCopyError } {
+    provide { LocalCopyHooks.None } {
+        write_local_file_atomic_rooted_with_hooks(root, value, content, overwrite)?
+    }
+}
+
+priv fn write_local_file_atomic_rooted_with_hooks(
+    root: str,
+    value: str,
+    content: [u8],
+    overwrite: bool,
+) needs { std.os.Libc, std.sys.Random, LocalCopyHooks } fails { LocalCopyError } {
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    if content.len > max {
+        fail LocalCopyError {
+            message: "ssh: file transfer exceeds safe maximum: local destination has ${content.len} bytes, maximum is $max",
+        }
+    }
+    let parent = try {
+        open_local_copy_parent(root, value, true)?
+    } catch {
+        LocalCopyError { message } => fail LocalCopyError { message },
+        LocalCopyMissing { .. } => fail LocalCopyError { message: "local path ${gh_copilot_codespace.gotext.quote(value)} is invalid" },
+    }
+    defer close_local_copy_parent(move parent)
+    try {
+        LocalCopyHooks.after_parent_open()?
+    } catch {
+        LocalCopyHookError { message } => fail LocalCopyError { message: "after opening local destination parent: $message" },
+    }
+
+    let destination = snapshot_local_copy(parent, parent.name)?
+    if destination.exists && !overwrite {
+        fail LocalCopyError { message: "destination ${parent.display} already exists" }
+    }
+    let quoted = gh_copilot_codespace.gotext.quote(parent.display)
+
+    let temp = create_local_copy_temp(parent, destination.permissions(), ".tmp")?
+    let LocalCopyTemp { fd, name: temp_name } = move temp
+    let committed = false
+    let recovery_name = ""
+    let preserve_recovery = false
+    defer cleanup_local_copy_write(parent, temp_name, committed, recovery_name, preserve_recovery)
+    finish_local_copy_temp(fd, content, destination.permissions())?
+
+    if destination.exists {
+        recovery_name = create_local_copy_recovery(parent, destination)?
+    }
+    try {
+        LocalCopyHooks.before_install()?
+    } catch {
+        LocalCopyHookError { message } => fail LocalCopyError { message: "before installing local destination: $message" },
+    }
+
+    if !destination.exists {
+        try {
+            commit_local_copy_no_replace(parent, temp_name)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST {
+                    fail LocalCopyError { message: "destination ${parent.display} already exists" }
+                }
+                fail LocalCopyError { message: "committing local destination: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+            },
+        }
+        committed = true
+        return
+    }
+
+    let dir = std.path.parent(parent.display) ?? "/"
+    let recovery_path = std.path.join(dir, recovery_name)
+    let current: Result<LocalCopyState, str> = try {
+        .Ok(snapshot_local_copy(parent, parent.name)?)
+    } catch {
+        LocalCopyError { message } => .Err(message),
+    }
+    match current {
+        .Err(message) => {
+            preserve_recovery = true
+            fail LocalCopyError { message: "local destination $quoted changed while staging: $message; recovery preserved at $recovery_path" }
+        },
+        .Ok(state) => {
+            if state != destination {
+                preserve_recovery = true
+                fail LocalCopyError { message: "local destination $quoted changed while staging; recovery preserved at $recovery_path" }
+            }
+        },
+    }
+    let staged = try {
+        snapshot_local_copy(parent, temp_name)?
+    } catch {
+        LocalCopyError { message } => fail LocalCopyError { message: "checking staged local destination: $message" },
+    }
+    try {
+        exchange_local_copy(parent, temp_name, parent.name)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "committing local destination: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+
+    let after_install: Option<str> = try {
+        LocalCopyHooks.after_install()?
+        .None
+    } catch {
+        LocalCopyHookError { message } => .Some(message),
+    }
+    let displaced: Result<LocalCopyState, str> = try {
+        .Ok(snapshot_local_copy(parent, temp_name)?)
+    } catch {
+        LocalCopyError { message } => .Err(message),
+    }
+    let live: Result<LocalCopyState, str> = try {
+        .Ok(snapshot_local_copy(parent, parent.name)?)
+    } catch {
+        LocalCopyError { message } => .Err(message),
+    }
+    let displaced_ok = displaced is .Ok(_) && displaced == .Ok(destination.clone())
+    let live_ok = live is .Ok(_) && live == .Ok(staged.clone())
+    if after_install is .Some(_) || !displaced_ok || !live_ok {
+        preserve_recovery = true
+        if live_ok {
+            let swapped = try {
+                exchange_local_copy(parent, temp_name, parent.name)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if swapped {
+                if after_install is .Some(message) && displaced_ok {
+                    preserve_recovery = false
+                    fail LocalCopyError { message: "after installing local destination: $message" }
+                }
+                if displaced is .Err(message) {
+                    fail LocalCopyError {
+                        message: "local destination $quoted changed during atomic replacement: $message; recovery preserved at $recovery_path",
+                    }
+                }
+                fail LocalCopyError { message: "local destination $quoted changed during atomic replacement; recovery preserved at $recovery_path" }
+            }
+        }
+        committed = true
+        let displaced_path = std.path.join(dir, temp_name)
+        fail LocalCopyError {
+            message: "local destination $quoted changed during atomic replacement; recovery preserved at $recovery_path and displaced path preserved at $displaced_path",
+        }
+    }
+
+    committed = true
+    let cleaned: Option<i32> = try {
+        parent.dir.borrow_dir().unlink_at(temp_name, 0)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if cleaned is .Some(code) {
+        preserve_recovery = true
+        let displaced_path = std.path.join(dir, temp_name)
+        fail LocalCopyError {
+            message: "installed local destination but displaced destination cleanup failed; recovery preserved at $recovery_path and displaced path preserved at $displaced_path: ${gh_copilot_codespace.gotext.errno_code(code)}",
+        }
+    }
+    let recovered: Option<i32> = try {
+        parent.dir.borrow_dir().unlink_at(recovery_name, 0)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if recovered is .Some(code) {
+        preserve_recovery = true
+        fail LocalCopyError {
+            message: "installed local destination but recovery cleanup failed; recovery preserved at $recovery_path: ${gh_copilot_codespace.gotext.errno_code(code)}",
+        }
+    }
+    recovery_name = ""
+}
+
+// --- remote_copy ---
+
+/// Go `copyEndpoint`.
+@derive(std.Eq, std.Show)
+pub struct CopyEndpoint {
+    pub remote: bool = false,
+    pub alias: str = "",
+    pub path: str = "",
+}
+
+/// Go `parseCopyEndpoint`: a local path, or `cs://<alias>/<path>`.
+pub fn parse_copy_endpoint(value: str) -> CopyEndpoint fails { LocalCopyError } {
+    if value.trim().is_empty() {
+        fail LocalCopyError { message: "path is required" }
+    }
+    if !value.starts_with("cs://") {
+        return CopyEndpoint { path: value.clone() }
+    }
+    let rest = value[5..value.len()].clone()
+    let slash = try { std.text.find(rest, "/")? } catch { _ => fail LocalCopyError { message: "remote URI must be cs://<alias>/<path>" } }
+    let alias = rest[0..slash].clone()
+    let remote_path = rest[slash + 1..rest.len()].clone()
+    if remote_path.is_empty() {
+        fail LocalCopyError { message: "remote URI must include a path" }
+    }
+    CopyEndpoint { remote: true, alias, path: remote_path }
+}
+
+/// Go `resolveLocalRoot`: the absolute, symlink-resolved local workdir (the process cwd when
+/// `local_root` is empty).
+pub fn resolve_local_root(local_root: str) -> str needs { std.os.Libc, std.sys.FsSys } fails { LocalCopyError } {
+    let root = local_root.clone()
+    if root.is_empty() {
+        root = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind, .. } => fail LocalCopyError { message: "getting local workdir: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+    }
+    if !root.starts_with("/") {
+        let wd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind, .. } => fail LocalCopyError { message: "resolving local workdir: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+        root = std.path.join(wd, root)
+    }
+    let clean = std.path.normalize(root)
+    try {
+        std.os.physical_path(clean)?
+    } catch {
+        std.os.Errno { code } => fail LocalCopyError { message: "resolving local workdir symlinks: lstat $clean: ${gh_copilot_codespace.gotext.errno_code(code)}" },
+    }
+}
+
+
+/// Go `resolveRemoteCopyPath`: `value` joined to the Codespace's immutable workdir, refusing `..`.
+pub fn resolve_remote_copy_path(workdir: str, value: str) -> str fails { LocalCopyError } {
+    for segment in value.split("/") {
+        if segment == ".." {
+            fail LocalCopyError { message: "remote path ${gh_copilot_codespace.gotext.quote(value)} escapes codespace workdir" }
+        }
+    }
+    let clean = std.path.normalize("/${std.text.strip_prefix(value, "/") ?? value}")
+    let rel = std.text.strip_prefix(clean, "/") ?? clean
+    if rel.is_empty() || rel == "." {
+        fail LocalCopyError { message: "remote path is required" }
+    }
+    std.path.normalize(std.path.join(workdir, rel))
+}
+
+
+/// Go `remotePathExists`.
+priv fn remote_path_exists(path: str) -> bool needs { gh_copilot_codespace.remote.Remote } fails { LocalCopyError } {
+    let q = std.os.shell_quote(path)
+    let out = try {
+        gh_copilot_codespace.remote.Remote.run_bash("test -e $q || test -L $q", "/")?
+    } catch {
+        e => fail LocalCopyError { message: wrapped_error_message("checking remote destination", e) },
+    }
+    if out.exit_code == 0 {
+        return true
+    }
+    if out.exit_code == 1 {
+        return false
+    }
+    fail LocalCopyError { message: "checking remote destination failed (exit ${out.exit_code}): ${out.stderr.trim()}" }
+}
+
+/// Handles `remote_copy` (Go `remoteCopyHandler`).
+pub fn remote_copy_handler(
+    reg: view gh_copilot_codespace.registry.Registry,
+    local_root: str,
+    args: view std.json.Value,
+) -> ToolResult needs { std.os.Libc, std.sys.Random, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    provide { LocalCopyHooks.None } {
+        remote_copy_with_hooks(reg, local_root, args)
+    }
+}
+
+priv fn remote_copy_with_hooks(
+    reg: view gh_copilot_codespace.registry.Registry,
+    local_root: str,
+    args: view std.json.Value,
+) -> ToolResult needs { std.os.Libc, std.sys.Random, std.sys.FsSys, LocalCopyHooks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    let source = try { required_string(args, "source")? } catch { e => return tool_error(e.message) }
+    let destination = try { required_string(args, "destination")? } catch { e => return tool_error(e.message) }
+    let overwrite = optional_bool(args, "overwrite", false)
+
+    let src = try { parse_copy_endpoint(source)? } catch { e => return tool_error("source: ${e.message}") }
+    let dst = try { parse_copy_endpoint(destination)? } catch { e => return tool_error("destination: ${e.message}") }
+    if src.remote == dst.remote {
+        return tool_error("remote_copy requires exactly one local path and one cs:// remote path")
+    }
+    let root = try { resolve_local_root(local_root)? } catch { e => return tool_error(e.message) }
+    if src.remote {
+        return copy_from_remote(reg, root, src, dst, overwrite)
+    }
+    copy_to_remote(reg, root, src, dst, overwrite)
+}
+
+priv fn copy_to_remote(
+    reg: view gh_copilot_codespace.registry.Registry,
+    root: str,
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, LocalCopyHooks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log } {
+    let source = try { open_local_copy_source(root, src.path)? } catch { e => return tool_error(e.message) }
+    defer close_local_copy_source(move source)
+    let cs = try { reg.resolve(dst.alias)? } catch { e => return tool_error(e.message) }
+    defer gh_copilot_codespace.registry.ManagedCodespace.release(move cs)
+    match cs.backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => provide { gh_copilot_codespace.remote.Remote.Live(conn) } {
+            copy_to_remote_with(cs, source, dst, overwrite)
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } {
+            copy_to_remote_with(cs, source, dst, overwrite)
+        },
+    }
+}
+
+priv fn copy_to_remote_with(
+    cs: view gh_copilot_codespace.registry.ManagedCodespace,
+    source: view LocalCopySource,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, LocalCopyHooks, gh_copilot_codespace.remote.Remote } {
+    let remote_path = try { resolve_remote_copy_path(cs.info.workdir, dst.path)? } catch { e => return tool_error(e.message) }
+    if !overwrite {
+        let exists = try {
+            remote_path_exists(remote_path)?
+        } catch {
+            LocalCopyError { message } => return tool_error(message),
+        }
+        if exists {
+            return tool_error(
+                "destination $remote_path already exists on codespace ${gh_copilot_codespace.gotext.quote(cs.info.alias)}; set overwrite=true to replace it",
+            )
+        }
+    }
+    let content = try { read_local_copy_source(source)? } catch { e => return tool_error(e.message) }
+    let req = gh_copilot_codespace.remote.RootedWriteRequest {
+        path: remote_path.clone(),
+        root: cs.info.workdir.clone(),
+        data: std.enc.base64_str(content.view_of(), .Standard),
+        overwrite,
+    }
+    let _ = try {
+        gh_copilot_codespace.remote.Remote.write_file_rooted(req)?
+    } catch {
+        e => return tool_error_forf(e, "copy to codespace"),
+    }
+    tool_success("Copied ${source.display} to cs://${cs.info.alias}/${std.text.strip_prefix(dst.path, "/") ?? dst.path}")
+}
+
+priv fn copy_from_remote(
+    reg: view gh_copilot_codespace.registry.Registry,
+    root: str,
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, std.sys.Random, LocalCopyHooks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log } {
+    let cs = try { reg.resolve(src.alias)? } catch { e => return tool_error(e.message) }
+    defer gh_copilot_codespace.registry.ManagedCodespace.release(move cs)
+    match cs.backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => provide { gh_copilot_codespace.remote.Remote.Live(conn) } {
+            copy_from_remote_with(cs, root, src, dst, overwrite)
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } {
+            copy_from_remote_with(cs, root, src, dst, overwrite)
+        },
+    }
+}
+
+priv fn copy_from_remote_with(
+    cs: view gh_copilot_codespace.registry.ManagedCodespace,
+    root: str,
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, std.sys.Random, LocalCopyHooks, gh_copilot_codespace.remote.Remote } {
+    let remote_path = try { resolve_remote_copy_path(cs.info.workdir, src.path)? } catch { e => return tool_error(e.message) }
+    let inspected = try { inspect_local_copy_destination(root, dst.path)? } catch { e => return tool_error(e.message) }
+    let (local_path, exists) = inspected
+    if !overwrite && exists {
+        return tool_error("destination $local_path already exists locally; set overwrite=true to replace it")
+    }
+    let content = try {
+        gh_copilot_codespace.remote.Remote.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest {
+            path: remote_path.clone(),
+            root: cs.info.workdir.clone(),
+        })?
+    } catch {
+        e => return tool_error_forf(e, "copy from codespace"),
+    }
+    let _ = try {
+        write_local_file_atomic_rooted_with_hooks(root, dst.path, content.view_of(), overwrite)?
+    } catch {
+        e => return tool_error("writing local destination: ${e.message}"),
+    }
+    tool_success("Copied cs://${cs.info.alias}/${std.text.strip_prefix(src.path, "/") ?? src.path} to $local_path")
+}
+
+// --- Hook-free entry points for the workspace artifact tools ---
+
+priv fn read_local_file_rooted(root: str, value: str) -> std.bytes.Bytes needs { std.os.Libc } fails { LocalCopyError } {
+    provide { LocalCopyHooks.None } {
+        read_local_copy_source_rooted(root, value)?
+    }
+}
+
+priv fn copy_local_to_remote(
+    reg: view gh_copilot_codespace.registry.Registry,
+    root: str,
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    provide { LocalCopyHooks.None } {
+        copy_to_remote(reg, root, src, dst, overwrite)
+    }
+}
+
+priv fn copy_remote_to_local(
+    reg: view gh_copilot_codespace.registry.Registry,
+    root: str,
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    overwrite: bool,
+) -> ToolResult needs { std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    provide { LocalCopyHooks.None } {
+        copy_from_remote(reg, root, src, dst, overwrite)
+    }
+}

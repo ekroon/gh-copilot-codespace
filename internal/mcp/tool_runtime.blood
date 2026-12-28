@@ -1,0 +1,153 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/runtime.go `ToolRuntime`: the first-party Codespaces tools (remote_*,
+// open_shell and lifecycle) as plain definitions plus one transport-neutral call entry point.
+
+/// Go `ToolRuntime`. Linear: `share()` per concurrent holder and `release()` every handle.
+pub struct ToolRuntime {
+    registry: gh_copilot_codespace.registry.Registry,
+    policy: std.sync.Shared<std.sync.Mutex<CodespaceAccessPolicy>>,
+    selected_only: bool,
+    provisioners: Vec<gh_copilot_codespace.provisioner.Provisioner>,
+    local_workdir: str,
+    shell_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Go `NewToolRuntime`: the lifecycle tools are registered only when the access policy is not
+/// selected-only.
+pub fn ToolRuntime.new(reg: view gh_copilot_codespace.registry.Registry, cfg: LifecycleConfig) -> ToolRuntime {
+    let policy = cfg.access_policy.normalized()
+    ToolRuntime {
+        registry: reg.share(),
+        policy: std.sync.Shared.new_mutex<CodespaceAccessPolicy>(policy.clone()),
+        selected_only: policy.selected_only,
+        provisioners: cfg.provisioners.clone(),
+        local_workdir: cfg.local_workdir.clone(),
+        shell_seq: std.sync.Shared.new_atomic<u64>(0u64),
+    }
+}
+
+pub fn ToolRuntime.share(rt: view ToolRuntime) -> ToolRuntime {
+    ToolRuntime {
+        registry: rt.registry.share(),
+        policy: rt.policy.share(),
+        selected_only: rt.selected_only,
+        provisioners: rt.provisioners.clone(),
+        local_workdir: rt.local_workdir.clone(),
+        shell_seq: rt.shell_seq.share(),
+    }
+}
+
+pub fn ToolRuntime.release(move rt: ToolRuntime) needs { std.sys.Process } {
+    let ToolRuntime { registry, policy, selected_only: _, provisioners: _, local_workdir: _, shell_seq } = move rt
+    registry.release()
+    policy.release_mutex()
+    shell_seq.release_atomic()
+}
+
+/// The current access policy (Go `lifecycleState.accessPolicy`).
+pub fn ToolRuntime.access_policy(rt: view ToolRuntime) -> CodespaceAccessPolicy {
+    rt.policy.with_mutex { p => p.clone() }
+}
+
+/// Go `ToolRuntime.Definitions`, in registration order.
+pub fn ToolRuntime.definitions(rt: view ToolRuntime) -> Vec<ToolDefinition> {
+    let defs: Vec<ToolDefinition> = [
+        remote_view_tool(),
+        remote_edit_tool(),
+        remote_create_tool(),
+        remote_apply_patch_tool(),
+        remote_bash_tool(),
+        remote_grep_tool(),
+        remote_glob_tool(),
+        remote_write_bash_tool(),
+        remote_read_bash_tool(),
+        remote_stop_bash_tool(),
+        remote_list_bash_tool(),
+        remote_copy_tool(),
+        open_shell_tool(),
+        remote_cd_tool(),
+        remote_cwd_tool(),
+        list_codespaces_tool(),
+    ]
+    if !rt.selected_only {
+        defs.push(list_available_codespaces_tool())
+        defs.push(get_codespace_options_tool())
+        defs.push(create_codespace_tool())
+        defs.push(connect_codespace_tool())
+        defs.push(delete_codespace_tool())
+    }
+    defs
+}
+
+/// Whether `name` is a tool that runs against one resolved Codespace through `Remote`.
+pub fn is_codespace_tool(name: str) -> bool {
+    match name {
+        "remote_view" | "remote_edit" | "remote_create" | "remote_apply_patch" | "remote_bash" | "remote_grep" | "remote_glob" | "remote_write_bash" | "remote_read_bash" | "remote_stop_bash" | "remote_list_bash" | "remote_cd" | "remote_cwd" => true,
+        _ => false,
+    }
+}
+
+/// Invokes `name` with JSON object `args`. Operational failures are error results; only an
+/// unregistered tool fails.
+pub fn ToolRuntime.call_tool(rt: view ToolRuntime, name: str, args: view std.json.Value) -> ToolResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    CodespaceConnector,
+    TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} fails { UnknownTool } {
+    if is_codespace_tool(name) {
+        let cs = try { rt.registry.resolve(optional_string(args, "codespace"))? } catch { e => return tool_error(e.message) }
+        let result = run_remote_tool(cs, name, args, rt.shell_seq)
+        cs.release()
+        return result ?? tool_error("unknown tool ${gh_copilot_codespace.gotext.quote(name)}")
+    }
+    match name {
+        "remote_copy" => return remote_copy_handler(rt.registry, rt.local_workdir, args),
+        "open_shell" => {
+            let cs = try { rt.registry.resolve(optional_string(args, "codespace"))? } catch { e => return tool_error(e.message) }
+            let codespace_name = cs.info.name.clone()
+            cs.release()
+            return open_shell_handler(codespace_name)
+        },
+        "list_codespaces" => return list_codespaces_handler(rt.registry),
+        _ => (),
+    }
+    if !rt.selected_only {
+        match name {
+            "list_available_codespaces" => return list_available_codespaces_handler(rt.access_policy()),
+            "get_codespace_options" => return get_codespace_options_handler(args),
+            "create_codespace" => return create_codespace_handler(rt.registry, rt.policy, rt.provisioners.clone(), args),
+            "connect_codespace" => return connect_codespace_handler(rt.registry, rt.policy, rt.provisioners.clone(), args),
+            "delete_codespace" => return delete_codespace_handler(rt.registry, rt.policy, args),
+            _ => (),
+        }
+    }
+    fail UnknownTool { name: name.clone() }
+}
+
+/// Go `ToolRuntime.Call`: `call_tool` adapted to the extension host's result shape.
+pub fn ToolRuntime.call(rt: view ToolRuntime, name: str, args: view std.json.Value) -> RuntimeCallResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    CodespaceConnector,
+    TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} fails { UnknownTool } {
+    call_result_from(rt.call_tool(name, args)?)
+}

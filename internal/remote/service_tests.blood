@@ -1,0 +1,21 @@
+namespace gh_copilot_codespace.remote
+
+test "a reconnected loss with unknown outcome allows only read-only retries" {
+    let lost = ConnectionLost { cause: "EOF", reconnected: true, outcome_unknown: true }
+    assert lost.summary() == "daemonclient: connection to the Codespace was lost (EOF) and the Codespace was automatically woken when needed before a new daemon connection was established. This operation was not retried and its outcome may be unknown. Retry read-only operations. Inspect remote state before repeating mutations."
+}
+
+test "a reconnected loss before sending is safe to retry" {
+    let lost = ConnectionLost { cause: "EOF", reconnected: true }
+    assert lost.summary() == "daemonclient: connection to the Codespace was lost (EOF) and the Codespace was automatically woken when needed before a new daemon connection was established. This operation was not sent and was not retried; it is safe to retry."
+}
+
+test "a failed reconnect reports its error and asks to retry later" {
+    let lost = ConnectionLost { cause: "EOF", reconnect_error: "codespace is stopped", outcome_unknown: true }
+    assert lost.summary() == "daemonclient: connection to the Codespace was lost (EOF) and automatic wake/reconnect failed: codespace is stopped. This operation was not retried and its outcome may be unknown. Inspect remote state before repeating mutations. Retry later or reconnect the Codespace."
+}
+
+test "a loss without a connection or cause still asks to retry later" {
+    let lost = ConnectionLost {}
+    assert RemoteError.ConnectionLost { lost }.message() == "daemonclient: connection to the Codespace was lost and no daemon connection is available. This operation was not sent and was not retried. Retry later or reconnect the Codespace."
+}

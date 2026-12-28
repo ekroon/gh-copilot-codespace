@@ -1,0 +1,577 @@
+namespace gh_copilot_codespace.daemon
+
+// In-process server tests (`daemon_test.go`, `daemon_integration_test.go`): the daemon serves
+// `DaemonIo.Channels`, so each test writes raw frame bytes and reads response lines. Filesystem
+// verbs run against `FsVerbs.Scripted`; the real operations are covered by fsops.
+
+/// Scripted filesystem operations: fixed results, with failures selected by path.
+pub layer FsVerbs.Scripted: FsVerbs {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.fsops.FsError } {
+        if req.path == "/denied" {
+            fail gh_copilot_codespace.fsops.FsError { kind: .Failed, message: "open /denied: permission denied" }
+        }
+        if req.path == "/canceled" {
+            fail gh_copilot_codespace.fsops.FsError { kind: .Canceled, message: "context canceled" }
+        }
+        gh_copilot_codespace.remote.ViewResult { kind: "file", content: "2. b\n3. c\n" }
+    }
+    fn read_file(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.fsops.FsError } {
+        std.bytes.Bytes.from_vec(std.bytes.of_str("hi\n"))
+    }
+    fn write_file(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        5
+    }
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        if old_str == "absent" {
+            fail gh_copilot_codespace.fsops.FsError { kind: .BadRequest, message: "old_str not found in $path" }
+        }
+        1
+    }
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.fsops.FsError } {
+        content.len()
+    }
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.remote.GrepResult { output: "a.txt:1:${req.pattern}" }
+    }
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.fsops.FsError } {
+        gh_copilot_codespace.remote.GlobResult { output: "a.txt" }
+    }
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.fsops.FsError } {
+        fail gh_copilot_codespace.fsops.FsError { kind: .BadRequest, message: "invalid patch: missing *** Begin Patch" }
+    }
+}
+
+priv fn test_config(secrets_path: str) -> DaemonConfig needs { std.sys.Env, std.sys.Clock } {
+    DaemonConfig { secrets_path: secrets_path.clone(), cgroup_root: "", pid: 4242, started_at: rfc3339_now(), env: ProcessEnv.current() }
+}
+
+/// Serves until end of input; returns the stream error, if any.
+priv fn serve_test(move config: DaemonConfig) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, DaemonIo, FsVerbs } {
+    try {
+        serve(config, false)?
+        Option.None<str>
+    } catch {
+        DaemonIoError { message } => Option.Some(message),
+    }
+}
+
+priv fn send_text(input: std.sync.Channel<Vec<u8>>, text: str) {
+    let _ = input.send(std.bytes.of_str(text))
+}
+
+priv fn request_line(id: u64, verb: str, params: str) -> str {
+    let frame = gh_copilot_codespace.daemonproto.Frame.request(id, verb, params, "") ?? gh_copilot_codespace.daemonproto.Frame { frame_type: "invalid" }
+    gh_copilot_codespace.daemonproto.encode_line(frame)
+}
+
+priv fn send_request(input: std.sync.Channel<Vec<u8>>, id: u64, verb: str, params: str) {
+    send_text(input, request_line(id, verb, params))
+}
+
+/// The next output frame, or a frame of type `timeout` after ten seconds.
+priv fn next_frame(output: std.sync.Channel<str>) -> gh_copilot_codespace.daemonproto.Frame {
+    let line = output.recv_timeout(10 * second_ns).unwrap_or("")
+    let frames = try {
+        gh_copilot_codespace.daemonproto.decode_frames(line)?
+    } catch {
+        std.json.Bad { .. } => Vec.new<gh_copilot_codespace.daemonproto.Frame>(),
+    }
+    if frames.is_empty() {
+        return gh_copilot_codespace.daemonproto.Frame { frame_type: "timeout" }
+    }
+    frames[0].clone()
+}
+
+priv fn error_code(frame: gh_copilot_codespace.daemonproto.Frame) -> str {
+    match frame.error {
+        .Some(e) => e.code.clone(),
+        .None => "",
+    }
+}
+
+priv fn error_message(frame: gh_copilot_codespace.daemonproto.Frame) -> str {
+    match frame.error {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn expect_hello(output: std.sync.Channel<str>) {
+    let hello = next_frame(output)
+    assert hello.frame_type == gh_copilot_codespace.daemonproto.type_hello
+    assert hello.version == gh_copilot_codespace.daemonproto.protocol_version
+    assert hello.verbs == advertised_verbs(false)
+}
+
+priv fn run_bash_result(frame: gh_copilot_codespace.daemonproto.Frame) -> gh_copilot_codespace.daemonproto.RunBashResult {
+    assert frame.error.is_none()
+    std.json.decode<gh_copilot_codespace.daemonproto.RunBashResult>(frame.result) ?? gh_copilot_codespace.daemonproto.RunBashResult { exit_code: -99 }
+}
+
+priv fn b64(value: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(value).view_of(), std.enc.Base64.Standard)
+}
+
+priv fn write_secrets(path: str, secret: str, token: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, "DAEMON_TEST_SECRET=${b64(secret)}\nGITHUB_TOKEN=${b64(token)}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn process_alive(pid: str) -> bool needs { std.sys.Process } {
+    let .Some(n) = parse_int(pid) else { return false }
+    try {
+        std.sys.Process.kill(n.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+test "advertised verbs drop process sessions without cgroup support" {
+    assert advertised_verbs(true) == gh_copilot_codespace.daemonproto.all_verbs()
+    let without = advertised_verbs(false)
+    assert without.len() + 1 == gh_copilot_codespace.daemonproto.all_verbs().len()
+    assert !without.contains(gh_copilot_codespace.daemonproto.verb_start_process_session)
+    assert without.contains(gh_copilot_codespace.daemonproto.verb_start_session)
+}
+
+test "timeout_ms_to_ns clamps negative and huge timeouts" {
+    assert timeout_ms_to_ns(-5) == 0
+    assert timeout_ms_to_ns(0) == 0
+    assert timeout_ms_to_ns(250) == 250 * ms_ns
+    assert timeout_ms_to_ns(9_223_372_036_854_775_807) == 9_223_372_036_854 * ms_ns
+}
+
+test "daemon sends hello on connect and exits cleanly at end of input" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon ping round trip reports pid and start time" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_ping, "{}")
+            let resp = next_frame(output)
+            assert resp.frame_type == gh_copilot_codespace.daemonproto.type_response
+            assert resp.id == .Some(1)
+            let result = std.json.decode<gh_copilot_codespace.daemonproto.PingResult>(resp.result) ?? gh_copilot_codespace.daemonproto.PingResult { pong: false }
+            assert result.pong
+            assert result.pid == .Some(4242)
+            assert !result.started_at.is_empty()
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon run_bash captures output and exit code" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":\"echo hello\"}")
+            let echoed = run_bash_result(next_frame(output))
+            assert echoed.stdout == "hello\n"
+            assert echoed.stderr == ""
+            assert echoed.exit_code == 0
+            send_request(input, 2, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":\"echo oops >&2; exit 7\"}")
+            let failed = run_bash_result(next_frame(output))
+            assert failed.stdout == ""
+            assert failed.stderr == "oops\n"
+            assert failed.exit_code == 7
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon run_bash runs in the requested working directory" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: "pwd -P", cwd: dir.path() })
+        let missing = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: "pwd", cwd: dir.join("missing")? })
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_run_bash, params)
+            let result = run_bash_result(next_frame(output))
+            assert result.exit_code == 0
+            assert std.text.ends_with(std.text.trim(result.stdout), std.text.strip_prefix(dir.path(), "/private") ?? dir.path())
+            send_request(input, 2, gh_copilot_codespace.daemonproto.verb_run_bash, missing)
+            let resp = next_frame(output)
+            assert error_code(resp) == gh_copilot_codespace.daemonproto.err_code_internal
+            assert std.text.starts_with(error_message(resp), "failed to execute command: chdir ")
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon re-reads Codespaces secrets before every request and rotates tokens" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: "printf %s \"$$DAEMON_TEST_SECRET:$$GITHUB_TOKEN:$$GH_TOKEN\"" })
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let secrets = dir.join(".env-secrets")?
+        assert write_secrets(secrets, "first", "token-1")
+        scope {
+            let config = test_config(secrets)
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_run_bash, params)
+            assert run_bash_result(next_frame(output)).stdout == "first:token-1:token-1"
+            assert write_secrets(secrets, "second", "token-2")
+            send_request(input, 2, gh_copilot_codespace.daemonproto.verb_run_bash, params)
+            assert run_bash_result(next_frame(output)).stdout == "first:token-2:token-2"
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon cancel frame kills the running process tree" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_file = dir.join("child.pid")?
+        let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: "sleep 30 & echo $$! > ${std.os.shell_quote(pid_file)}; wait" })
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = std.sys.Clock.now()
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_run_bash, params)
+            let pid = ""
+            while pid.is_empty() && std.sys.Clock.now() - started < 5 * second_ns {
+                nap(poll_ns)
+                pid = std.text.trim(std.sys.Fs.read_text(pid_file) ?? "")
+            }
+            assert !pid.is_empty()
+            assert process_alive(pid)
+            send_text(input, gh_copilot_codespace.daemonproto.encode_line(gh_copilot_codespace.daemonproto.Frame.cancel(1)))
+            let resp = next_frame(output)
+            assert resp.id == .Some(1)
+            assert error_code(resp) == gh_copilot_codespace.daemonproto.err_code_canceled
+            assert error_message(resp) == "request canceled"
+            assert std.sys.Clock.now() - started < 5 * second_ns
+            let deadline = std.sys.Clock.now() + 2 * second_ns
+            while process_alive(pid) && std.sys.Clock.now() < deadline {
+                nap(poll_ns)
+            }
+            assert !process_alive(pid)
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon end of input cancels in-flight requests" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = std.sys.Clock.now()
+            send_request(input, 9, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":\"sleep 30\"}")
+            nap(100 * ms_ns)
+            input.close()
+            let resp = next_frame(output)
+            assert resp.id == .Some(9)
+            assert error_code(resp) == gh_copilot_codespace.daemonproto.err_code_canceled
+            assert server.join_ok().is_none()
+            assert std.sys.Clock.now() - started < 5 * second_ns
+        }
+    }
+}
+
+test "daemon rejects unknown verbs and bad params" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, "nonsense", "")
+            let unknown = next_frame(output)
+            assert error_code(unknown) == gh_copilot_codespace.daemonproto.err_code_unknown_verb
+            assert error_message(unknown) == "unknown verb \"nonsense\""
+            send_request(input, 2, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":5}")
+            let bad = next_frame(output)
+            assert error_code(bad) == gh_copilot_codespace.daemonproto.err_code_bad_request
+            assert std.text.starts_with(error_message(bad), "bad params for run_bash: ")
+            send_request(input, 3, gh_copilot_codespace.daemonproto.verb_start_process_session, "{\"session_id\":\"p\",\"command\":\"true\"}")
+            let refused = next_frame(output)
+            assert error_code(refused) == gh_copilot_codespace.daemonproto.err_code_exec_failed
+            assert error_message(refused) == "daemon-managed process sessions require delegated cgroup v2 support"
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon rejects a duplicate in-flight request id" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 5, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":\"sleep 0.3; echo first\"}")
+            send_request(input, 5, gh_copilot_codespace.daemonproto.verb_run_bash, "{\"command\":\"echo second\"}")
+            let duplicate = next_frame(output)
+            assert duplicate.id == .Some(5)
+            assert error_code(duplicate) == gh_copilot_codespace.daemonproto.err_code_bad_request
+            assert error_message(duplicate) == "duplicate request id"
+            let original = run_bash_result(next_frame(output))
+            assert original.stdout == "first\n"
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon serves concurrent requests in parallel" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            let started = std.sys.Clock.now()
+            let batch = ""
+            let id: u64 = 1
+            while id <= 10 {
+                let verb = if id % 2 == 0 { gh_copilot_codespace.daemonproto.verb_ping } else { gh_copilot_codespace.daemonproto.verb_run_bash }
+                let params = if id % 2 == 0 { "{}" } else { "{\"command\":\"sleep 0.5; echo $id\"}" }
+                batch.push(request_line(id, verb, params))
+                id += 1
+            }
+            send_text(input, batch)
+            let seen = Vec.new<u64>()
+            let n: u64 = 0
+            while n < 10 {
+                let resp = next_frame(output)
+                assert resp.frame_type == gh_copilot_codespace.daemonproto.type_response
+                assert resp.error.is_none()
+                seen.push(resp.id ?? 0)
+                n += 1
+            }
+            seen.sort()
+            let want: u64 = 1
+            for got in seen {
+                assert got == want
+                want += 1
+            }
+            assert std.sys.Clock.now() - started < 2 * second_ns
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon reassembles frames split across reads" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    let line = request_line(1, gh_copilot_codespace.daemonproto.verb_ping, "{}")
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_text(input, line[0..7].clone())
+            send_text(input, line[7..line.len()].clone())
+            assert next_frame(output).id == .Some(1)
+            let last = request_line(2, gh_copilot_codespace.daemonproto.verb_ping, "{}")
+            send_text(input, std.text.trim(last))
+            input.close()
+            assert next_frame(output).id == .Some(2)
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon ignores client hello and unknown frame types" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_text(input, "{\"type\":\"hello\",\"version\":\"2\"}\n{\"type\":\"bogus\"}\n")
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_ping, "")
+            assert next_frame(output).id == .Some(1)
+            assert logs.recv_timeout(second_ns).unwrap_or("") == "daemon: ignoring unexpected hello frame from client"
+            assert logs.recv_timeout(second_ns).unwrap_or("") == "daemon: ignoring unknown frame type \"bogus\""
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}
+
+test "daemon stops with an error on a malformed frame" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_text(input, "not json\n")
+            let failure = server.join_ok() ?? ""
+            assert std.text.starts_with(failure, "daemonproto: decode frame: ")
+        }
+    }
+}
+
+test "daemon fails when the hello frame cannot be written" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    output.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        assert serve_test(test_config("")) == .Some("write: output closed")
+    }
+}
+
+test "daemon maps filesystem verb results and failures" {
+    let input = std.sync.Channel.new<Vec<u8>>(0)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(0)
+    defer logs.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, DaemonIo.Channels(input, output, logs), FsVerbs.Scripted } {
+        scope {
+            let config = test_config("")
+            let server = fork { serve_test(config.clone()) }
+            expect_hello(output)
+            send_request(input, 1, gh_copilot_codespace.daemonproto.verb_view_file, "{\"path\":\"/x\",\"view_range\":[2,3]}")
+            let viewed = std.json.decode<gh_copilot_codespace.remote.ViewResult>(next_frame(output).result) ?? gh_copilot_codespace.remote.ViewResult { kind: "" }
+            assert viewed.content == "2. b\n3. c\n"
+            send_request(input, 2, gh_copilot_codespace.daemonproto.verb_view_file, "{\"path\":\"/denied\"}")
+            let denied = next_frame(output)
+            assert error_code(denied) == gh_copilot_codespace.daemonproto.err_code_exec_failed
+            assert error_message(denied) == "open /denied: permission denied"
+            send_request(input, 3, gh_copilot_codespace.daemonproto.verb_view_file, "{\"path\":\"/canceled\"}")
+            let canceled = next_frame(output)
+            assert error_code(canceled) == gh_copilot_codespace.daemonproto.err_code_canceled
+            assert error_message(canceled) == "request canceled"
+            send_request(input, 4, gh_copilot_codespace.daemonproto.verb_create_file, "{\"path\":\"/n\",\"content\":\"hello world\\n\"}")
+            assert next_frame(output).result == "{\"bytes\":12}"
+            send_request(input, 5, gh_copilot_codespace.daemonproto.verb_edit_file, "{\"path\":\"/n\",\"old_str\":\"world\",\"new_str\":\"daemon\"}")
+            assert next_frame(output).result == "{\"replaced\":1}"
+            send_request(input, 6, gh_copilot_codespace.daemonproto.verb_edit_file, "{\"path\":\"/n\",\"old_str\":\"absent\",\"new_str\":\"x\"}")
+            let absent = next_frame(output)
+            assert error_code(absent) == gh_copilot_codespace.daemonproto.err_code_bad_request
+            assert error_message(absent) == "old_str not found in /n"
+            send_request(input, 7, gh_copilot_codespace.daemonproto.verb_read_file, "{\"path\":\"/n\",\"root\":\"/\"}")
+            assert next_frame(output).result == "{\"data\":\"aGkK\"}"
+            send_request(input, 8, gh_copilot_codespace.daemonproto.verb_write_file, "{\"path\":\"/n\",\"root\":\"/\",\"data\":\"aGVsbG8=\",\"overwrite\":true}")
+            assert next_frame(output).result == "{\"bytes\":5}"
+            send_request(input, 9, gh_copilot_codespace.daemonproto.verb_write_file, "{\"path\":\"/n\",\"root\":\"/\",\"data\":\"!!!\",\"overwrite\":true}")
+            let bad_data = next_frame(output)
+            assert error_code(bad_data) == gh_copilot_codespace.daemonproto.err_code_bad_request
+            assert error_message(bad_data) == "bad params for write_file: illegal base64 data at input byte 0"
+            send_request(input, 10, gh_copilot_codespace.daemonproto.verb_apply_patch, "{\"patch\":\"nope\"}")
+            let patch = next_frame(output)
+            assert error_code(patch) == gh_copilot_codespace.daemonproto.err_code_bad_request
+            assert error_message(patch) == "invalid patch: missing *** Begin Patch"
+            send_request(input, 11, gh_copilot_codespace.daemonproto.verb_grep, "{\"pattern\":\"needle\"}")
+            assert (std.json.decode<gh_copilot_codespace.remote.GrepResult>(next_frame(output).result) ?? gh_copilot_codespace.remote.GrepResult { output: "" }).output == "a.txt:1:needle"
+            send_request(input, 12, gh_copilot_codespace.daemonproto.verb_glob, "{\"pattern\":\"*.txt\"}")
+            assert (std.json.decode<gh_copilot_codespace.remote.GlobResult>(next_frame(output).result) ?? gh_copilot_codespace.remote.GlobResult { output: "" }).output == "a.txt"
+            input.close()
+            assert server.join_ok().is_none()
+        }
+    }
+}

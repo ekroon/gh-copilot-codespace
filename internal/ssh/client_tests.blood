@@ -1,0 +1,422 @@
+namespace gh_copilot_codespace.ssh
+
+priv const long_codespace_name: str = "graphql-stargazers-observability-jrg4wwvpcj74w"
+
+priv fn bootstrapped(command: str) -> str {
+    "${gh_copilot_codespace.codespaceenv.build_shell_bootstrap()} && $command"
+}
+
+priv fn gh_ssh_argv(command: str) -> Vec<str> {
+    ["gh", "codespace", "ssh", "-c", "demo", "--", bootstrapped(command)]
+}
+
+priv fn master_argv(config_path: str, host: str) -> Vec<str> {
+    ["ssh", "-F", config_path.clone(), "-o", "ControlMaster=yes", "-o", "ControlPersist=600", "-fN", host.clone()]
+}
+
+test "wrap_command_in_workdir changes into the quoted directory first" {
+    assert wrap_command_in_workdir("pwd", "/workspaces/repo") == "cd '/workspaces/repo' && pwd"
+}
+
+test "workdir prefers the set directory, then CODESPACE_WORKDIR, then /workspaces" {
+    provide { std.sys.Env.Test } {
+        let c = Client.new("test-codespace")
+        defer c.release()
+        assert c.workdir() == "/workspaces"
+        std.sys.Env.Test.set("CODESPACE_WORKDIR", "/workspaces/from-env")
+        assert c.workdir() == "/workspaces/from-env"
+
+        c.set_workdir("/workspaces/myproject/src")
+        assert c.workdir() == "/workspaces/myproject/src"
+        c.set_workdir("/workspaces/other")
+        assert c.workdir() == "/workspaces/other"
+    }
+}
+
+test "resolve_workdir keeps an explicit cwd and defaults to the workdir" {
+    provide { std.sys.Env.Test } {
+        let c = Client.new("demo")
+        defer c.release()
+        c.set_workdir("/workspaces/default")
+        assert resolve_workdir(c, "") == "/workspaces/default"
+        assert resolve_workdir(c, "/workspaces/override") == "/workspaces/override"
+        assert resolve_remote_path(c, "src/main.go") == "/workspaces/default/src/main.go"
+        assert resolve_remote_path(c, "/etc/hosts") == "/etc/hosts"
+    }
+}
+
+test "control socket paths are short, unique and stable" {
+    provide { std.sys.Env.Test } {
+        let config_dir = "/home/someone-with-a-long-user-name/.copilot/codespace-workdirs"
+        let first = control_socket_path(config_dir, long_codespace_name)
+        let second = control_socket_path(config_dir, "graphql-stargazers-observability-jrg4wwvpcj74x")
+        assert first != second
+        assert first.len() <= 80
+        assert !first.contains(long_codespace_name)
+        assert control_socket_path(config_dir, long_codespace_name) == first
+        assert control_socket_path("/other/config", long_codespace_name) != first
+    }
+}
+
+test "remote argv uses gh codespace ssh until multiplexing is active" {
+    let c = Client.new("demo")
+    defer c.release()
+    let direct: Vec<str> = ["gh", "codespace", "ssh", "-c", "demo", "--", "echo hi"]
+    assert c.remote_argv("echo hi") == direct
+    set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "/tmp/sock")
+    let multiplexed: Vec<str> = ["ssh", "-F", "/tmp/ssh-config", "cs.demo", "echo hi"]
+    assert c.remote_argv("echo hi") == multiplexed
+    assert c.control_socket_path() == "/tmp/sock"
+}
+
+test "setup uses a short control socket for a long codespace name" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let c = Client.scripted(long_codespace_name, [
+            ExecReply { stdout: "Host cs.long-name\n  HostName example.com\n  LogLevel quiet\n" },
+            ExecReply {},
+        ])
+        defer c.release()
+        c.setup_multiplexing()?
+
+        let socket = c.control_socket_path()
+        assert socket.len() <= 80
+        assert !socket.contains(long_codespace_name)
+        let config_path = c.ssh_config_path()
+        assert config_path == "/home/dev/.copilot/codespace-workdirs/.ssh-config-$long_codespace_name"
+        let config = std.sys.Fs.read_text(config_path)?
+        assert config == "Host cs.long-name\n  HostName example.com\n  LogLevel quiet\n\tControlPath $socket\n\tControlPersist 600\n\tServerAliveInterval 5\n\tServerAliveCountMax 3\n\tConnectTimeout 10\n"
+
+        let want: Vec<Vec<str>> = [
+            ["gh", "codespace", "ssh", "--config", "-c", long_codespace_name],
+            master_argv(config_path, "cs.long-name"),
+        ]
+        assert c.exec_argvs() == want
+        assert c.ssh_host() == "cs.long-name"
+        assert c.take_logs() == ["codespace-mcp: SSH multiplexing established"]
+    }
+}
+
+test "setup retries the master once, then falls back to gh codespace ssh" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let c = Client.scripted("demo", [
+            ExecReply { stdout: "Host cs.demo\n" },
+            ExecReply { stderr: "mux busy\n", exit_code: 255 },
+            ExecReply { launch_error: "exec ssh: not found" },
+        ])
+        defer c.release()
+        c.setup_multiplexing()?
+
+        assert c.pauses() == [3000]
+        assert c.ssh_config_path() == ""
+        assert c.control_socket_path() == ""
+        assert c.ssh_host() == "cs.demo"
+        assert c.remote_argv("true")[0] == "gh"
+        assert c.take_logs() == [
+            "codespace-mcp: SSH multiplexing attempt 1 failed (mux busy), retrying...",
+            "codespace-mcp: SSH multiplexing failed, using fallback: exec ssh: not found ()",
+        ]
+    }
+}
+
+test "setup reports gh config failures and configs without a host" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let c = Client.scripted("demo", [ExecReply { exit_code: 1 }, ExecReply { stdout: "# no host\n" }])
+        defer c.release()
+        let failed = try { c.setup_multiplexing()?; "" } catch { SshError { message } => message.clone() }
+        assert failed == "getting SSH config: exit status 1"
+        let hostless = try { c.setup_multiplexing()?; "" } catch { SshError { message } => message.clone() }
+        assert hostless == "could not parse Host from SSH config"
+
+        std.sys.Env.Test.unset("HOME")
+        let homeless = try { c.setup_multiplexing()?; "" } catch { SshError { message } => message.clone() }
+        assert homeless == "getting home dir: $$HOME is not defined"
+        assert c.exec_calls().len() == 2
+    }
+}
+
+test "setup reuses a live master whose tunnel still answers" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let config_dir = "/home/dev/.copilot/codespace-workdirs"
+        let config_path = "$config_dir/.ssh-config-demo"
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.write(config_path, std.bytes.of_str("Host cs.live\n\tControlPath /tmp/live.sock\n"))?
+        let c = Client.scripted("demo", [ExecReply {}, ExecReply { stdout: "ok\n" }])
+        defer c.release()
+        c.setup_multiplexing()?
+
+        let want: Vec<Vec<str>> = [
+            ["ssh", "-F", config_path.clone(), "-O", "check", "cs.live"],
+            ["ssh", "-F", config_path.clone(), "-o", "ConnectTimeout=5", "cs.live", "echo ok"],
+        ]
+        assert c.exec_argvs() == want
+        assert c.ssh_config_path() == config_path
+        assert c.ssh_host() == "cs.live"
+        assert c.control_socket_path() == "/tmp/live.sock"
+        assert c.take_logs() == ["codespace-mcp: reusing existing SSH multiplexing"]
+    }
+}
+
+test "setup replaces a live master whose tunnel is broken" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let config_dir = "/home/dev/.copilot/codespace-workdirs"
+        let config_path = "$config_dir/.ssh-config-demo"
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.write(config_path, std.bytes.of_str("Host cs.old\n\tControlPath /tmp/old.sock\n"))?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/old.sock", std.bytes.of_str("stale"))?
+        let c = Client.scripted("demo", [
+            ExecReply {},
+            ExecReply { exit_code: 255 },
+            ExecReply {},
+            ExecReply { stdout: "Host cs.new\n" },
+            ExecReply {},
+        ])
+        defer c.release()
+        c.setup_multiplexing()?
+
+        let want: Vec<Vec<str>> = [
+            ["ssh", "-F", config_path.clone(), "-O", "check", "cs.old"],
+            ["ssh", "-F", config_path.clone(), "-o", "ConnectTimeout=5", "cs.old", "echo ok"],
+            ["ssh", "-F", config_path.clone(), "-O", "exit", "cs.old"],
+            ["gh", "codespace", "ssh", "--config", "-c", "demo"],
+            master_argv(config_path, "cs.new"),
+        ]
+        assert c.exec_argvs() == want
+        assert c.exec_calls()[2].timeout_ns == 5_000_000_000
+        assert !std.sys.Fs.exists("/tmp/old.sock")?
+        assert c.ssh_host() == "cs.new"
+        assert c.control_socket_path() == control_socket_path(config_dir, "demo")
+        assert c.take_logs() == [
+            "codespace-mcp: existing SSH master alive but tunnel broken, reconnecting",
+            "codespace-mcp: SSH multiplexing established",
+        ]
+    }
+}
+
+test "refresh retires the stale master and regenerates the config" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        let config_dir = "/home/dev/.copilot/codespace-workdirs"
+        let config_path = "$config_dir/.ssh-config-recover-me"
+        let socket = control_socket_path(config_dir, "recover-me")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(std.path.parent(socket)?)?
+        std.sys.Fs.write(config_path, std.bytes.of_str("Host cs.stale\n\tControlPath $socket\n"))?
+        std.sys.Fs.write(socket, std.bytes.of_str("stale"))?
+        let c = Client.scripted("recover-me", [
+            ExecReply {},
+            ExecReply { stdout: "Host cs.fresh\n  HostName example.com\n" },
+            ExecReply {},
+        ])
+        defer c.release()
+        set_ssh_state(c, config_path, "cs.stale", socket)
+        c.refresh_multiplexing()?
+
+        let want: Vec<Vec<str>> = [
+            ["ssh", "-F", config_path.clone(), "-O", "exit", "cs.stale"],
+            ["gh", "codespace", "ssh", "--config", "-c", "recover-me"],
+            master_argv(config_path, "cs.fresh"),
+        ]
+        assert c.exec_argvs() == want
+        assert !std.sys.Fs.exists(socket)?
+        let config = std.sys.Fs.read_text(config_path)?
+        for setting in ["ControlPath $socket", "ServerAliveInterval 5", "ServerAliveCountMax 3", "ConnectTimeout 10"] {
+            assert config.contains(setting)
+        }
+        assert c.ssh_host() == "cs.fresh"
+    }
+}
+
+test "run_bash runs in the explicit cwd" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        let c = Client.scripted("demo", [ExecReply { stdout: "ok\n" }])
+        defer c.release()
+        let out = c.run_bash("pwd", "/workspaces/repo/app")?
+        assert out == ExecOutput { stdout: "ok\n", stderr: "", exit_code: 0 }
+        let want: Vec<Vec<str>> = [gh_ssh_argv("cd '/workspaces/repo/app' && pwd")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "run_bash defaults to the workdir" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        let c = Client.scripted("demo", [ExecReply {}])
+        defer c.release()
+        c.set_workdir("/workspaces/repo")
+        let _ = c.run_bash("ls", "")?
+        let want: Vec<Vec<str>> = [gh_ssh_argv("cd '/workspaces/repo' && ls")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "upload_terminfo pipes the local entry to tic on the codespace" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let c = Client.scripted("demo", [ExecReply { stdout: "xterm-ghostty terminfo\n" }, ExecReply {}])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        c.upload_terminfo("xterm-ghostty")?
+
+        let want: Vec<Vec<str>> = [
+            ["infocmp", "-x", "xterm-ghostty"],
+            ["ssh", "-F", "/tmp/ssh-config", "cs.demo", bootstrapped("tic -x - >/dev/null 2>&1")],
+        ]
+        assert c.exec_argvs() == want
+        assert c.exec_calls()[1].stdin == .Some("xterm-ghostty terminfo\n")
+    }
+}
+
+test "upload_terminfo reports infocmp and tic failures" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let c = Client.scripted("demo", [
+            ExecReply { stderr: "infocmp: couldn't open terminfo file\n", exit_code: 1 },
+            ExecReply { stdout: "entry\n" },
+            ExecReply { stderr: "tic: bad\n", exit_code: 1 },
+        ])
+        defer c.release()
+        let missing = try { c.upload_terminfo("xterm-nope")?; "" } catch { SshError { message } => message.clone() }
+        assert missing == "infocmp xterm-nope failed (exit 1): infocmp: couldn't open terminfo file"
+        let rejected = try { c.upload_terminfo("xterm-ghostty")?; "" } catch { SshError { message } => message.clone() }
+        assert rejected == "upload terminfo failed (exit 1): tic: bad"
+    }
+}
+
+test "upload_terminfo retries once without multiplexing after a transport failure" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let c = Client.scripted("demo", [
+            ExecReply { stdout: "entry\n" },
+            ExecReply { stderr: "Control socket connect(/tmp/sock): Connection refused\n", exit_code: 255 },
+            ExecReply {},
+        ])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "/tmp/missing.sock")
+        c.upload_terminfo("xterm-ghostty")?
+        assert c.exec_argvs()[2] == gh_ssh_argv("tic -x - >/dev/null 2>&1")
+        assert c.exec_calls()[2].stdin == .Some("entry\n")
+        assert c.ssh_config_path() == ""
+    }
+}
+
+test "exec_with_input uses the multiplexed master and stdin" {
+    provide { std.sys.Process.Test } {
+        let c = Client.scripted("demo", [ExecReply { stdout: "ok\n" }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let out = c.exec_with_input("cat", "payload\n")?
+        assert out.stdout == "ok\n"
+        assert out.exit_code == 0
+        let want: Vec<Vec<str>> = [["ssh", "-F", "/tmp/ssh-config", "cs.demo", bootstrapped("cat")]]
+        assert c.exec_argvs() == want
+        assert c.exec_calls()[0].stdin == .Some("payload\n")
+    }
+}
+
+test "exec_with_input never retries a transport failure" {
+    provide { std.sys.Process.Test } {
+        let c = Client.scripted("demo", [ExecReply { exit_code: 255 }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let out = c.exec_with_input("touch /tmp/file", "payload")?
+        assert out.exit_code == 255
+        assert c.exec_calls().len() == 1
+        assert c.ssh_config_path() == "/tmp/ssh-config"
+    }
+}
+
+test "launch failures become exec errors" {
+    provide { std.sys.Process.Test } {
+        let c = Client.scripted("demo", [ExecReply { launch_error: "exec gh: not found" }])
+        defer c.release()
+        let launch = try { let _ = c.exec("true")?; "" } catch { SshError { message } => message.clone() }
+        assert launch == "failed to execute command: exec gh: not found"
+        let unscripted = try { let _ = c.exec("true")?; "" } catch { SshError { message } => message.clone() }
+        assert unscripted == "failed to execute command: unexpected command: gh codespace ssh -c demo -- ${bootstrapped("true")}"
+    }
+}
+
+test "transport failure markers are recognized only on multiplexed exit 255" {
+    assert is_retryable_transport_failure(true, 255, "mux_client_request_session: read from master failed: Broken pipe")
+    assert is_retryable_transport_failure(true, 255, "kex_exchange_identification: Connection closed by remote host\n")
+    assert is_retryable_transport_failure(true, 255, "Control socket connect(/tmp/x): No such file")
+    assert !is_retryable_transport_failure(false, 255, "broken pipe")
+    assert !is_retryable_transport_failure(true, 1, "broken pipe")
+    assert !is_retryable_transport_failure(true, 255, "application failure")
+}
+
+test "forward_socket requires multiplexing" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let c = Client.scripted("demo", [])
+        defer c.release()
+        let message = try { c.forward_socket("/tmp/local.sock", "/remote.sock")?; "" } catch { SshError { message } => message.clone() }
+        assert message == "SSH multiplexing not active, cannot forward socket"
+        assert c.exec_calls().is_empty()
+    }
+}
+
+test "forward_socket cancels any old forwarding, removes the stale socket and forwards" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/local.sock", std.bytes.of_str("stale"))?
+        let c = Client.scripted("demo", [ExecReply { exit_code: 255 }, ExecReply {}, ExecReply {}])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        c.forward_socket("/tmp/local.sock", "/remote.sock")?
+        assert !std.sys.Fs.exists("/tmp/local.sock")?
+        c.cancel_forward("/tmp/local.sock", "/remote.sock")
+
+        let cancel: Vec<str> = ["ssh", "-F", "/tmp/ssh-config", "-O", "cancel", "-L", "/tmp/local.sock:/remote.sock", "cs.demo"]
+        let want: Vec<Vec<str>> = [
+            cancel.clone(),
+            ["ssh", "-F", "/tmp/ssh-config", "-o", "StreamLocalBindUnlink=yes", "-O", "forward", "-L", "/tmp/local.sock:/remote.sock", "cs.demo"],
+            cancel,
+        ]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "forward_socket reports the ssh exit status and output" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        let c = Client.scripted("demo", [ExecReply {}, ExecReply { stdout: "out", stderr: " refused\n", exit_code: 255 }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let failed = try { c.forward_socket("/tmp/local.sock", "/remote.sock")?; "" } catch { SshError { message } => message.clone() }
+        assert failed == "ssh forward: exit status 255: out refused"
+    }
+}
+
+test "local-shell clients run remote commands in sh with the given HOME" {
+    provide { std.sys.SystemProcess } {
+        let c = Client.local_shell("demo", "/home/fake")
+        defer c.release()
+        let out = c.exec_with_input("printf '%s|' \"$$HOME\"; cat; echo oops >&2; exit 3", "payload")?
+        assert out == ExecOutput { stdout: "/home/fake|payload", stderr: "oops\n", exit_code: 3 }
+        let argv = c.exec_argvs()[0]
+        assert argv[0] == "env"
+        assert argv[1] == "HOME=/home/fake"
+    }
+}
+
+test "the live runner reports exits, stdin and launch failures" {
+    provide { std.sys.SystemProcess } {
+        let argv: Vec<str> = ["sh", "-c", "cat; exit 4"]
+        let out = run_process(argv, .Some("in"), 0)?
+        assert out == ExecOutput { stdout: "in", stderr: "", exit_code: 4 }
+
+        // A child that exits without reading its stdin still reports its own status.
+        let early: Vec<str> = ["sh", "-c", "exit 0"]
+        let big = std.text.repeat("x", 1_048_576)
+        assert run_process(early, .Some(big), 0)?.exit_code == 0
+
+        let missing: Vec<str> = ["gcs-definitely-missing-binary"]
+        let failed = try { let _ = run_process(missing, .None, 0)?; "" } catch { ExecError { message } => message.clone() }
+        assert failed.starts_with("exec gcs-definitely-missing-binary")
+
+        let slow: Vec<str> = ["sh", "-c", "sleep 5"]
+        let timed_out = try { let _ = run_process(slow, .None, 100_000_000)?; "" } catch { ExecError { message } => message.clone() }
+        assert timed_out == "sh: timed out after 100ms"
+    }
+}

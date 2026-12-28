@@ -1,0 +1,759 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/workspace.go, workspace_artifacts.go and workspace_skills.go: the remote-native `WorkspaceRuntime` that pins ordinary tool
+// names (view, bash, rg, ...) to one Codespace and its startup workdir. Explicit remote_* tools
+// keep their semantics. Path checks prevent target/cwd confusion; they are not a remote shell
+// sandbox, and host sandbox policy does not apply inside a Codespace.
+
+/// Go `WorkspaceConfig`: explicit remote authority and optional local output. `skill_roots` are
+/// remote paths, never local or ambient skill directories.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkspaceConfig {
+    pub alias: str = ""
+    @std.Json(rename: "artifactDir")
+    pub artifact_dir: str = ""
+    @std.Json(rename: "skillRoots", omit_empty)
+    pub skill_roots: Vec<str> = []
+}
+
+/// A rejected workspace configuration or ordinary-tool argument.
+@derive(std.Eq, std.Show)
+pub struct WorkspaceError {
+    pub message: str
+}
+
+/// Go `WorkspaceRuntime`. Linear: `share()` per concurrent holder and `release()` every handle.
+pub struct WorkspaceRuntime {
+    runtime: ToolRuntime,
+    alias: str,
+    primary_name: str,
+    primary_instance: u64,
+    workdir: str,
+    /// Resolved ArtifactDir; empty disables every local file operation.
+    artifact: str,
+    roots: Vec<str>,
+    /// Shell ids started by the ordinary bash tool.
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+}
+
+/// The explicit remote tool behind an ordinary workspace tool (Go `workspaceOrdinary`).
+pub fn workspace_remote_name(name: str) -> Option<str> {
+    match name {
+        "view" => .Some("remote_view"),
+        "edit" => .Some("remote_edit"),
+        "create" => .Some("remote_create"),
+        "apply_patch" => .Some("remote_apply_patch"),
+        "bash" => .Some("remote_bash"),
+        "rg" => .Some("remote_grep"),
+        "glob" => .Some("remote_glob"),
+        "read_bash" => .Some("remote_read_bash"),
+        "write_bash" => .Some("remote_write_bash"),
+        "stop_bash" => .Some("remote_stop_bash"),
+        "list_bash" => .Some("remote_list_bash"),
+        _ => .None,
+    }
+}
+
+priv fn workspace_ordinary_name(remote_name: str) -> Option<str> {
+    match remote_name {
+        "remote_view" => .Some("view"),
+        "remote_edit" => .Some("edit"),
+        "remote_create" => .Some("create"),
+        "remote_apply_patch" => .Some("apply_patch"),
+        "remote_bash" => .Some("bash"),
+        "remote_grep" => .Some("rg"),
+        "remote_glob" => .Some("glob"),
+        "remote_read_bash" => .Some("read_bash"),
+        "remote_write_bash" => .Some("write_bash"),
+        "remote_stop_bash" => .Some("stop_bash"),
+        "remote_list_bash" => .Some("list_bash"),
+        _ => .None,
+    }
+}
+
+/// Renames explicit remote tool references to their ordinary names (Go
+/// `workspaceToolDescriptions`). No name is a substring of another, so sequential replacement
+/// matches Go's single-pass replacer.
+priv fn workspace_tool_descriptions(text: str) -> str {
+    let out = text.clone()
+    for remote_name in [
+        "remote_read_bash",
+        "remote_write_bash",
+        "remote_stop_bash",
+        "remote_list_bash",
+        "remote_apply_patch",
+        "remote_bash",
+        "remote_view",
+        "remote_edit",
+        "remote_create",
+        "remote_grep",
+        "remote_glob",
+    ] {
+        out = std.text.replace(out, remote_name, workspace_ordinary_name(remote_name) ?? remote_name)
+    }
+    out
+}
+
+/// Go `workspaceSchemaDescriptions`: rewrites only `description` strings, recursively.
+priv fn workspace_schema_descriptions(value: std.json.Value) -> std.json.Value {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                let item = std.buf.get(values, i)
+                match item {
+                    std.json.Value.Str { value: text } if key == "description" => out.push(key, json_str(workspace_tool_descriptions(text))),
+                    _ => out.push(key, workspace_schema_descriptions(item)),
+                }
+            }
+            out.finish()
+        },
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..std.buf.len(items) {
+                out.push(workspace_schema_descriptions(std.buf.get(items, i)))
+            }
+            json_list(out)
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Go `invalidWorkspacePath`.
+priv fn invalid_workspace_path(value: str) -> bool {
+    for bad in ["\u{0}", "\r", "\n", "\\", "://"] {
+        if std.text.count(value, bad) > 0 {
+            return true
+        }
+    }
+    for part in value.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv const workspace_mode_dir: u32 = 0o040000u32
+
+/// Go `localPathsOverlap`.
+priv fn local_paths_overlap(a: str, b: str) -> bool {
+    local_path_within(a, b) || local_path_within(b, a)
+}
+
+priv fn local_path_within(root: str, value: str) -> bool {
+    let rel = std.path.relative(root, value)
+    rel != ".." && !rel.starts_with("../") && !std.path.is_abs(rel)
+}
+
+/// Validates ArtifactDir: an existing absolute non-root directory that does not overlap the
+/// local checkout. Returns its resolved path.
+priv fn workspace_artifact_root(artifact_dir: str, local_workdir: str) -> str needs { std.os.Libc, std.sys.FsSys } fails { WorkspaceError } {
+    if !std.path.is_abs(artifact_dir) || std.path.normalize(artifact_dir) == "/" {
+        fail WorkspaceError { message: "artifactDir must be an absolute non-root local output directory" }
+    }
+    let root = try { resolve_local_root(artifact_dir)? } catch { e => fail WorkspaceError { message: e.message } }
+    let st = try { std.os.stat_bytes(std.bytes.of_str(root))? } catch { _ => fail WorkspaceError { message: "artifactDir must be an existing directory" } }
+    if local_copy_type(st) != workspace_mode_dir {
+        fail WorkspaceError { message: "artifactDir must be an existing directory" }
+    }
+    let local_root = try { resolve_local_root(local_workdir)? } catch { e => fail WorkspaceError { message: e.message } }
+    if root == "/" || local_paths_overlap(root, local_root) {
+        fail WorkspaceError { message: "artifactDir must not overlap the local checkout ${gh_copilot_codespace.gotext.quote(local_root)}" }
+    }
+    root
+}
+
+/// Go `NewWorkspaceRuntime`: pins the selected connection and its startup workdir. Removing or
+/// replacing it later fails closed. An empty ArtifactDir disables local file access; it never
+/// means the local cwd.
+pub fn WorkspaceRuntime.new(
+    reg: view gh_copilot_codespace.registry.Registry,
+    cfg: LifecycleConfig,
+    workspace: WorkspaceConfig,
+) -> WorkspaceRuntime needs { std.os.Libc, std.sys.FsSys, std.sys.Process } fails { WorkspaceError } {
+    if !gh_copilot_codespace.registry.valid_alias(workspace.alias) {
+        fail WorkspaceError { message: "workspace requires an explicit valid codespace alias" }
+    }
+    let primary = try { reg.resolve(workspace.alias)? } catch { e => fail WorkspaceError { message: e.message } }
+    let primary_name = primary.info.name.clone()
+    let primary_instance = primary.instance()
+    let workdir = primary.info.workdir.clone()
+    primary.release()
+    if !std.path.is_abs(workdir) || std.path.normalize(workdir) == "/" {
+        fail WorkspaceError { message: "workspace requires a connected executor and an absolute non-root remote workdir" }
+    }
+    let roots: Vec<str> = []
+    for root in workspace.skill_roots {
+        if !std.path.is_abs(root) || std.path.normalize(root) == "/" || invalid_workspace_path(root) {
+            fail WorkspaceError {
+                message: "skill root ${gh_copilot_codespace.gotext.quote(root)} must be an absolute bounded remote directory without traversal",
+            }
+        }
+        roots.push(std.path.normalize(root))
+    }
+    let artifact = ""
+    if !workspace.artifact_dir.is_empty() {
+        artifact = workspace_artifact_root(workspace.artifact_dir, cfg.local_workdir)?
+    }
+    // The copy bridge is rooted ONLY in the explicit ArtifactDir in this mode.
+    let runtime_cfg = LifecycleConfig { provisioners: cfg.provisioners.clone(), access_policy: cfg.access_policy.clone(), local_workdir: artifact.clone() }
+    WorkspaceRuntime {
+        runtime: ToolRuntime.new(reg, runtime_cfg),
+        alias: workspace.alias.clone(),
+        primary_name,
+        primary_instance,
+        workdir: std.path.normalize(workdir),
+        artifact,
+        roots,
+        sessions: std.sync.Shared.new_mutex<Vec<str>>([]),
+    }
+}
+
+pub fn WorkspaceRuntime.share(w: view WorkspaceRuntime) -> WorkspaceRuntime {
+    WorkspaceRuntime {
+        runtime: w.runtime.share(),
+        alias: w.alias.clone(),
+        primary_name: w.primary_name.clone(),
+        primary_instance: w.primary_instance,
+        workdir: w.workdir.clone(),
+        artifact: w.artifact.clone(),
+        roots: w.roots.clone(),
+        sessions: w.sessions.share(),
+    }
+}
+
+pub fn WorkspaceRuntime.release(move w: WorkspaceRuntime) needs { std.sys.Process } {
+    let WorkspaceRuntime { runtime, alias: _, primary_name: _, primary_instance: _, workdir: _, artifact: _, roots: _, sessions } = move w
+    runtime.release()
+    sessions.release_mutex()
+}
+
+/// Go `WorkspaceRuntime.Definitions`: the runtime tools, then one ordinary tool per remote tool
+/// in definition order, the artifact tools and `workspace_skill`.
+pub fn WorkspaceRuntime.definitions(w: view WorkspaceRuntime) -> Vec<ToolDefinition> {
+    let base = w.runtime.definitions()
+    let defs: Vec<ToolDefinition> = []
+    for d in base {
+        let def = d.clone()
+        if def.name == "remote_copy" {
+            def.description = "Explicit one-file copy between a cs://<alias>/<path> remote endpoint and ArtifactDir ONLY, never the local checkout. Destination overwrite requires overwrite=true."
+        }
+        defs.push(def)
+    }
+    for d in base {
+        if workspace_ordinary_name(d.name) is .Some(name) {
+            defs.push(w.ordinary_definition(name, d))
+        }
+    }
+    for d in workspace_artifact_definitions() {
+        defs.push(d.clone())
+    }
+    defs.push(w.skill_definition())
+    defs
+}
+
+priv fn WorkspaceRuntime.ordinary_definition(w: view WorkspaceRuntime, name: str, remote: ToolDefinition) -> ToolDefinition {
+    let properties: Vec<(str, std.json.Value)> = []
+    if remote.parameters.get_view("properties") is .Some(props) {
+        if props is std.json.Value.Object { keys, values } {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i).clone()
+                if key != "codespace" {
+                    properties.push((key, workspace_schema_descriptions(std.buf.get(values, i))))
+                }
+            }
+        }
+    }
+    let quoted_alias = gh_copilot_codespace.gotext.quote(w.alias)
+    let quoted_target = gh_copilot_codespace.gotext.quote(w.primary_name)
+    let description = "Remote-native $name on pinned Codespace $quoted_alias, default cwd ${w.workdir}. Paths must be within that remote workdir. No local fallback. Host sandbox restrictions do not automatically apply to remote shell commands. ${workspace_tool_descriptions(remote.description)}"
+    if name == "bash" {
+        description = "Ordinary model-facing bash shell tool implemented by this extension. Executes the supplied command on the pinned Codespace alias $quoted_alias, target $quoted_target, not on the local host. Default cwd is ${w.workdir}; an explicit cwd must remain within that remote workspace. Use this ordinary tool name for the selected workspace; no explicit remote-tool substitution is required. This tool runs arbitrary shell commands: they may read, write, or delete remote files, run Git, access the network, and use the remote process environment and credentials available on the target. Normal permission, trust, and sandbox controls remain unchanged; host filesystem sandbox restrictions do not automatically enforce remote shell restrictions. Default sync mode starts one non-PTY process, waits up to initial_wait, and retains the same process under a shellId if still running. Successful mode 'async' supports stdin, PTY interaction and always returns a shellId. Use read_bash/write_bash to continue sessions, stop_bash to stop them, and list_bash to inspect sessions."
+        properties.push((
+            "cwd",
+            prop_string(
+                "Remote working directory within ${w.workdir} on Codespace alias $quoted_alias (target $quoted_target); defaults to ${w.workdir}, never the local host cwd.",
+            ),
+        ))
+    }
+    let parameters = json_object([
+        ("properties", json_object(properties)),
+        ("required", remote.parameters.get_view("required").map { move r => r.to_owned() } ?? json_str_list([])),
+        ("type", json_str("object")),
+    ])
+    ToolDefinition { name: name.clone(), description, parameters, overrides_built_in_tool: true }
+}
+
+/// Go `workspaceFailure`.
+priv fn workspace_failure(message: str) -> RuntimeCallResult {
+    RuntimeCallResult { result_type: "failure", text_result_for_llm: message.clone() }
+}
+
+/// Go `connectedPrimary`: the pinned Codespace must still be the registered instance.
+priv fn WorkspaceRuntime.connected_primary(w: view WorkspaceRuntime) needs { std.sys.Process } fails { WorkspaceError } {
+    let primary = try { w.runtime.registry.resolve(w.alias)? } catch { e => fail WorkspaceError { message: "pinned workspace unavailable: ${e.message}" } }
+    let instance = primary.instance()
+    primary.release()
+    if instance != w.primary_instance {
+        fail WorkspaceError {
+            message: "pinned workspace ${gh_copilot_codespace.gotext.quote(w.alias)} was replaced; start a new workspace session to select a target",
+        }
+    }
+}
+
+/// Go `remotePath`: `value` resolved against `base`, confined to the pinned workdir.
+priv fn WorkspaceRuntime.remote_path(w: view WorkspaceRuntime, value: str, base: str) -> str fails { WorkspaceError } {
+    if value.trim().is_empty() || invalid_workspace_path(value) {
+        fail WorkspaceError { message: "invalid remote workspace path ${gh_copilot_codespace.gotext.quote(value)}" }
+    }
+    let resolved = std.path.normalize(value)
+    if !std.path.is_abs(resolved) {
+        resolved = std.path.normalize(std.path.join(base, resolved))
+    }
+    if resolved != w.workdir && !resolved.starts_with("${w.workdir}/") {
+        fail WorkspaceError {
+            message: "path ${gh_copilot_codespace.gotext.quote(value)} is outside pinned remote workdir ${gh_copilot_codespace.gotext.quote(w.workdir)}; use explicit remote_* tools for other remote paths",
+        }
+    }
+    resolved
+}
+
+priv fn WorkspaceRuntime.owns_session(w: view WorkspaceRuntime, id: str) -> bool {
+    w.sessions.with_mutex { s => s.contains(id) }
+}
+
+/// Go `ordinaryArgs`: pins the codespace and cwd, confines paths, and reserves or checks the
+/// ordinary bash shell id.
+priv fn WorkspaceRuntime.ordinary_args(w: view WorkspaceRuntime, name: str, args: view std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { WorkspaceError } {
+    let out: Vec<(str, std.json.Value)> = []
+    if args is std.json.Value.Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+        }
+    }
+    if arg(args, "codespace") is .Some(value) {
+        if (value.as_str() ?? "") != w.alias || !value.is_str() {
+            fail WorkspaceError {
+                message: "ordinary tools are pinned to codespace ${gh_copilot_codespace.gotext.quote(w.alias)}; use remote_* for explicit secondary targets",
+            }
+        }
+    }
+    out.push(("codespace", json_str(w.alias)))
+    let cwd = w.workdir.clone()
+    if arg(args, "cwd") is .Some(value) {
+        let .Some(text) = value.as_str() else { fail WorkspaceError { message: "cwd must be a remote path string" } }
+        cwd = w.remote_path(text, w.workdir)?
+    }
+    // Never inherit remote_cd's mutable cwd.
+    out.push(("cwd", json_str(cwd)))
+    if arg(args, "path") is .Some(value) {
+        let .Some(text) = value.as_str() else { fail WorkspaceError { message: "path must be a remote path string" } }
+        out.push(("path", json_str(w.remote_path(text, cwd)?)))
+    }
+    if name == "rg" || name == "glob" {
+        if arg(args, "paths") is .Some(value) {
+            if value.is_null() {
+                fail WorkspaceError { message: "paths must be a remote path or array, not null" }
+            }
+            let paths = try { optional_paths(args, "paths")? } catch { e => fail WorkspaceError { message: e.message } }
+            let resolved: Vec<str> = []
+            for p in paths {
+                resolved.push(w.remote_path(p, cwd)?)
+            }
+            out.push(("paths", json_str_list(resolved)))
+        }
+    }
+    if name == "apply_patch" {
+        let .Some(patch) = arg(args, "patch").and_then { move v => v.as_str() } else {
+            fail WorkspaceError { message: "patch must be a canonical apply_patch string" }
+        }
+        for line in std.text.split(std.text.replace(patch, "\r\n", "\n"), "\n") {
+            for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+                if line.starts_with(prefix) {
+                    let _ = w.remote_path(line[prefix.len()..line.len()].trim(), cwd)?
+                }
+            }
+        }
+    }
+    if name == "bash" {
+        if arg(args, "mode") is .Some(mode) {
+            let text = mode.as_str() ?? ""
+            if text != "sync" && text != "async" {
+                fail WorkspaceError { message: "mode must be sync or async" }
+            }
+        }
+        if arg(args, "detach") is .Some(detach) {
+            if detach.as_bool() != .Some(false) {
+                fail WorkspaceError { message: "remote detached sessions are not supported by this tool" }
+            }
+        }
+        let id = ""
+        if arg(args, "shellId") is .Some(value) {
+            id = value.as_str() ?? ""
+            if !gh_copilot_codespace.registry.valid_alias(id) {
+                fail WorkspaceError { message: "invalid workspace shellId" }
+            }
+        } else {
+            let millis = std.sys.Clock.wall().ns / 1000000
+            let n = w.runtime.shell_seq.with { a => a.fetch_add(1u64, .SeqCst) } + 1u64
+            id = "workspace-$millis-$n"
+        }
+        let exists = w.sessions.with_mutex { s =>
+            if s.contains(id) {
+                true
+            } else {
+                s.push(id.clone())
+                false
+            }
+        }
+        if exists {
+            fail WorkspaceError {
+                message: "workspace shellId ${gh_copilot_codespace.gotext.quote(id)} is already reserved; use read_bash/write_bash",
+            }
+        }
+        out.push(("shellId", json_str(id)))
+    }
+    if name == "read_bash" || name == "write_bash" || name == "stop_bash" {
+        let id = arg(args, "shellId").and_then { move v => v.as_str() } ?? ""
+        if !gh_copilot_codespace.registry.valid_alias(id) {
+            fail WorkspaceError { message: "invalid workspace shellId" }
+        }
+        if !w.owns_session(id) {
+            fail WorkspaceError {
+                message: "shellId ${gh_copilot_codespace.gotext.quote(id)} was not started by this workspace's ordinary bash tool; use explicit remote_* tools for other sessions",
+            }
+        }
+    }
+    json_object(out)
+}
+
+/// Go `WorkspaceRuntime.Call`. Ordinary names run their remote tool with pinned arguments; other
+/// names go to the workspace's artifact, skill and copy handlers or the inner runtime.
+pub fn WorkspaceRuntime.call(w: view WorkspaceRuntime, name: str, args: view std.json.Value) -> RuntimeCallResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    gh_copilot_codespace.gh.Gh,
+    CodespaceConnector,
+    TerminalLauncher,
+    std.sys.Fs,
+    std.Log,
+} fails { UnknownTool } {
+    let .Some(remote_name) = workspace_remote_name(name) else {
+        return match name {
+            "artifact_view" | "artifact_write" | "artifact_import" | "artifact_export" => call_result_from(w.call_artifact(name, args)),
+            "workspace_skill" => call_result_from(w.skill_handler(args)),
+            "remote_copy" => call_result_from(w.artifact_copy_handler(args)),
+            _ => w.runtime.call(name, args)?,
+        }
+    }
+    let normalized = try {
+        w.connected_primary()?
+        w.ordinary_args(name, args)?
+    } catch {
+        e => return workspace_failure(e.message),
+    }
+    let result = w.runtime.call(remote_name, normalized)?
+    let shell_id = arg(normalized, "shellId").and_then { move v => v.as_str() } ?? ""
+    if name == "bash" && result.result_type == "success" && optional_string(normalized, "mode") != "async" {
+        // Rewrite only the handler's exact trailing continuation envelope for this call's shellId,
+        // never occurrences in command output or other tools.
+        let suffix = "\n\n[shellId: $shell_id — use remote_read_bash to check for more output]"
+        if std.text.ends_with(result.text_result_for_llm, suffix) {
+            let text = result.text_result_for_llm
+            result.text_result_for_llm = "${text[0..text.len() - suffix.len()]}\n\n[shellId: $shell_id — use read_bash to check for more output]"
+        }
+    }
+    if name == "stop_bash" && result.result_type == "success" {
+        w.sessions.with_mutex { s => s.retain { x => x != shell_id } }
+    }
+    result
+}
+
+
+// --- artifacts (Go workspace_artifacts.go) ---
+
+priv fn workspace_artifact_definitions() -> Vec<ToolDefinition> {
+    let defs: Vec<ToolDefinition> = []
+    for name in ["artifact_view", "artifact_write", "artifact_import", "artifact_export"] {
+        let properties: Vec<(str, std.json.Value)> = [("path", prop_string("Local output file within configured ArtifactDir; never the checkout."))]
+        let required: Vec<str> = ["path"]
+        let description = "Explicit local artifact read, confined to ArtifactDir."
+        if name != "artifact_view" {
+            properties.push(("overwrite", prop_bool("Replace an existing destination (default false).")))
+        }
+        if name == "artifact_write" {
+            properties.push(("content", prop_string("Text to write to the explicit local output file.")))
+            required.push("content")
+            description = "Explicit local text output, confined to ArtifactDir; atomic writes, no symlink traversal."
+        } else if name == "artifact_import" || name == "artifact_export" {
+            properties.push(("remote_path", prop_string("Path within the pinned remote workdir (relative to startup workdir or absolute).")))
+            required.push("remote_path")
+            description = "Copy one file from pinned remote workspace into local ArtifactDir (import), or from local ArtifactDir to pinned remote workspace (export). Rooted, symlink-safe file copy; no implicit synchronization."
+        }
+        defs.push(tool_definition(name, description, input_schema(properties, required)))
+    }
+    defs
+}
+
+/// Go `artifactPath`: `value` must name a file inside the configured ArtifactDir.
+priv fn WorkspaceRuntime.artifact_path(w: view WorkspaceRuntime, value: str) fails { WorkspaceError } {
+    if w.artifact.is_empty() {
+        fail WorkspaceError { message: "local artifacts are disabled: configure an explicit ArtifactDir" }
+    }
+    if value.trim().is_empty() || invalid_workspace_path(value) {
+        fail WorkspaceError { message: "invalid artifact path ${gh_copilot_codespace.gotext.quote(value)}" }
+    }
+    let _ = try { local_copy_candidate(w.artifact, value)? } catch { e => fail WorkspaceError { message: e.message } }
+}
+
+/// Go `callArtifact`.
+priv fn WorkspaceRuntime.call_artifact(w: view WorkspaceRuntime, name: str, args: view std.json.Value) -> ToolResult needs { std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    let local_path = try { required_string(args, "path")? } catch { e => return tool_error(e.message) }
+    let overwrite = try {
+        w.artifact_path(local_path)?
+        optional_bool_strict(args, "overwrite")?
+    } catch {
+        WorkspaceError { message } => return tool_error(message),
+        ArgError { message } => return tool_error(message),
+    }
+    if name == "artifact_view" {
+        let data = try { read_local_file_rooted(w.artifact, local_path)? } catch { e => return tool_error(e.message) }
+        return tool_success(std.text.from_utf8_lossy(data.view_of()))
+    }
+    if name == "artifact_write" {
+        let .Some(content) = arg(args, "content").and_then { move v => v.as_str() } else { return tool_error("content must be a string") }
+        let _ = try {
+            write_local_file_atomic_rooted(w.artifact, local_path, std.bytes.of_str(content), overwrite)?
+        } catch {
+            e => return tool_error(e.message),
+        }
+        return tool_success("Wrote local artifact $local_path")
+    }
+    let remote_path = try {
+        w.connected_primary()?
+        let value = try { required_string(args, "remote_path")? } catch { e => fail WorkspaceError { message: e.message } }
+        w.remote_path(value, w.workdir)?
+    } catch {
+        e => return tool_error(e.message),
+    }
+    let remote = CopyEndpoint { remote: true, alias: w.alias.clone(), path: std.text.strip_prefix(remote_path, "${w.workdir}/") ?? remote_path.clone() }
+    let local = CopyEndpoint { path: local_path.clone() }
+    if remote_path == w.workdir {
+        return tool_error("remote_path must name a file within the workdir")
+    }
+    if name == "artifact_import" {
+        return copy_remote_to_local(w.runtime.registry, w.artifact, remote, local, overwrite)
+    }
+    copy_local_to_remote(w.runtime.registry, w.artifact, local, remote, overwrite)
+}
+
+/// Go `artifactCopyHandler`: `remote_copy` whose local side is confined to ArtifactDir and whose
+/// remote side names an explicit alias.
+priv fn WorkspaceRuntime.artifact_copy_handler(w: view WorkspaceRuntime, args: view std.json.Value) -> ToolResult needs { std.os.Libc, std.sys.Random, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    if w.artifact.is_empty() {
+        return tool_error("remote_copy local side is disabled: configure an explicit ArtifactDir")
+    }
+    let _ = try { optional_bool_strict(args, "overwrite")? } catch { e => return tool_error(e.message) }
+    for key in ["source", "destination"] {
+        let value = try { required_string(args, key)? } catch { e => return tool_error(e.message) }
+        let endpoint = try { parse_copy_endpoint(value)? } catch { e => return tool_error(e.message) }
+        if !endpoint.remote {
+            let _ = try { w.artifact_path(value)? } catch { e => return tool_error(e.message) }
+        } else if endpoint.alias.is_empty() {
+            return tool_error("remote_copy requires an explicit remote alias")
+        }
+    }
+    remote_copy_handler(w.runtime.registry, w.artifact, args)
+}
+
+// --- skills (Go workspace_skills.go) ---
+
+/// Go `workspaceSkill`; `content` is the normalized SKILL.md text.
+priv struct WorkspaceSkill {
+    name: str,
+    description: str,
+    path: str,
+    base: str,
+    content: str,
+}
+
+priv fn WorkspaceSkill.to_json(s: view WorkspaceSkill) -> std.json.Value {
+    json_object([
+        ("base", json_str(s.base)),
+        ("description", json_str(s.description)),
+        ("name", json_str(s.name)),
+        ("path", json_str(s.path)),
+    ])
+}
+
+priv fn WorkspaceRuntime.skill_definition(w: view WorkspaceRuntime) -> ToolDefinition {
+    tool_definition(
+        "workspace_skill",
+        "List explicitly configured REMOTE skills (omit name), or load by exact listed name. Only SKILL.md in a configured SkillRoots directory or its immediate children is considered; no ambient/local skill roots. First configured root, then lexically first path wins duplicate names. Returns markdown with remote path/base; companion files remain remote. This is an extension tool, not a native skillProvider. Configured roots: ${std.text.join(w.roots, ", ")}",
+        input_schema(
+            [("name", prop_string("Exact skill name from listing; omit to list names, descriptions and remote paths. Arbitrary paths are not accepted."))],
+            [],
+        ),
+    )
+}
+
+/// Go `skillHandler`.
+priv fn WorkspaceRuntime.skill_handler(w: view WorkspaceRuntime, args: view std.json.Value) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    if args is std.json.Value.Object { keys, values: _ } {
+        for i in 0..std.buf.len(keys) {
+            if std.buf.get(keys, i) != "name" {
+                return tool_error("workspace_skill accepts only an optional exact name, never a path or root")
+            }
+        }
+    }
+    let name = ""
+    if arg(args, "name") is .Some(value) {
+        name = value.as_str() ?? ""
+        if !gh_copilot_codespace.registry.valid_alias(name) {
+            return tool_error("invalid skill name; use an exact name from workspace_skill listing")
+        }
+    }
+    let primary = try {
+        w.connected_primary()?
+        w.runtime.registry.resolve(w.alias)?
+    } catch {
+        WorkspaceError { message } => return tool_error(message),
+        e => return tool_error(e.message),
+    }
+    defer gh_copilot_codespace.registry.ManagedCodespace.release(move primary)
+    match primary.backend {
+        gh_copilot_codespace.registry.Backend.Live { conn } => provide { gh_copilot_codespace.remote.Remote.Live(conn) } {
+            skill_result(w.roots, name)
+        },
+        gh_copilot_codespace.registry.Backend.Fake { fake } => provide { gh_copilot_codespace.remote.Remote.Fake(fake) } {
+            skill_result(w.roots, name)
+        },
+    }
+}
+
+priv fn skill_result(roots: Vec<str>, name: str) -> ToolResult needs { gh_copilot_codespace.remote.Remote } {
+    let skills: Vec<WorkspaceSkill> = []
+    let duplicates: Vec<str> = []
+    let _ = try { discover_skills(roots, mut skills, mut duplicates)? } catch {
+        WorkspaceError { message } => return tool_error(message),
+    }
+    if !name.is_empty() {
+        for skill in skills {
+            if skill.name == name {
+                return tool_structured_success(
+                    "Remote skill: ${skill.name}\nPath: ${skill.path}\nCompanion-file base (remote): ${skill.base}\n\n${skill.content}",
+                    skill.to_json(),
+                )
+            }
+        }
+        return tool_error("skill ${gh_copilot_codespace.gotext.quote(name)} was not found in explicitly configured remote SkillRoots")
+    }
+    let lines: Vec<str> = []
+    let listed: Vec<std.json.Value> = []
+    for skill in skills {
+        lines.push("${skill.name} — ${skill.description}\n  remote path: ${skill.path}; companion base: ${skill.base}")
+        listed.push(skill.to_json())
+    }
+    if lines.is_empty() {
+        lines.push("No skills found in explicitly configured remote SkillRoots. No ambient or local roots were searched.")
+    }
+    for duplicate in duplicates {
+        lines.push("Ignored duplicate (first configured root / lexical path wins): $duplicate")
+    }
+    let ignored = if duplicates.is_empty() { std.json.Value.Null } else { json_str_list(duplicates) }
+    tool_structured_success(std.text.join(lines, "\n"), json_object([("ignoredDuplicates", ignored), ("skills", json_list(listed))]))
+}
+
+/// Go `discoverSkills`: SKILL.md in each root or its immediate children. The first configured
+/// root, then the lexically first path, wins a duplicate name.
+priv fn discover_skills(
+    roots: Vec<str>,
+    mut skills: Vec<WorkspaceSkill>,
+    mut duplicates: Vec<str>,
+) needs { gh_copilot_codespace.remote.Remote } fails { WorkspaceError } {
+    let seen: Vec<str> = []
+    for root in roots {
+        // Basename matching works for every glob backend; path globs differ between them.
+        let req = gh_copilot_codespace.remote.GlobRequest {
+            pattern: "SKILL.md",
+            paths: [root.clone()],
+            cwd: root.clone(),
+            limit: .Some(gh_copilot_codespace.remote.max_glob_limit),
+        }
+        let raw = try { gh_copilot_codespace.remote.Remote.glob(req.normalize())? } catch {
+            e => fail WorkspaceError { message: wrapped_error_message("listing skill root $root", e) },
+        }
+        let result = gh_copilot_codespace.remote.bound_glob_result(raw, req)
+        if result.truncated {
+            fail WorkspaceError { message: "skill root $root listing was truncated; configure narrower explicit roots" }
+        }
+        let candidates = std.text.split(result.output.trim(), "\n")
+        candidates.sort()
+        let paths_seen: Vec<str> = []
+        for candidate in candidates {
+            if candidate.is_empty() {
+                continue
+            }
+            if invalid_workspace_path(candidate) {
+                fail WorkspaceError { message: "invalid skill path returned for root $root: ${gh_copilot_codespace.gotext.quote(candidate)}" }
+            }
+            let resolved = std.path.normalize(if std.path.is_abs(candidate) { candidate.clone() } else { std.path.join(root, candidate) })
+            if !resolved.starts_with("$root/") {
+                fail WorkspaceError { message: "skill path ${gh_copilot_codespace.gotext.quote(candidate)} is outside configured root $root" }
+            }
+            let relative = resolved[root.len() + 1..resolved.len()].clone()
+            if (std.path.file_name(relative) ?? "") != "SKILL.md" || std.text.count(relative, "/") > 1 || paths_seen.contains(resolved) {
+                continue
+            }
+            paths_seen.push(resolved.clone())
+            let data = try {
+                gh_copilot_codespace.remote.Remote.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest { path: resolved.clone(), root: root.clone() })?
+            } catch {
+                e => fail WorkspaceError { message: wrapped_error_message("reading remote skill $resolved", e) },
+            }
+            let skill = parse_workspace_skill(data.view_of(), resolved)?
+            if seen.contains(skill.name) {
+                duplicates.push("${skill.name} at $resolved")
+                continue
+            }
+            seen.push(skill.name.clone())
+            skills.push(skill)
+        }
+    }
+    skills.sort_by { a, b => std.text.cmp(a.name, b.name) }
+}
+
+priv const max_skill_bytes: u64 = 262144
+
+/// Go `parseWorkspaceSkill`: YAML frontmatter with a safe `name` and nonempty `description`.
+priv fn parse_workspace_skill(data: [u8], remote_path: str) -> WorkspaceSkill fails { WorkspaceError } {
+    if data.len > max_skill_bytes {
+        fail WorkspaceError { message: "skill $remote_path exceeds 256 KiB" }
+    }
+    let text = std.text.replace(std.text.from_utf8_lossy(data), "\r\n", "\n")
+    if !text.starts_with("---\n") {
+        fail WorkspaceError { message: "skill $remote_path requires YAML frontmatter with name and description" }
+    }
+    let body = text[4..text.len()].clone()
+    let end = try { std.text.find(body, "\n---\n")? } catch { _ => fail WorkspaceError { message: "skill $remote_path has unterminated YAML frontmatter" } }
+    let doc = try { yaml.parse(body[0..end].clone())? } catch { e => fail WorkspaceError { message: "skill $remote_path frontmatter: ${e.msg}" } }
+    let name = frontmatter_string(doc, "name")
+    let description = frontmatter_string(doc, "description")
+    if !gh_copilot_codespace.registry.valid_alias(name) || description.trim().is_empty() {
+        fail WorkspaceError { message: "skill $remote_path requires a safe name and nonempty description" }
+    }
+    WorkspaceSkill { name, description, path: remote_path.clone(), base: std.path.parent(remote_path) ?? "/", content: text }
+}
+
+priv fn frontmatter_string(doc: yaml.Doc, key: str) -> str {
+    let .Some(root) = doc.root_id() else { return "" }
+    let .Some(id) = doc.get(root, key) else { return "" }
+    doc.as_str(id) ?? ""
+}

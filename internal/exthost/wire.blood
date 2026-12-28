@@ -1,0 +1,319 @@
+namespace gh_copilot_codespace.exthost
+
+// The extension-host wire format (Go cmd/gh-copilot-codespace/extension_host.go:25-63 and
+// remote_native.go:194-251): one JSON request value in, one JSON response line out. Go decodes
+// `id` and `args` into `any`, so numbers round-trip through float64 and objects through sorted
+// maps; `go_value` reproduces that encoding.
+
+/// One decoded request (Go `extensionHostRequest`). `id` is `.None` when absent or null.
+@derive(std.Show)
+pub struct Request {
+    pub id: Option<std.json.Value> = .None,
+    pub method: str = "",
+    pub tool: str = "",
+    /// The arguments object; `.None` when absent or null.
+    pub args: Option<std.json.Value> = .None,
+}
+
+/// What a request value decoded to: a request, or Go's unmarshal error text.
+pub enum Decoded {
+    Ok { request: Request },
+    Err { message: str },
+}
+
+/// Decodes one complete top-level JSON value like `json.Decoder.Decode(&extensionHostRequest)`.
+/// Field names match case-insensitively and the last duplicate wins, as in Go.
+pub fn decode_request(doc: [u8]) -> Decoded {
+    let value = try {
+        std.json.Value.parse_bytes(doc)?
+    } catch {
+        b => return .Err { message: b.format_in(doc) },
+    }
+    let req = Request {}
+    match value {
+        std.json.Value.Null => return .Ok { request: req },
+        std.json.Value.Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i).lower()
+                let v = std.buf.get(values, i)
+                if key == "id" {
+                    req.id = if v.is_null() { Option.None<std.json.Value> } else { Option.Some(go_normalize(v)) }
+                } else if key == "method" || key == "tool" {
+                    let text = match v {
+                        std.json.Value.Null => Option.None<str>,
+                        std.json.Value.Str { value } => Option.Some(value.clone()),
+                        _ => return .Err { message: "json: cannot unmarshal ${go_kind(v)} into Go struct field extensionHostRequest.$key of type string" },
+                    }
+                    if text is .Some(s) {
+                        if key == "method" { req.method = s } else { req.tool = s }
+                    }
+                } else if key == "args" {
+                    match v {
+                        std.json.Value.Null => req.args = .None,
+                        std.json.Value.Object { .. } => req.args = .Some(go_normalize(v)),
+                        _ => return .Err { message: "json: cannot unmarshal ${go_kind(v)} into Go struct field extensionHostRequest.args of type map[string]interface {}" },
+                    }
+                }
+            }
+        },
+        _ => return .Err { message: "json: cannot unmarshal ${go_kind(value)} into Go value of type main.extensionHostRequest" },
+    }
+    .Ok { request: req }
+}
+
+priv fn go_kind(v: view std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { .. } => "bool",
+        std.json.Value.Number { .. } => "number",
+        std.json.Value.Str { .. } => "string",
+        std.json.Value.List { .. } => "array",
+        std.json.Value.Object { .. } => "object",
+    }
+}
+
+/// A value as Go's `any` holds it after decoding: objects become maps (keys sorted, the last
+/// duplicate wins) and numbers become float64.
+pub fn go_normalize(v: view std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let index = std.Map.new<str, u64>()
+            for i in 0..std.buf.len(keys) {
+                index.insert(std.buf.get(keys, i).clone(), i)
+            }
+            let names: Vec<str> = []
+            for k in index.keys() {
+                names.push(k.clone())
+            }
+            names.sort()
+            let out = std.json.object()
+            for k in names {
+                let at = index.get(k) ?? 0
+                out.push(k, go_normalize(std.buf.get(values, at)))
+            }
+            out.finish()
+        },
+        std.json.Value.List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..std.buf.len(items) {
+                out.push(go_normalize(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        },
+        std.json.Value.Number { .. } => std.json.Value.Number { value: std.json.Number { text: go_float(v.as_f64() ?? 0.0) } },
+        _ => v.to_owned(),
+    }
+}
+
+/// Go's `encoding/json` text for a float64: shortest round-trip digits, plain notation when
+/// 1e-6 <= |x| < 1e21, otherwise exponent notation with `e-7` / `e+21` style exponents.
+pub fn go_float(x: f64) -> str {
+    let shown = "$x"
+    let negative = shown.starts_with("-")
+    let body = if negative { shown[1..shown.len()].clone() } else { shown.clone() }
+    let mantissa = body.clone()
+    let exponent: i64 = 0
+    if (try body.find("e")) is .Ok(at) {
+        mantissa = body[0..at].clone()
+        exponent = parse_i64(body[at + 1..body.len()].clone())
+    }
+    let int_part = mantissa.clone()
+    let frac_part = ""
+    if (try mantissa.find(".")) is .Ok(dot) {
+        int_part = mantissa[0..dot].clone()
+        frac_part = mantissa[dot + 1..mantissa.len()].clone()
+    }
+    // value = 0.<digits> * 10^point
+    let digits = "$int_part$frac_part"
+    let point: i64 = int_part.len().to_i64() + exponent
+    while digits.len() > 0 && digits.byte(0) == '0' {
+        digits = digits[1..digits.len()].clone()
+        point = point - 1
+    }
+    while digits.len() > 0 && digits.byte(digits.len() - 1) == '0' {
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    let sign = if negative { "-" } else { "" }
+    if digits.is_empty() {
+        return "${sign}0"
+    }
+    let abs = if x < 0.0 { 0.0 - x } else { x }
+    if abs < 1e-6 || abs >= 1e21 {
+        let lead = digits[0..1].clone()
+        let rest = digits[1..digits.len()].clone()
+        let e = point - 1
+        let exp_text = if e < 0 { "-${0 - e}" } else if e < 10 { "+0$e" } else { "+$e" }
+        if rest.is_empty() {
+            return "$sign${lead}e$exp_text"
+        }
+        return "$sign$lead.${rest}e$exp_text"
+    }
+    let n = digits.len().to_i64()
+    if point <= 0 {
+        return "${sign}0.${zeros(0 - point)}$digits"
+    }
+    if point >= n {
+        return "$sign$digits${zeros(point - n)}"
+    }
+    let p = point.to_u64()
+    "$sign${digits[0..p].clone()}.${digits[p..digits.len()].clone()}"
+}
+
+priv fn zeros(n: i64) -> str {
+    let out = ""
+    let i: i64 = 0
+    while i < n {
+        out.push("0")
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_i64(s: str) -> i64 {
+    let negative = s.starts_with("-")
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            n = n * 10 + (b - '0').to_i64()
+        }
+    }
+    if negative { 0 - n } else { n }
+}
+
+/// Encodes a JSON value with Go's HTML-safe escaping, after `go_normalize`.
+pub fn go_value(v: view std.json.Value) -> str {
+    gh_copilot_codespace.extension.go_compact(go_normalize(v).encode())
+}
+
+/// Encodes an already Go-ordered value with Go's HTML-safe escaping.
+pub fn go_raw(v: view std.json.Value) -> str {
+    gh_copilot_codespace.extension.go_compact(v.encode())
+}
+
+/// A response body (Go `extensionHostResponse`); every member is `omitempty`.
+pub enum Payload {
+    /// `result` holds already encoded JSON.
+    Result { json: str },
+    Error { message: str },
+}
+
+/// One response line: `{"id":...,"result":...}` or `{"id":...,"error":"..."}` plus a newline,
+/// as Go's `json.Encoder.Encode` writes it.
+pub fn response_line(id: view Option<std.json.Value>, payload: Payload) -> str {
+    let members: Vec<str> = []
+    if id is .Some(v) {
+        members.push("\"id\":${go_value(v)}")
+    }
+    match payload {
+        .Result { json } => members.push("\"result\":$json"),
+        .Error { message } => members.push("\"error\":${gh_copilot_codespace.extension.go_quote(message)}"),
+    }
+    "{${std.text.join(members, ",")}}\n"
+}
+
+/// Go `nativeWorkspaceWire`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkspaceWire {
+    pub alias: str,
+    pub repository: str,
+    pub branch: str,
+    pub workdir: str,
+    @std.Json(rename: "localWorkdir")
+    pub local_workdir: str,
+    @std.Json(rename: "artifactDir")
+    pub artifact_dir: str,
+    @std.Json(rename: "skillRoots", omit_empty)
+    pub skill_roots: Vec<str> = [],
+}
+
+/// The optional members `list_tools` adds to the tool definitions (Go `bootstrapPayload`).
+@derive(std.Show)
+pub struct Bootstrap {
+    pub system_message: Option<gh_copilot_codespace.extension.SystemMessageWire> = .None,
+    pub custom_agents: Vec<gh_copilot_codespace.extension.CustomAgentWire> = [],
+    pub workspace: Option<WorkspaceWire> = .None,
+}
+
+/// The `list_tools` result: `{tools, systemMessage?, customAgents?, workspace?}`.
+pub fn bootstrap_json(defs: Vec<gh_copilot_codespace.mcp.ToolDefinition>, bootstrap: view Option<Bootstrap>) -> str {
+    let members: Vec<str> = ["\"tools\":${go_raw(gh_copilot_codespace.mcp.definitions_json(defs))}"]
+    if bootstrap is .Some(b) {
+        if b.system_message is .Some(m) {
+            members.push("\"systemMessage\":${gh_copilot_codespace.extension.go_compact(std.json.encode(m))}")
+        }
+        if !b.custom_agents.is_empty() {
+            members.push("\"customAgents\":${gh_copilot_codespace.extension.go_compact(std.json.encode(b.custom_agents))}")
+        }
+        if b.workspace is .Some(w) {
+            members.push("\"workspace\":${gh_copilot_codespace.extension.go_compact(std.json.encode(w))}")
+        }
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// A `call_tool` result as Go marshals `mcp.RuntimeCallResult`.
+pub fn call_result_json(result: view gh_copilot_codespace.mcp.RuntimeCallResult) -> str {
+    gh_copilot_codespace.extension.go_compact(std.json.encode(result))
+}
+
+/// Go `nativeHostUIWarning` (remote_native.go:18).
+pub const native_host_ui_warning: str = "REMOTE-NATIVE LIMITATION: /diff, /cwd, /ide, ! shell and @attachment UI operate on the LOCAL HOST, NOT the Codespace. UI /resume, /agent, /add-dir, /worktree, /fork and workspace switching are unsupported; relaunch instead. Tool routing is not a global shell sandbox. Configured MCP/custom tools retain their own behavior and normal permissions."
+
+/// Go `nativeBootstrap`: the remote-native system message, inline explorer agent and workspace
+/// metadata for the pinned Codespace `selected`.
+pub fn native_bootstrap(selected: view gh_copilot_codespace.registry.CodespaceInfo, local_workdir: str, workspace: view gh_copilot_codespace.mcp.WorkspaceConfig) -> Bootstrap {
+    let content = "# Remote-native Codespace workspace
+
+Repository source: alias ${gh_copilot_codespace.gotext.quote(selected.alias)}, repository ${gh_copilot_codespace.gotext.quote(selected.repository)}, branch at connection ${gh_copilot_codespace.gotext.quote(selected.branch)}, remote workdir ${gh_copilot_codespace.gotext.quote(selected.workdir)}.
+The pinned alias never changes when another Codespace is explicitly connected.
+LOCAL HOST folder ${gh_copilot_codespace.gotext.quote(local_workdir)} is private session plumbing, NOT a source checkout.
+Local artifact root: ${gh_copilot_codespace.gotext.quote(workspace.artifact_dir)}. Never treat cs:// URIs as local paths.
+
+Use ordinary view, edit, create, apply_patch, rg, glob, bash, write_bash,
+read_bash, stop_bash and list_bash tools for the pinned remote source.
+For another explicitly connected Codespace or paths outside the pinned workdir,
+use explicit remote_* tools with the codespace alias and remote paths.
+Ordinary tools do not accept cs:// URIs or switch the pinned target.
+Use workspace_skill to list/load skills ONLY from the explicit remote skill roots.
+No ambient local or built-in skills are enabled; an empty /skills UI is expected.
+Use artifact_view, artifact_write, artifact_import and artifact_export for explicit
+local artifact operations, never source fallback.
+Use list_codespaces for remote metadata and @remote-explorer for source exploration.
+Do not read host instructions, agents, hooks or source as remote project context.
+Normal permission, trust and sandbox settings still apply. Never bypass approval.
+If the extension is unavailable, STOP source work; do not fall back to local tools.
+
+$native_host_ui_warning
+"
+    let agent = gh_copilot_codespace.extension.CustomAgentWire {
+        name: gh_copilot_codespace.extension.REMOTE_EXPLORER_NAME,
+        display_name: "",
+        description: "Explore pinned remote Codespace source using ordinary workspace tools.",
+        prompt: "$content\nExplore and diagnose only. Read focused ranges and return concise findings.",
+        model: "",
+        tools: ["view", "rg", "glob", "bash", "write_bash", "read_bash", "stop_bash", "list_bash", "list_codespaces", "workspace_skill"],
+    }
+    Bootstrap {
+        system_message: .Some(gh_copilot_codespace.extension.SystemMessageWire { mode: "append", content: content.clone() }),
+        custom_agents: [agent],
+        workspace: .Some(WorkspaceWire {
+            alias: workspace.alias.clone(),
+            repository: selected.repository.clone(),
+            branch: selected.branch.clone(),
+            workdir: selected.workdir.clone(),
+            local_workdir: local_workdir.clone(),
+            artifact_dir: workspace.artifact_dir.clone(),
+            skill_roots: workspace.skill_roots.clone(),
+        }),
+    }
+}
+
+/// `{}`: the arguments of a `call_tool` request without `args` (Go `map[string]any{}`).
+pub fn empty_args() -> std.json.Value {
+    try {
+        std.json.Value.parse("{}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}

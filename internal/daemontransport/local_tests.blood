@@ -1,0 +1,86 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/local_test.go.
+
+test "local transport spawns the daemon and streams its output" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = write_daemon_script(dir, "#!/bin/sh\n$echo_script\n")?
+        let stream = provide { Transport.Local(path) } { Transport.spawn(path)? }
+        expect_write(mut stream, "hi\n")
+        assert expect_line(mut stream) == "echo:hi\n"
+        expect_write(mut stream, "still-alive\n")
+        assert expect_line(mut stream) == "echo:still-alive\n"
+        stream.close()
+    }
+}
+
+test "closing a local stream closes stdin and waits for the daemon to exit" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let marker = dir.join("exited")?
+        let path = write_daemon_script(dir, "#!/bin/sh\n$echo_script\necho done > '$marker'\n")?
+        let stream = provide { Transport.Local(path) } { Transport.spawn(path)? }
+        expect_write(mut stream, "hi\n")
+        assert expect_line(mut stream) == "echo:hi\n"
+        stream.close()
+        assert std.sys.Fs.exists(marker)?
+    }
+}
+
+test "closing kills a daemon that ignores end of input" {
+    provide { std.sys.Host, std.Log.Null } {
+        let stream = spawn_daemon("local", ["/bin/sh", "-c", "exec sleep 30"])?
+        let started = std.sys.Clock.now()
+        stream.close()
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= close_wait_ns
+        assert elapsed < 4u64 * close_wait_ns
+    }
+}
+
+test "local deploy returns the binary path unchanged" {
+    provide { std.sys.Host, Transport.Local("project/daemon") } {
+        assert Transport.deploy()? == "project/daemon"
+        assert Transport.name() == "local"
+    }
+}
+
+test "local spawn reports a missing binary" {
+    provide { std.sys.Host } {
+        let message = try {
+            let stream = provide { Transport.Local("/nonexistent/helper") } { Transport.spawn("/nonexistent/helper")? }
+            stream.close()
+            ""
+        } catch {
+            TransportError { message } => message.clone(),
+        }
+        assert message == "daemontransport: start local daemon: fork/exec /nonexistent/helper: no such file or directory"
+    }
+}
+
+/// Writes all of `text`, failing the test if the stream stops accepting bytes for five seconds.
+pub fn expect_write(mut stream: Stream, text: str) needs { std.sys.Clock } {
+    let data = std.bytes.of_str(text)
+    let offset = 0u64
+    for _ in 0..2500 {
+        if offset == data.len() {
+            return
+        }
+        match stream.write_some(data.slice(offset, data.len())) {
+            WriteOutcome.Wrote { n } => {
+                offset = offset + n
+                if n == 0u64 {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+                }
+            },
+            WriteOutcome.Failed { message } => {
+                assert message == ""
+                return
+            },
+        }
+    }
+    assert false
+}

@@ -1,0 +1,197 @@
+namespace gh_copilot_codespace.daemon
+
+// Port of cmd/gh-copilot-codespace/exec.go: `gh-copilot-codespace exec [--workdir DIR]
+// [--env K=V]... -- COMMAND [ARGS...]`, a structured alternative to `bash -c` with shell
+// escaping that replaces the current process with COMMAND.
+
+@derive(std.Eq, std.Show)
+pub struct ExecError {
+    pub message: str
+}
+
+/// Replaces the current process image. `Live` calls `execve`; tests record the call instead.
+pub service ExecReplace {
+    fn exec(path: str, argv: Vec<str>, env: Vec<str>) fails { ExecError };
+}
+
+pub layer ExecReplace.Live: ExecReplace needs { std.sys.ProcSys } {
+    fn exec(path: str, argv: Vec<str>, env: Vec<str>) fails { ExecError } {
+        exec_replace_live(path, argv, env)?
+    }
+}
+
+priv fn exec_replace_live(path: str, argv: Vec<str>, env: Vec<str>) needs { std.sys.ProcSys } fails { ExecError } {
+    let pairs = Vec.new<(str, str)>()
+    for entry in env {
+        let pair = try {
+            std.text.split_once(entry, "=")?
+        } catch {
+            std.NotFound {} => continue,
+        }
+        pairs.push((pair.before.clone(), pair.after.clone()))
+    }
+    try {
+        let map = std.sys.EnvMap.from(pairs)?
+        std.sys.exec_replace(path, argv, map)?
+    } catch {
+        std.Malformed { .. } => fail ExecError { message: "invalid environment" },
+        std.os.Errno { code } => fail ExecError { message: gh_copilot_codespace.gotext.errno(std.os.Errno { code }.message()) },
+    }
+}
+
+
+pub struct ExecArgs {
+    pub workdir: str
+    pub env_vars: Vec<str>
+    pub command: Vec<str>
+}
+
+/// The flag parsing half of `runExec`.
+pub fn parse_exec_args(args: Vec<str>) -> ExecArgs fails { ExecError } {
+    let parsed = ExecArgs { workdir: "", env_vars: Vec.new<str>(), command: Vec.new<str>() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--workdir" && i + 1 < args.len() {
+            parsed.workdir = args[i + 1].clone()
+            i += 2
+        } else if arg == "--env" && i + 1 < args.len() {
+            parsed.env_vars.push(args[i + 1].clone())
+            i += 2
+        } else if arg == "--" {
+            let j = i + 1
+            while j < args.len() {
+                parsed.command.push(args[j].clone())
+                j += 1
+            }
+            i = args.len()
+        } else {
+            fail ExecError { message: "unknown flag ${gh_copilot_codespace.gotext.quote(arg)} (use -- before command)" }
+        }
+    }
+    if parsed.command.is_empty() {
+        fail ExecError { message: "no command specified (use: exec [--workdir DIR] [--env K=V]... -- COMMAND [ARGS...])" }
+    }
+    parsed
+}
+
+/// `runExec`. On success the process image is replaced and this never returns.
+pub fn exec_command(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, ExecReplace } fails { ExecError } {
+    exec_command_with_secrets(args, gh_copilot_codespace.codespaceenv.secrets_path)?
+}
+
+/// `runExec` with the `applyCodespaceEnv` seam: the environment is bootstrapped from `secrets`.
+pub fn exec_command_with_secrets(args: Vec<str>, secrets: str) needs { std.sys.Env, std.sys.Fs, ExecReplace } fails { ExecError } {
+    let parsed = parse_exec_args(args)?
+
+    let env = ProcessEnv.current()
+    env.apply_bootstrap(gh_copilot_codespace.codespaceenv.load_secrets(secrets))
+
+    if !parsed.workdir.is_empty() {
+        check_workdir(parsed.workdir)?
+    }
+
+    for kv in parsed.env_vars {
+        let pair = try {
+            std.text.split_once(kv, "=")?
+        } catch {
+            std.NotFound {} => fail ExecError { message: "invalid env var ${gh_copilot_codespace.gotext.quote(kv)} (expected K=V)" },
+        }
+        env.set(pair.before, pair.after)
+    }
+
+    let command = parsed.command[0].clone()
+    let .Some(path) = look_path(command, env.get("PATH"), parsed.workdir) else {
+        fail ExecError { message: "command not found: $command" }
+    }
+
+    if parsed.workdir.is_empty() {
+        ExecReplace.exec(path, parsed.command, env.entries())?
+        return
+    }
+    // Blood has no chdir: a shell trampoline enters the directory, then execs the command with
+    // its original argv[0] (bash `exec -a`; plain sh falls back to the resolved path).
+    let argv = Vec.new<str>()
+    let shell = look_path("bash", env.get("PATH"), "")
+    let shell_path = shell ?? "/bin/sh"
+    argv.push(shell_path.clone())
+    argv.push("-c")
+    if shell.is_some() {
+        argv.push(r#"cd -- "$1" || exit 1; argv0=$2; shift 2; exec -a "$argv0" "$@""#)
+        argv.push("gh-copilot-codespace-exec")
+        argv.push(parsed.workdir.clone())
+        argv.push(command.clone())
+    } else {
+        argv.push(r#"cd -- "$1" || exit 1; shift; exec "$@""#)
+        argv.push("gh-copilot-codespace-exec")
+        argv.push(parsed.workdir.clone())
+    }
+    argv.push(path.clone())
+    let k: u64 = 1
+    while k < parsed.command.len() {
+        argv.push(parsed.command[k].clone())
+        k += 1
+    }
+    ExecReplace.exec(shell_path, argv, env.entries())?
+}
+
+/// The `os.Chdir` preflight: the directory must exist and be a directory.
+priv fn check_workdir(workdir: str) needs { std.sys.Fs } fails { ExecError } {
+    let quoted = gh_copilot_codespace.gotext.quote(workdir)
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(workdir))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ExecError { message: "chdir $quoted: chdir $workdir: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+    }
+    if !(st.kind is .Dir) {
+        fail ExecError { message: "chdir $quoted: chdir $workdir: not a directory" }
+    }
+}
+
+/// `lookPath`: a name containing `/` must exist; otherwise the first `PATH` entry holding it.
+/// Relative candidates resolve against `workdir`, where the process will run.
+pub fn look_path(cmd: str, path_env: str, workdir: str) -> Option<str> needs { std.sys.Fs } {
+    if std.text.contains(cmd, "/") {
+        if path_exists(resolve_in(cmd, workdir)) {
+            return .Some(cmd.clone())
+        }
+        return .None
+    }
+    for entry in std.text.split(path_env, ":") {
+        let dir = if entry.is_empty() { "." } else { entry.clone() }
+        let candidate = "$dir/$cmd"
+        if path_exists(resolve_in(candidate, workdir)) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn resolve_in(path: str, workdir: str) -> str {
+    if workdir.is_empty() || std.text.starts_with(path, "/") {
+        return path.clone()
+    }
+    "$workdir/$path"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The `exec` subcommand entry point: errors print as `exec: <err>` and exit 1 (`main.go:82-89`).
+pub fn run_exec(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ExecReplace } {
+    try {
+        exec_command(args)?
+        0
+    } catch {
+        ExecError { message } => {
+            std.sys.Stdio.eprintln("exec: $message")
+            1
+        },
+    }
+}

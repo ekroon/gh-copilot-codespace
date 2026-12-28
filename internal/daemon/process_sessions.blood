@@ -1,0 +1,615 @@
+namespace gh_copilot_codespace.daemon
+
+// Retained non-PTY process sessions (`daemon_process_sessions.go`). The session record lives in
+// `DaemonState.processes`; the child handle is owned by a monitor job that pumps its output and
+// records completion, and stops run as `ProcessStop` jobs (`beginStop`).
+
+/// `daemonProcessOutputLimit`: retained output bytes per session.
+pub const process_output_limit: u64 = 1024 * 1024
+
+/// Go's `cmd.WaitDelay`: how long output is drained after the session shell exits.
+pub const process_wait_delay_ns: u64 = 100_000_000
+
+/// Appends `chunk`, keeping only the most recent `process_output_limit` bytes.
+pub fn append_bounded(mut data: Vec<u8>, chunk: [u8]) {
+    data.push_bytes(chunk)
+    if data.len() > process_output_limit {
+        data.consume(data.len() - process_output_limit)
+    }
+}
+
+/// `daemonProcessOutput.tail`: the last 101 lines without trailing newlines or spaces.
+pub fn output_tail(data: Vec<u8>) -> str {
+    let output = std.text.from_utf8_lossy(data.view_of())
+    let lines = std.text.split(output, "\n")
+    let start: u64 = if lines.len() > 101 { lines.len() - 101 } else { 0 }
+    let kept = Vec.new<str>()
+    let i = start
+    while i < lines.len() {
+        kept.push(lines[i].clone())
+        i += 1
+    }
+    trim_right_set(std.text.join(kept, "\n"), "\n ")
+}
+
+/// `daemonProcessEnvironment`: puts the user's local bin and mise shims ahead of `PATH` when
+/// `HOME` is known.
+pub fn process_environment(base: Vec<str>) -> Vec<str> {
+    let result = base.clone()
+    let home = ""
+    let path_value = ""
+    let path_index: Option<u64> = .None
+    let i: u64 = 0
+    while i < result.len() {
+        if find_text(result[i], "=") is .Some(eq) {
+            let key = result[i][0..eq]
+            let value = result[i][eq + 1..result[i].len()]
+            if key == "HOME" {
+                home = value.clone()
+            } else if key == "PATH" {
+                path_value = value.clone()
+                path_index = .Some(i)
+            }
+        }
+        i += 1
+    }
+    if home.is_empty() {
+        return result
+    }
+    let entry = "PATH=$home/.local/bin:$home/.local/share/mise/shims:$path_value"
+    match path_index {
+        .Some(index) => result[index] = entry,
+        .None => result.push(entry),
+    }
+    result
+}
+
+/// `daemonTmuxSessionExists`.
+pub fn tmux_session_exists(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let command = "command -v tmux >/dev/null 2>&1 && tmux has-session -t ${std.os.shell_quote(gh_copilot_codespace.tmux.session_name(session_id))} 2>/dev/null"
+    let checked = try {
+        exec_tmux(state, ctx, command)?
+    } catch {
+        e => fail wrap("check existing tmux session", e),
+    }
+    if checked.exit_code == 0 {
+        return true
+    }
+    if checked.exit_code == 1 {
+        return false
+    }
+    fail format_command_failure("check existing tmux session", checked.exit_code, checked.stderr)
+}
+
+pub fn has_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str) -> bool {
+    state.with_mutex { st => st.processes.contains(session_id) }
+}
+
+priv fn does_not_exist(session_id: str) -> DaemonError {
+    failed("session ${gh_copilot_codespace.gotext.quote(session_id)} does not exist")
+}
+
+/// `daemonStartProcessSession`.
+pub fn start_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str, command: str, cwd: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, DaemonIo } fails { DaemonError } {
+    if !ctx_active(state, ctx) {
+        fail DaemonError.Canceled
+    }
+    if tmux_session_exists(state, ctx, session_id)? {
+        fail failed("session ${gh_copilot_codespace.gotext.quote(session_id)} already exists with backend tmux")
+    }
+    state.with_mutex { st => st.reserve_session_id(session_id, "process")? }
+    let started = try {
+        launch_process_session(state, ctl, session_id, command, cwd)?
+    } catch {
+        e => {
+            state.with_mutex { st => st.release_session_id(session_id) }
+            fail e
+        },
+    }
+    if started is .Some(message) {
+        let _ = (try stop_process_session(state, ctl, Ctx.background(), session_id)).is_ok()
+        fail failed("release process start gate: $message")
+    }
+    if !ctx_active(state, ctx) {
+        let _ = (try stop_process_session(state, ctl, Ctx.background(), session_id)).is_ok()
+        fail DaemonError.Canceled
+    }
+}
+
+/// Creates the cgroup and hands the start to a monitor job. Returns the start gate failure, if
+/// any, once the session is tracked.
+priv fn launch_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, session_id: str, command: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, DaemonIo } fails { DaemonError } {
+    let (cgroups, root, pid) = state.with_mutex { st => (st.cgroups, st.config.cgroup_root.clone(), st.config.pid) }
+    let cgroup: Option<str> = .None
+    if std.os.target() is .Linux {
+        if cgroups {
+            let path = try {
+                create_process_cgroup(root, pid, session_id)?
+            } catch {
+                e => fail wrap("create process session cgroup", e),
+            }
+            cgroup = .Some(path)
+        } else {
+            DaemonIo.log("codespace-mcp: process session isolation unavailable: cgroup v2 delegation is unavailable")
+        }
+    }
+    let (key, serial) = state.with_mutex { st =>
+        let key = st.new_key()
+        st.starts.insert(key, StartState.Pending)
+        (key, st.new_key())
+    }
+    let start = ProcessStart { key, serial, session_id: session_id.clone(), command: command.clone(), cwd: cwd.clone(), cgroup: cgroup.clone() }
+    try {
+        spawn_job(ctl, Job.ProcessMonitor { start })?
+    } catch {
+        e => {
+            state.with_mutex { st => let _ = st.starts.remove(key) }
+            if cgroup is .Some(path) {
+                let _ = (try cgroup_remove(path)).is_ok()
+            }
+            fail e
+        },
+    }
+    loop {
+        let outcome = state.with_mutex { st =>
+            match st.starts.get_view(key) {
+                .Some(.Pending) | .None => Option.None<StartState>,
+                .Some(_) => st.starts.remove(key),
+            }
+        }
+        match outcome {
+            .None => nap(5 * ms_ns),
+            .Some(.Started) => return .None,
+            .Some(.GateFailed { message }) => return .Some(message),
+            .Some(.Failed { error }) => fail error,
+            .Some(.Pending) => nap(5 * ms_ns),
+        }
+    }
+}
+
+priv fn report_start(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, key: u64, move outcome: StartState) {
+    state.with_mutex { st => let _ = st.starts.replace(key, outcome) }
+}
+
+/// The monitor job: starts the session shell behind a stdin gate (Go passes the gate as fd 3),
+/// isolates it, records the session, opens the gate and pumps output until completion; then it
+/// discards output until the session is stopped and finally reaps the group.
+pub fn run_process_monitor(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, start: ProcessStart) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let env = process_environment(env_entries(state))
+    let argv = Vec.new<str>()
+    argv.push("bash")
+    argv.push("-c")
+    argv.push(r#"IFS= read -r _; exec bash -c "$1" </dev/null"#)
+    argv.push("ghcs-session")
+    argv.push(start.command.clone())
+    let cmd = build_command(argv, start.cwd, env)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if start.cgroup is .Some(cgroup) {
+                let _ = (try cgroup_remove(cgroup)).is_ok()
+            }
+            let text = spawn_error_text(std.sys.IoError { kind, path }, "bash", start.cwd)
+            report_start(state, start.key, StartState.Failed { error: failed("start process session: $text") })
+            return
+        },
+    }
+    let pid = child.pid()
+    if start.cgroup is .Some(cgroup) {
+        let isolated = try {
+            cgroup_add_process(cgroup, pid)?
+            ""
+        } catch {
+            e => e.message(),
+        }
+        if !isolated.is_empty() {
+            signal_group(pid, sigkill)
+            let _ = (try child.write_all(std.bytes.of_str("\n").view_of())).is_ok()
+            child.abort()
+            let _ = (try cgroup_remove(cgroup)).is_ok()
+            report_start(state, start.key, StartState.Failed { error: failed("isolate process session: $isolated") })
+            return
+        }
+    }
+    state.with_mutex { st =>
+        st.processes.insert(start.session_id.clone(), ProcessSession {
+            serial: start.serial,
+            pid,
+            cgroup: start.cgroup.clone(),
+            output: Vec.new<u8>(),
+            completed: false,
+            exit_code: -1,
+            wait_err: .None,
+            stop_err: .None,
+            stop_begun: false,
+            force_stop: false,
+        })
+    }
+    let gate = try {
+        child.write_all(std.bytes.of_str("\n").view_of())?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "write |1: ${gh_copilot_codespace.gotext.io_errno(kind)}",
+    }
+    child.close_stdin()
+    if gate.is_empty() {
+        report_start(state, start.key, StartState.Started)
+    } else {
+        report_start(state, start.key, StartState.GateFailed { message: gate })
+    }
+    monitor_process_session(state, start.session_id, start.serial, mut child)
+    child.abort()
+}
+
+priv fn session_present(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64) -> bool {
+    state.with_mutex { st =>
+        match st.processes.get_view(session_id) {
+            .Some(session) => session.serial == serial,
+            .None => false,
+        }
+    }
+}
+
+priv fn record_output(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, chunk: [u8]) {
+    state.with_mutex { st =>
+        let _ = st.processes.modify(session_id) { session =>
+            if session.serial == serial && !session.completed {
+                append_bounded(mut session.output, chunk)
+            }
+        }
+    }
+}
+
+priv fn record_completion(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, exit_code: i64, wait_err: Option<str>) {
+    state.with_mutex { st =>
+        let _ = st.processes.modify(session_id) { session =>
+            if session.serial == serial {
+                session.completed = true
+                session.exit_code = exit_code
+                session.wait_err = wait_err.clone()
+            }
+        }
+    }
+}
+
+/// The `cmd.Wait` goroutine: completion is the shell's exit plus EOF on its output, or the wait
+/// delay after its exit when background descendants keep the pipe open.
+priv fn monitor_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, mut child: std.sys.IoChild) needs { std.sys.Clock, std.tasks.Tasks } {
+    let out_open = true
+    let completed = false
+    let exit: Option<std.sys.Exit> = .None
+    let exited_at: u64 = 0
+    while session_present(state, session_id, serial) {
+        if out_open {
+            let buf = std.bytes.Bytes.new()
+            let eof = try {
+                child.read_stdout_within(mut buf, poll_ns)? == 0
+            } catch {
+                std.sys.IoError { kind, .. } => !(kind is .TimedOut),
+            }
+            if !buf.is_empty() && !completed {
+                record_output(state, session_id, serial, buf.view_of())
+            }
+            if eof {
+                out_open = false
+            }
+        } else if completed {
+            nap(poll_ns)
+        }
+        if completed {
+            continue
+        }
+        if exit is .None {
+            let waited = try {
+                if out_open { child.try_wait()? } else { child.wait_within(poll_ns)? }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    record_completion(state, session_id, serial, -1, .Some("wait: ${gh_copilot_codespace.gotext.io_errno(kind)}"))
+                    completed = true
+                    continue
+                },
+            }
+            if waited is .Some(status) {
+                exit = .Some(status)
+                exited_at = std.sys.Clock.now()
+            }
+        }
+        if exit is .Some(status) {
+            if !out_open || std.sys.Clock.now() - exited_at >= process_wait_delay_ns {
+                record_completion(state, session_id, serial, gh_copilot_codespace.goos.exit_code(status), .None)
+                completed = true
+            }
+        }
+    }
+}
+
+/// A point-in-time view of a process session.
+priv struct ProcessSnapshot {
+    output: str
+    completed: bool
+    exit_code: i64
+    wait_err: Option<str>
+}
+
+/// `daemonProcessSession.snapshot`.
+priv fn snapshot(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str) -> SessionState fails { DaemonError } {
+    let snap = state.with_mutex { st =>
+        match st.processes.get_view(session_id) {
+            .Some(session) => Option.Some(ProcessSnapshot {
+                output: output_tail(session.output),
+                completed: session.completed,
+                exit_code: session.exit_code,
+                wait_err: session.wait_err.clone(),
+            }),
+            .None => Option.None<ProcessSnapshot>,
+        }
+    }
+    let .Some(s) = snap else { fail does_not_exist(session_id) }
+    if s.wait_err is .Some(message) {
+        fail failed("wait for process session: $message")
+    }
+    if s.completed {
+        return SessionState { output: append_session_exit(s.output, s.exit_code), completed: true }
+    }
+    SessionState { output: s.output.clone(), completed: false }
+}
+
+/// `daemonReadProcessSession`.
+pub fn read_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str) -> SessionState fails { DaemonError } {
+    snapshot(state, session_id)?
+}
+
+/// `daemonWaitProcessSession`.
+pub fn wait_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str, timeout_ns: u64) -> SessionState needs { std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    if !has_process_session(state, session_id) {
+        fail does_not_exist(session_id)
+    }
+    if timeout_ns > 0 {
+        let deadline = std.sys.Clock.now() + timeout_ns
+        loop {
+            let now = std.sys.Clock.now()
+            let (done, status) = state.with_mutex { st =>
+                let done = match st.processes.get_view(session_id) {
+                    .Some(session) => session.completed,
+                    .None => false,
+                }
+                (done, st.status(ctx, now))
+            }
+            if done || now >= deadline {
+                break
+            }
+            if status != .Active {
+                fail DaemonError.Canceled
+            }
+            let remaining = deadline - now
+            nap(if remaining < 5 * ms_ns { remaining } else { 5 * ms_ns })
+        }
+    }
+    snapshot(state, session_id)?
+}
+
+/// `daemonWriteProcessSession`: process sessions have no stdin.
+pub fn write_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx, session_id: str) needs { std.sys.Clock } fails { DaemonError } {
+    if !ctx_active(state, ctx) {
+        fail DaemonError.Canceled
+    }
+    if !has_process_session(state, session_id) {
+        fail does_not_exist(session_id)
+    }
+    fail failed("session ${gh_copilot_codespace.gotext.quote(session_id)} is non-interactive; use remote_bash mode=async for stdin or PTY support")
+}
+
+/// `forceStopNow`: skips the SIGTERM grace period of a (pending) stop.
+pub fn force_stop_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str) {
+    state.with_mutex { st =>
+        let _ = st.processes.modify(session_id) { session => session.force_stop = true }
+    }
+}
+
+/// `beginStop`: starts the stop job once per session; returns the session serial.
+priv fn begin_stop(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, session_id: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (serial, start) = state.with_mutex { st =>
+        let found = match st.processes.get_view(session_id) {
+            .Some(session) => Option.Some((session.serial, !session.stop_begun)),
+            .None => Option.None<(u64, bool)>,
+        }
+        let _ = st.processes.modify(session_id) { session => session.stop_begun = true }
+        match found {
+            .Some((serial, start)) => (Option.Some(serial), start),
+            .None => (Option.None<u64>, false),
+        }
+    }
+    if start {
+        if serial is .Some(s) {
+            let job = Job.ProcessStop { session_id: session_id.clone(), serial: s }
+            let spawned = (try spawn_job(ctl, job)).is_ok()
+            if !spawned {
+                run_process_stop(state, session_id, s)
+            }
+        }
+    }
+    serial
+}
+
+/// `daemonStopProcessSession`: begins the stop and waits for its result.
+pub fn stop_process_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>, ctx: Ctx, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    let .Some(serial) = begin_stop(state, ctl, session_id) else {
+        fail does_not_exist(session_id)
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        let (result, status) = state.with_mutex { st => (st.stop_results.get_cloned(serial), st.status(ctx, now)) }
+        if result is .Some(message) {
+            if message.is_empty() {
+                return
+            }
+            fail failed(message)
+        }
+        if status != .Active {
+            fail DaemonError.Canceled
+        }
+        nap(5 * ms_ns)
+    }
+}
+
+priv struct StopTarget {
+    pid: u32
+    cgroup: Option<str>
+}
+
+priv fn stop_target(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64) -> Option<StopTarget> {
+    state.with_mutex { st =>
+        match st.processes.get_view(session_id) {
+            .Some(session) => if session.serial == serial {
+                Option.Some(StopTarget { pid: session.pid, cgroup: session.cgroup.clone() })
+            } else {
+                Option.None<StopTarget>
+            },
+            .None => Option.None<StopTarget>,
+        }
+    }
+}
+
+/// Completion and force-stop flags of the session being stopped.
+priv fn stop_flags(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64) -> (bool, bool) {
+    state.with_mutex { st =>
+        match st.processes.get_view(session_id) {
+            .Some(session) => if session.serial == serial { (session.completed, session.force_stop) } else { (true, false) },
+            .None => (true, false),
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum StopWait {
+    Done,
+    Forced,
+    TimedOut,
+}
+
+priv fn wait_stop(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, timeout_ns: u64, honor_force: bool) -> StopWait needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let (done, forced) = stop_flags(state, session_id, serial)
+        if done {
+            return .Done
+        }
+        if honor_force && forced {
+            return .Forced
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .TimedOut
+        }
+        nap(5 * ms_ns)
+    }
+}
+
+priv fn set_stop_err(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, message: str) {
+    state.with_mutex { st =>
+        let _ = st.processes.modify(session_id) { session =>
+            if session.serial == serial {
+                session.stop_err = .Some(message.clone())
+            }
+        }
+    }
+}
+
+/// The `beginStop` goroutine: terminates the session, then forgets it and publishes the result.
+pub fn run_process_stop(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if stop_target(state, session_id, serial) is .Some(target) {
+        match target.cgroup {
+            .Some(cgroup) => stop_cgroup_session(state, session_id, serial, target.pid, cgroup),
+            .None => stop_group_session(state, session_id, serial, target.pid),
+        }
+    }
+    state.with_mutex { st =>
+        let message = match st.processes.get_view(session_id) {
+            .Some(session) => if session.serial == serial { session.stop_err.clone() ?? "" } else { "" },
+            .None => "",
+        }
+        let matches = match st.processes.get_view(session_id) {
+            .Some(session) => session.serial == serial,
+            .None => false,
+        }
+        if matches {
+            let _ = st.processes.remove(session_id)
+        }
+        st.release_session_id(session_id)
+        let _ = st.stop_results.replace(serial, message)
+    }
+}
+
+priv fn stop_group_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, pid: u32) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let (done, _) = stop_flags(state, session_id, serial)
+    if done {
+        signal_group_members(pid, sigkill)
+        return
+    }
+    signal_tree(pid, pid, sigterm)
+    if wait_stop(state, session_id, serial, 2 * second_ns, true) == .Done {
+        return
+    }
+    signal_tree(pid, pid, sigkill)
+    if wait_stop(state, session_id, serial, 3 * second_ns, false) == .TimedOut {
+        set_stop_err(state, session_id, serial, "timed out waiting for session ${gh_copilot_codespace.gotext.quote(session_id)} process tree to exit")
+    }
+}
+
+priv fn stop_cgroup_session(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, session_id: str, serial: u64, pid: u32, cgroup: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (done, _) = stop_flags(state, session_id, serial)
+    if !done {
+        signal_tree(pid, pid, sigterm)
+        let _ = wait_stop(state, session_id, serial, 2 * second_ns, true)
+    }
+    let killed = try {
+        cgroup_kill(cgroup)?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    if !killed.is_empty() {
+        set_stop_err(state, session_id, serial, "kill session ${gh_copilot_codespace.gotext.quote(session_id)} cgroup: $killed")
+        signal_tree(pid, pid, sigkill)
+    }
+    if wait_stop(state, session_id, serial, 3 * second_ns, false) == .TimedOut {
+        set_stop_err(state, session_id, serial, "timed out waiting for session ${gh_copilot_codespace.gotext.quote(session_id)} process tree to exit")
+    }
+    let _ = (try cgroup_remove(cgroup)).is_ok()
+}
+
+/// `daemonStopAllProcessSessions`: force-stops every session and waits until all are gone.
+pub fn stop_all_process_sessions(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctl: std.sync.Channel<Ctl>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ids = state.with_mutex { st => st.processes.keys() }
+    for session_id in ids {
+        force_stop_process_session(state, session_id)
+        let _ = begin_stop(state, ctl, session_id)
+    }
+    loop {
+        let remaining = state.with_mutex { st =>
+            let count: u64 = 0
+            for session_id in ids {
+                if st.processes.contains(session_id) {
+                    count += 1
+                }
+            }
+            count
+        }
+        if remaining == 0 {
+            return
+        }
+        nap(5 * ms_ns)
+    }
+}
+
+/// `daemonListProcessSessions`: `copilot-<id> <now> <now>` lines.
+pub fn list_process_sessions(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let ids = state.with_mutex { st => st.processes.keys() }
+    let lines = Vec.new<str>()
+    for session_id in ids {
+        lines.push("${gh_copilot_codespace.tmux.session_name(session_id)} $now $now")
+    }
+    std.text.join(lines, "\n")
+}

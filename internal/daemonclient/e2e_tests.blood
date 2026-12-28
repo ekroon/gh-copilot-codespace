@@ -1,0 +1,502 @@
+namespace gh_copilot_codespace.daemonclient
+
+// End-to-end tests: the client against the real in-process daemon (e2e_harness_tests.blood) with
+// real files and processes. Go: internal/daemonclient/e2e_test.go and recovery_e2e_test.go.
+
+priv fn e2e_view(path: str) -> str needs { gh_copilot_codespace.remote.Remote } {
+    try {
+        let r = gh_copilot_codespace.remote.Remote.view(gh_copilot_codespace.remote.ViewRequest { path: path.clone() })?
+        r.content.clone()
+    } catch {
+        e => "error: ${e.message()}",
+    }
+}
+
+priv fn e2e_bash(command: str, cwd: str) -> Bash needs { gh_copilot_codespace.remote.Remote } {
+    try {
+        Bash.Ok { out: gh_copilot_codespace.remote.Remote.run_bash(command, cwd)? }
+    } catch {
+        e => Bash.Err { error: e },
+    }
+}
+
+priv fn e2e_stdout(b: Bash) -> str {
+    match b {
+        Bash.Ok { out } => out.stdout.clone(),
+        Bash.Err { error } => "error: ${error.message()}",
+    }
+}
+
+priv fn e2e_failure(r: Option<gh_copilot_codespace.remote.RemoteError>) -> str {
+    match r {
+        .Some(e) => e.message(),
+        .None => "",
+    }
+}
+
+priv fn e2e_create(path: str, content: str) -> str needs { gh_copilot_codespace.remote.Remote } {
+    e2e_failure(try {
+        let _ = gh_copilot_codespace.remote.Remote.create_file(path, content, false)?
+        .None
+    } catch {
+        e => .Some(e),
+    })
+}
+
+priv fn e2e_edit(path: str, old: str, new: str) -> str needs { gh_copilot_codespace.remote.Remote } {
+    e2e_failure(try {
+        let _ = gh_copilot_codespace.remote.Remote.edit_file(path, old, new)?
+        .None
+    } catch {
+        e => .Some(e),
+    })
+}
+
+priv fn client_view(c: Client, path: str) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    try {
+        let r = c.view(gh_copilot_codespace.remote.ViewRequest { path: path.clone() })?
+        r.content.clone()
+    } catch {
+        e => "error: ${e.message()}",
+    }
+}
+
+priv fn e2e_views(c: Client, path: str, n: u64) -> Vec<str> needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log } {
+    if n == 0u64 {
+        return Vec.new<str>()
+    }
+    scope {
+        let t = fork { client_view(c, path) }
+        let rest = e2e_views(c, path, n - 1u64)
+        rest.push(t.join_ok())
+        rest
+    }
+}
+
+priv fn fixture_dir(dir: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(dir.join("fixture.txt")?, "alpha\nbeta\ngamma\n")?
+    dir.path()
+}
+
+test "e2e: view reads a real file through the daemon" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = fixture_dir(dir)?
+        let fixture = dir.join("fixture.txt")?
+        let missing = dir.join("missing.txt")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, root) { client =>
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    let want = "1. alpha\n2. beta\n3. gamma\n"
+                    std.test.assert_eq("absolute view", e2e_view(fixture), want)
+                    std.test.assert_eq("relative view", e2e_view("fixture.txt"), want)
+                    std.test.assert_msg(std.text.starts_with(e2e_view(missing), "error: "), "viewing a missing file must fail")
+                }
+            }, "")
+        }
+        std.test.assert_eq("spawns", hub_spawns(hub), 1u64)
+        std.test.assert_eq("transport closed", hub_closes(hub), 1u64)
+    }
+}
+
+test "e2e: run_bash reports stdout, stderr and exit codes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    match e2e_bash("echo out; echo err >&2", "") {
+                        Bash.Ok { out } => {
+                            std.test.assert_eq("stdout", out.stdout, "out\n")
+                            std.test.assert_eq("stderr", out.stderr, "err\n")
+                            std.test.assert_eq("exit", out.exit_code, 0)
+                        },
+                        Bash.Err { error } => std.test.fail_msg("bash failed: ${error.message()}"),
+                    }
+                    match e2e_bash("exit 42", "") {
+                        Bash.Ok { out } => std.test.assert_eq("non-zero exit", out.exit_code, 42),
+                        Bash.Err { error } => std.test.fail_msg("non-zero exit must be a result, got ${error.message()}"),
+                    }
+                    let pwd = std.text.trim(e2e_stdout(e2e_bash("pwd -P", "")))
+                    std.test.assert_msg(std.text.ends_with(pwd, std.text.strip_prefix(dir.path(), "/private") ?? dir.path()), "workdir pwd = $pwd")
+                }
+            }, "")
+        }
+    }
+}
+
+test "e2e: create, edit and view round-trip on disk" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    std.test.assert_eq("create", e2e_create("nested/dir/file.txt", "hello world\n"), "")
+                    std.test.assert_msg(e2e_create("nested/dir/file.txt", "again\n") != "", "create must refuse to overwrite")
+                    std.test.assert_eq("edit", e2e_edit("nested/dir/file.txt", "world", "daemon"), "")
+                    std.test.assert_msg(e2e_edit("nested/dir/file.txt", "absent", "x") != "", "editing a missing string must fail")
+                    std.test.assert_eq("view", e2e_view("nested/dir/file.txt"), "1. hello daemon\n")
+                }
+            }, "")
+        }
+        std.test.assert_eq("disk", read_text(dir.join("nested/dir/file.txt")?), "hello daemon\n")
+    }
+}
+
+test "e2e: concurrent calls share one daemon connection" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = fixture_dir(dir)?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, root) { client =>
+                let gen = client.generation()
+                let views = e2e_views(client, "fixture.txt", 20u64)
+                std.test.assert_eq("views", views.len(), 20u64)
+                for v in views {
+                    std.test.assert_eq("concurrent view", v, "1. alpha\n2. beta\n3. gamma\n")
+                }
+                let pings = fan_pings(client, 10u64)
+                for p in pings {
+                    std.test.assert_eq("concurrent ping", e2e_failure(p), "")
+                }
+                std.test.assert_eq("same generation", client.generation(), gen)
+            }, "")
+        }
+        std.test.assert_eq("one daemon", hub_spawns(hub), 1u64)
+    }
+}
+
+test "e2e: cancellation reaches the daemon and kills the command" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pidfile = dir.join("sleep.pid")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                let started = std.sys.Clock.now()
+                let cell = new_cell()
+                scope {
+                    let t = fork { put_cell(cell, bash_error(bash(client, "echo $$$$ > ${shell_quote_for_test(pidfile)}; exec sleep 30", ""))) }
+                    std.test.assert_msg(e2e_await(10000u64) { => parse_pid(read_text(pidfile)) > 0 }, "command never started")
+                    t.cancel()
+                }
+                let took = elapsed_ms(started)
+                assert_cancelled("cancelled bash", take_cell(cell))
+                std.test.assert_msg(took < 10000u64, "cancellation took ${took}ms, want prompt return")
+                let pid = parse_pid(read_text(pidfile))
+                std.test.assert_msg(e2e_await(5000u64) { => !e2e_process_alive(pid) }, "sleep $pid survived cancellation")
+                std.test.assert_eq("ping after cancel", ping_error(client, 0u64), "")
+            }, "")
+        }
+        std.test.assert_eq("no reconnect", hub_spawns(hub), 1u64)
+    }
+}
+
+test "e2e: independent clients talk to independent daemons" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let a = std.test.TempDir.new()?
+        defer a.close_quiet()
+        let b = std.test.TempDir.new()?
+        defer b.close_quiet()
+        std.sys.write_text(a.join("fixture.txt")?, "from a\n")?
+        std.sys.write_text(b.join("fixture.txt")?, "from b\n")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial a", with_daemon(hub, a.path()) { first =>
+                match move dial_more(b.path()) {
+                    Dialed.Ok { client } => {
+                        provide { gh_copilot_codespace.remote.Remote.Daemon(first) } {
+                            std.test.assert_eq("a view", e2e_view("fixture.txt"), "1. from a\n")
+                        }
+                        provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                            std.test.assert_eq("b view", e2e_view("fixture.txt"), "1. from b\n")
+                        }
+                        let pid_a = daemon_pid(first)
+                        let pid_b = daemon_pid(client)
+                        std.test.assert_msg(pid_a > 0 && pid_b > 0 && pid_a != pid_b, "daemon pids a=$pid_a b=$pid_b, want distinct")
+                        std.test.assert_msg(kill_and_wait(hub, client, 1u64, client.generation()), "second daemon never died")
+                        std.test.assert_eq("first unaffected", ping_error(first, 0u64), "")
+                        std.test.assert_eq("first pid", daemon_pid(first), pid_a)
+                        client.close()
+                        client.release()
+                    },
+                    Dialed.Err { message } => std.test.fail_msg("second dial: $message"),
+                }
+            }, "")
+        }
+        let spawned = hub_spawns(hub)
+        std.test.assert_msg(spawned >= 2u64, "spawns = $spawned")
+    }
+}
+
+test "e2e: daemon death mid-call is reported as connection lost and not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let marker = dir.join("marker")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                let old_gen = client.generation()
+                let old_pid = daemon_pid(client)
+                let result = scope {
+                    let killer = fork {
+                        let started = e2e_await(10000u64) { => read_text(marker) == "run\n" }
+                        if started {
+                            kill_host(hub, 0u64)
+                        }
+                        started
+                    }
+                    let r = bash(client, "printf 'run\\n' >> ${shell_quote_for_test(marker)}; exec sleep 30", "")
+                    std.test.assert_msg(killer.join_ok(), "command never ran")
+                    r
+                }
+                match lost_of(result) {
+                    .Some(lost) => {
+                        std.test.assert_msg(lost.outcome_unknown, "outcome must be unknown: ${lost.summary()}")
+                        std.test.assert_msg(lost.reconnected, "the next daemon must already be connected: ${lost.summary()}")
+                        std.test.assert_eq("old generation", lost.old_generation, old_gen)
+                        std.test.assert_msg(lost.new_generation != old_gen, "new generation ${lost.new_generation} must differ from $old_gen")
+                        std.test.assert_msg(std.text.contains(lost.cause, "daemon process exited: signal: killed"), "cause = ${lost.cause}")
+                        std.test.assert_msg(std.text.contains(lost.summary(), "outcome may be unknown"), "summary = ${lost.summary()}")
+                    },
+                    .None => std.test.fail_msg("in-flight death must be ConnectionLost, got '${bash_error(result)}'"),
+                }
+                std.test.assert_msg(await_host_finished(hub, 0u64), "killed daemon never finished")
+                let new_pid = daemon_pid(client)
+                std.test.assert_msg(new_pid > 0 && new_pid != old_pid, "pid after reconnect = $new_pid, old $old_pid")
+                std.test.assert_eq("bash after reconnect", e2e_stdout(bash(client, "echo ok", "")), "ok\n")
+                std.test.assert_eq("not replayed", read_text(marker), "run\n")
+            }, "")
+        }
+        std.test.assert_eq("spawns", hub_spawns(hub), 2u64)
+        std.test.assert_msg(hub_recovers(hub) >= 1u64, "reconnect must run transport recovery")
+    }
+}
+
+test "e2e: connection-loss guidance reaches the tool caller" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let marker = dir.join("marker")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                let result = scope {
+                    let killer = fork {
+                        if (e2e_await(10000u64) { => read_text(marker) != "<missing>" }) {
+                            kill_host(hub, 0u64)
+                        }
+                    }
+                    let r = provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                        e2e_bash("touch ${shell_quote_for_test(marker)}; exec sleep 30", "")
+                    }
+                    killer.join_ok()
+                    r
+                }
+                match result {
+                    Bash.Err { error } => {
+                        let text = gh_copilot_codespace.mcp.tool_error_message(error)
+                        std.test.assert_msg(std.text.contains(text, "Remote connection lost"), "guidance = $text")
+                        std.test.assert_msg(std.text.contains(text, "outcome of this call is unknown"), "guidance = $text")
+                    },
+                    Bash.Ok { .. } => std.test.fail_msg("bash survived its daemon"),
+                }
+            }, "")
+        }
+    }
+}
+
+test "e2e: daemon death between calls reconnects transparently" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                let old_pid = daemon_pid(client)
+                std.test.assert_msg(kill_and_wait(hub, client, 0u64, client.generation()), "daemon never died")
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    std.test.assert_eq("create after death", e2e_create("after.txt", "fresh\n"), "")
+                }
+                let new_pid = daemon_pid(client)
+                std.test.assert_msg(new_pid > 0 && new_pid != old_pid, "pid after reconnect = $new_pid, old $old_pid")
+            }, "")
+        }
+        std.test.assert_eq("disk", read_text(dir.join("after.txt")?), "fresh\n")
+        std.test.assert_eq("spawns", hub_spawns(hub), 2u64)
+    }
+}
+
+test "e2e: rooted reads and writes stay inside their root" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, "/") { client =>
+                let data = std.enc.base64_str(std.bytes.of_str("payload\n").view_of(), .Standard)
+                let sub = "${dir.path()}/sub"
+                let wrote: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                    let _ = client.write_file_rooted(gh_copilot_codespace.remote.RootedWriteRequest { path: "sub/blob.bin", root: dir.path(), data: data.clone(), overwrite: false })?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                std.test.assert_eq("write", e2e_failure(wrote), "")
+                let read = try {
+                    let bytes = client.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest { path: "sub/blob.bin", root: dir.path() })?
+                    std.bytes.to_str(bytes.view_of()) ?? "<invalid>"
+                } catch {
+                    e => "error: ${e.message()}",
+                }
+                std.test.assert_eq("read", read, "payload\n")
+                let escaped: Option<gh_copilot_codespace.remote.RemoteError> = try {
+                    let _ = client.write_file_rooted(gh_copilot_codespace.remote.RootedWriteRequest { path: "../escape.bin", root: sub, data: data, overwrite: false })?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                std.test.assert_msg(e2e_failure(escaped) != "", "writing outside the root must fail")
+            }, "")
+        }
+        std.test.assert_eq("disk", read_text(dir.join("sub/blob.bin")?), "payload\n")
+        std.test.assert_eq("no escape", read_text(dir.join("escape.bin")?), "<missing>")
+    }
+}
+
+test "e2e: grep, glob and apply_patch run on the daemon" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.write_text(dir.join("a.txt")?, "needle one\nhay\n")?
+        std.sys.write_text(dir.join("b.go")?, "package b\n")?
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    let grepped = try {
+                        let r = gh_copilot_codespace.remote.Remote.grep(gh_copilot_codespace.remote.GrepRequest { pattern: "needle", output_mode: "content" })?
+                        r.output.clone()
+                    } catch {
+                        e => "error: ${e.message()}",
+                    }
+                    std.test.assert_msg(std.text.contains(grepped, "needle one"), "grep = $grepped")
+                    let globbed = try {
+                        let r = gh_copilot_codespace.remote.Remote.glob(gh_copilot_codespace.remote.GlobRequest { pattern: "*.go" })?
+                        r.output.clone()
+                    } catch {
+                        e => "error: ${e.message()}",
+                    }
+                    std.test.assert_msg(std.text.contains(globbed, "b.go") && !std.text.contains(globbed, "a.txt"), "glob = $globbed")
+                    let patch = "*** Begin Patch\n*** Add File: new.txt\n+created\n*** Update File: a.txt\n@@\n-hay\n+straw\n*** End Patch\n"
+                    let patched = try {
+                        let _ = gh_copilot_codespace.remote.Remote.apply_patch(gh_copilot_codespace.remote.ApplyPatchRequest { patch: patch })?
+                        ""
+                    } catch {
+                        e => e.message(),
+                    }
+                    std.test.assert_eq("apply_patch", patched, "")
+                }
+            }, "")
+        }
+        std.test.assert_eq("added", read_text(dir.join("new.txt")?), "created\n")
+        std.test.assert_eq("updated", read_text(dir.join("a.txt")?), "needle one\nstraw\n")
+    }
+}
+
+test "e2e: terminal sessions start, read, wait and stop through the daemon" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let hub = new_hub(false)
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            if !tmux_available() {
+                return
+            }
+            let id = "e2e-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    let flow = try {
+                        gh_copilot_codespace.remote.Remote.start_session(id, "read line; echo got:$$line", dir.path(), .Terminal)?
+                        gh_copilot_codespace.remote.Remote.write_session(id, "hello\n")?
+                        let waited = gh_copilot_codespace.remote.Remote.wait_session(id, 10000)?
+                        let read = gh_copilot_codespace.remote.Remote.read_session(id)?
+                        gh_copilot_codespace.remote.Remote.stop_session(id)?
+                        "${waited.completed}|${std.text.contains(waited.output, "got:hello") || std.text.contains(read, "got:hello")}"
+                    } catch {
+                        e => "error: ${e.message()}",
+                    }
+                    std.test.assert_eq("terminal session", flow, "true|true")
+                }
+            }, "")
+        }
+    }
+}
+
+test "e2e: daemon-managed process sessions run and are lost with their daemon" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // Process sessions need cgroups on Linux (probe_cgroup_support); the in-process daemon has no
+        // cgroup root there, so only non-Linux hosts advertise them.
+        let hub = new_hub(!(std.os.target() is .Linux))
+        defer release_hub(hub)
+        provide { gh_copilot_codespace.daemontransport.Transport.InProcess(hub.share()) } {
+            std.test.assert_eq("dial", with_daemon(hub, dir.path()) { client =>
+                if !client.supports_process_sessions() {
+                    return
+                }
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    let flow = try {
+                        gh_copilot_codespace.remote.Remote.start_session("done", "echo finished", dir.path(), .Process)?
+                        let waited = gh_copilot_codespace.remote.Remote.wait_session("done", 10000)?
+                        let listed = gh_copilot_codespace.remote.Remote.list_sessions()?
+                        gh_copilot_codespace.remote.Remote.start_session("live", "exec sleep 30", dir.path(), .Process)?
+                        "${waited.completed}|${std.text.contains(waited.output, "finished")}|${std.text.contains(listed, "done")}"
+                    } catch {
+                        e => "error: ${e.message()}",
+                    }
+                    std.test.assert_eq("process session", flow, "true|true|true")
+                }
+                std.test.assert_msg(kill_and_wait(hub, client, 0u64, client.generation()), "daemon never died")
+                provide { gh_copilot_codespace.remote.Remote.Daemon(client) } {
+                    let after = try {
+                        let _ = gh_copilot_codespace.remote.Remote.read_session("live")?
+                        "still readable"
+                    } catch {
+                        e => e.message(),
+                    }
+                    std.test.assert_msg(after != "still readable", "session must be gone after daemon death")
+                    let listed = try {
+                        gh_copilot_codespace.remote.Remote.list_sessions()?
+                    } catch {
+                        e => "error: ${e.message()}",
+                    }
+                    std.test.assert_msg(!std.text.contains(listed, "live"), "sessions after death = $listed")
+                }
+            }, "")
+        }
+    }
+}

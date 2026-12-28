@@ -1,0 +1,322 @@
+namespace gh_copilot_codespace.fsops
+
+// Ports cmd/gh-copilot-codespace/daemon_filesystem_test.go (TestDaemonView*).
+
+priv const pixel_png_b64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+4xoAAAAASUVORK5CYII="
+
+priv fn view_req(path: str) -> gh_copilot_codespace.remote.ViewRequest {
+    gh_copilot_codespace.remote.ViewRequest { path: path.clone() }
+}
+
+priv fn view_plain(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    view_with(req, mut background_cx(), no_hook)?
+}
+
+priv fn pixel_png() -> Vec<u8> {
+    match decode_base64(pixel_png_b64) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
+priv fn assert_view_limits(got: gh_copilot_codespace.remote.ViewResult) {
+    assert got.limit == .Some(gh_copilot_codespace.remote.max_directory_entries.to_i64())
+    assert got.byte_limit == .Some(gh_copilot_codespace.remote.max_view_bytes.to_i64())
+    let json = std.json.encode(got)
+    assert std.text.contains(json, "\"limit\":1000")
+    assert std.text.contains(json, "\"byte_limit\":20480")
+}
+
+test "view lists a directory two levels deep without hidden entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            put(std.path.join(dir, "root.txt"), "root\n")?
+            let _ = put_in(dir, "sub/child.txt", "child\n")?
+            let _ = put_in(dir, "sub/deeper/too-deep.txt", "skip me\n")?
+            put(std.path.join(dir, ".hidden"), "hidden\n")?
+
+            let got = view_plain(view_req(dir))?
+            let want: Vec<str> = ["root.txt", "sub/", "sub/child.txt", "sub/deeper/"]
+            assert got.kind == gh_copilot_codespace.remote.view_kind_directory
+            assert got.entries == want
+            assert got.content == "root.txt\nsub/\nsub/child.txt\nsub/deeper/\n"
+            assert !got.truncated
+        }?
+    }
+}
+
+test "view directory listing has a global entry limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            for child in ["a", "b"] {
+                mkdir(std.path.join(dir, child))?
+                let i = 0u64
+                while i < gh_copilot_codespace.remote.max_directory_entries / 2u64 + 10u64 {
+                    put(std.path.join(std.path.join(dir, child), pad4(i)), "")?
+                    i += 1u64
+                }
+            }
+            let got = view_plain(view_req(dir))?
+            assert got.truncated
+            assert got.entries.len() <= gh_copilot_codespace.remote.max_directory_entries
+            assert_view_limits(got)
+        }?
+    }
+}
+
+test "view directory listing at exactly the entry limit is complete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let i = 0u64
+            while i < gh_copilot_codespace.remote.max_directory_entries {
+                put(std.path.join(dir, pad4(i)), "")?
+                i += 1u64
+            }
+            let got = view_plain(view_req(dir))?
+            assert !got.truncated
+            assert got.entries.len() == gh_copilot_codespace.remote.max_directory_entries
+            assert_view_limits(got)
+        }?
+    }
+}
+
+test "view directory listing has a byte limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let long = repeat("x", 180u64)
+            let i = 0u64
+            while i < 200u64 {
+                put(std.path.join(dir, "${pad4(i)}-$long"), "")?
+                i += 1u64
+            }
+            let got = view_plain(view_req(dir))?
+            assert got.truncated
+            assert got.content.len() <= gh_copilot_codespace.remote.max_view_bytes
+            assert got.content == join_lines(got.entries)
+            assert_view_limits(got)
+        }?
+    }
+}
+
+test "view truncates a large file unless a range or force is given" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "large.txt")
+            put(path, "${repeat("line xxxxxxxx\n", 4000u64)}THE LAST LINE\n")?
+
+            let truncated = view_plain(view_req(path))?
+            assert truncated.kind == gh_copilot_codespace.remote.view_kind_file
+            assert truncated.truncated
+            assert !std.text.contains(truncated.content, "THE LAST LINE")
+
+            let ranged = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: [4001i64, 4001i64] })?
+            assert !ranged.truncated
+            assert std.text.contains(ranged.content, "4001. THE LAST LINE")
+
+            let full = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), force_read_large_files: true })?
+            assert !full.truncated
+            assert std.text.contains(full.content, "4001. THE LAST LINE")
+        }?
+    }
+}
+
+test "view bounds a huge single line on a UTF-8 boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let lines: Vec<str> = [repeat("x", 25u64 * 1024u64), repeat("界", 10u64 * 1024u64)]
+            for line in lines {
+                let path = std.path.join(dir, "single-line")
+                put(path, line)?
+                let ranges: Vec<Vec<i64>> = [[], [1i64, 1i64]]
+                let contents = Vec<str>.new()
+                for view_range in ranges {
+                    let got = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: view_range.clone() })?
+                    assert got.truncated
+                    assert got.content.starts_with("1. ")
+                    assert got.content.len() > 4u64
+                    assert got.content.len() <= gh_copilot_codespace.remote.max_view_bytes
+                    assert std.bytes.is_valid_utf8(std.bytes.of_str(got.content))
+                    contents.push(got.content.clone())
+                }
+                assert contents[0] == contents[1]
+
+                for view_range in ranges {
+                    let got = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: view_range.clone(), force_read_large_files: true })?
+                    assert !got.truncated
+                    assert got.content == "1. $line\n"
+                }
+            }
+        }?
+    }
+}
+
+test "view returns image data and binary metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let png = pixel_png()
+            let image_path = std.path.join(dir, "pixel.png")
+            put_bytes(image_path, png)?
+            let image = view_plain(view_req(image_path))?
+            assert image.kind == gh_copilot_codespace.remote.view_kind_image
+            assert image.mime_type == "image/png"
+            assert std.text.contains(image.content, "Image file (image/png)")
+            assert image.base64_data == pixel_png_b64
+
+            let binary_path = std.path.join(dir, "blob.bin")
+            put_bytes(binary_path, [0x00u8, 0x01u8, 0x02u8, 0xffu8, 0x7fu8])?
+            let binary = view_plain(view_req(binary_path))?
+            assert binary.kind == gh_copilot_codespace.remote.view_kind_file
+            assert !binary.mime_type.is_empty()
+            assert binary.base64_data.is_empty()
+            assert binary.truncated
+            assert std.text.contains(binary.content, "Binary file")
+        }?
+    }
+}
+
+test "view classifies content before the filename extension" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let png_path = std.path.join(dir, "pixel.txt")
+            put_bytes(png_path, pixel_png())?
+            let png = view_plain(view_req(png_path))?
+            assert png.kind == gh_copilot_codespace.remote.view_kind_image
+            assert png.mime_type == "image/png"
+            assert std.text.contains(png.content, "Image file")
+
+            let nul_path = std.path.join(dir, "nul.txt")
+            put_bytes(nul_path, ['t', 'e', 'x', 't', 0u8, 'd', 'a', 't', 'a'])?
+            let nul = view_plain(view_req(nul_path))?
+            assert nul.kind == gh_copilot_codespace.remote.view_kind_file
+            assert std.text.contains(nul.content, "Binary file")
+
+            let invalid_path = std.path.join(dir, "invalid.txt")
+            put_bytes(invalid_path, ['t', 'e', 'x', 't', 0xffu8])?
+            let invalid = view_plain(view_req(invalid_path))?
+            assert invalid.kind == gh_copilot_codespace.remote.view_kind_file
+            assert std.text.contains(invalid.content, "Binary file")
+        }?
+    }
+}
+
+test "view classifies binary content past the sniffing window" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "late.txt")
+            let data = std.bytes.of_str(repeat("a", 600u64))
+            data.push(0u8)
+            put_bytes(path, data)?
+            let got = view_plain(view_req(path))?
+            assert got.kind == gh_copilot_codespace.remote.view_kind_file
+            assert !got.mime_type.is_empty()
+            assert got.truncated
+            assert got.base64_data.is_empty()
+            assert std.text.contains(got.content, "Binary file")
+        }?
+    }
+}
+
+test "view rejects FIFOs, devices and sockets before reading" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let fifo = std.path.join(dir, "pipe")
+            let _ = sh("mkfifo '$fifo'")?
+            // Temp paths can exceed the socket address limit, so bind relative to the working
+            // directory with a name made unique by the temp directory, as the Go test does.
+            let socket = ".fsops-view-${base(dir)}.sock"
+            let listener = std.os.unix_listen(socket, 1i32)?
+            defer std.os.close_quiet(move listener)
+            defer std.os.unlink_quiet(socket)
+            let paths: Vec<str> = [fifo, "/dev/null", socket.clone()]
+            for path in paths {
+                let e = fs_err(try { let _ = view_plain(view_req(path))?; .Ok(()) } catch { e => .Err(e) })
+                assert e.kind == .Failed
+                assert e.message == "view path: $path is not a regular file"
+            }
+        }?
+    }
+}
+
+test "view stops reading after the requested range or the result cap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let huge = repeat("x", 8u64 << 20u64)
+            let cases: Vec<(str, Vec<i64>)> = [("first\n$huge", [1i64, 1i64]), (huge, [])]
+            for (content, view_range) in cases {
+                let path = std.path.join(dir, "huge.txt")
+                put(path, content)?
+                let bytes_read = 0u64
+                let got = view_with(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: view_range.clone() }, mut background_cx()) { ev =>
+                    if ev is .ViewRead { n } {
+                        bytes_read += n
+                    }
+                    .Continue
+                }?
+                assert bytes_read < 128u64 * 1024u64
+                if view_range.is_empty() {
+                    assert got.truncated
+                }
+            }
+        }?
+    }
+}
+
+test "view honors cancellation during a read" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "large.txt")
+            put(path, repeat("x", 1u64 << 20u64))?
+            let e = fs_err(try {
+                let _ = view_with(view_req(path), mut new_cx()) { _ => .Cancel }?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e == canceled()
+        }?
+    }
+}
+
+test "view of a large image requires force for its data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "large.png")
+            put(path, repeat("x", 25u64 * 1024u64))?
+            let truncated = view_plain(view_req(path))?
+            assert truncated.kind == gh_copilot_codespace.remote.view_kind_image
+            assert truncated.truncated
+            assert truncated.base64_data.is_empty()
+
+            let full = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), force_read_large_files: true })?
+            assert full.kind == gh_copilot_codespace.remote.view_kind_image
+            assert !full.truncated
+            assert !full.base64_data.is_empty()
+        }?
+    }
+}
+
+test "view numbers lines and honors ranges including an open end" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "lines.txt")
+            put(path, "one\ntwo\nthree\nfour\n")?
+            assert view_plain(view_req(path))?.content == "1. one\n2. two\n3. three\n4. four\n"
+            let middle = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: [2i64, 3i64] })?
+            assert middle.content == "2. two\n3. three\n"
+            let open_end = view_plain(gh_copilot_codespace.remote.ViewRequest { path: path.clone(), view_range: [3i64, -1i64] })?
+            assert open_end.content == "3. three\n4. four\n"
+        }?
+    }
+}
+
+test "view reports a missing path and an empty request" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let missing = std.path.join(dir, "missing.txt")
+            let e = fs_err(try { let _ = view_plain(view_req(missing))?; .Ok(()) } catch { e => .Err(e) })
+            assert e.message == "view path: lstat $missing: no such file or directory"
+            let empty = fs_err(try { let _ = view_plain(view_req(""))?; .Ok(()) } catch { e => .Err(e) })
+            assert empty.message == "view path: path is required"
+        }?
+    }
+}

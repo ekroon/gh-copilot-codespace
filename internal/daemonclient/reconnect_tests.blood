@@ -1,0 +1,707 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Reconnect semantics against scripted daemons. Go: reconnect_test.go.
+
+test "passive run_bash uses the workdir and keeps the generation" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let original = client.generation()
+            client.set_workdir("/workspaces/project")
+            for cwd in ["", "/workspaces/explicit", ""] {
+                let want = if cwd.is_empty() { "/workspaces/project" } else { cwd.clone() }
+                match passive(client, "printf diagnostic >&2; exit 7", cwd, 0u64) {
+                    Bash.Ok { out } => {
+                        std.test.assert_eq("passive cwd", out.stdout, want)
+                        std.test.assert_eq("passive command", out.stderr, "printf diagnostic >&2; exit 7")
+                        std.test.assert_eq("passive exit", out.exit_code, 0)
+                    },
+                    Bash.Err { error } => std.test.fail_msg("passive call: ${error.message()}"),
+                }
+                std.test.assert_eq("generation kept", client.generation(), original)
+            }
+        }, "")
+    }
+    release_script(h)
+}
+
+/// Go: TestExecutorRunBashIfConnectedUnavailableDoesNotRecover, one state.
+priv fn passive_unavailable(h: view std.sync.Shared<std.sync.Mutex<Script>>, c: Client, state: str) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log, std.test.Asserts } {
+    let original = c.generation()
+    if state == "dead" {
+        kill_daemon(h, 0u64)
+        std.test.assert_msg(wait_dead(c, original), "generation never died")
+    } else if state == "closed" {
+        c.close()
+    } else {
+        c.state.with_mutex { mut s => {
+            s.current = 0u64
+            s.reconnecting = state == "reconnecting"
+        } }
+    }
+    for i in 0u64..3u64 {
+        let start = std.sys.Clock.now()
+        let result = passive(c, "true", "/workspaces/project", 1000000000u64)
+        let took = elapsed_ms(start)
+        match result {
+            Bash.Err { error: gh_copilot_codespace.remote.RemoteError.Unavailable { message } } => {
+                if state == "closed" {
+                    std.test.assert_eq("closed passive error", message, err_closed)
+                }
+            },
+            _ => std.test.fail_msg("$state passive call $i = ${bash_error(result)}, want an immediate unavailable error"),
+        }
+        std.test.assert_msg(took < 500u64, "$state passive call $i took ${took}ms")
+        assert_passive_counts(h)
+    }
+    std.test.assert_eq("$state requests to daemon 0", unread_frames(h, 0u64), 0u64)
+    std.test.assert_eq("$state requests to daemon 1", unread_frames(h, 1u64), 0u64)
+    if state == "missing" || state == "reconnecting" {
+        c.state.with_mutex { mut s => {
+            s.current = original
+            s.reconnecting = false
+        } }
+    }
+    if state == "dead" {
+        std.test.assert_eq("ordinary run_bash after passive failures", bash_error(bash(c, "true", "/workspaces/project")), "")
+        let n = counts(h)
+        std.test.assert_eq("spawns", n.spawns, 2u64)
+        std.test.assert_eq("recovers", n.recovers, 1u64)
+        std.test.assert_eq("deploys", n.deploys, 1u64)
+        std.test.assert_eq("replacement request", next_verb(h, 1u64), gh_copilot_codespace.daemonproto.verb_run_bash)
+    }
+}
+
+@timeout(ms: 30000)
+test "passive run_bash never recovers an unavailable connection" {
+    for state in ["dead", "closed", "missing", "reconnecting"] {
+        let h = generations(2u64)
+        provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+            std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client => passive_unavailable(h, client, state) }, "")
+        }
+        release_script(h)
+    }
+}
+
+@timeout(ms: 20000)
+test "passive run_bash loss after dispatch neither recovers nor replays" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            set_silent(h, 0u64, true)
+            let original = client.generation()
+            scope {
+                let t = fork { passive(client, "printf once", "/workspaces/project", 0u64) }
+                std.test.assert_eq("dispatched request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_run_bash)
+                kill_daemon(h, 0u64)
+                let start = std.sys.Clock.now()
+                let result = t.join_ok()
+                std.test.assert_msg(elapsed_ms(start) < 1000u64, "passive call did not return promptly after connection loss")
+                match lost_of(result) {
+                    .Some(lost) => {
+                        std.test.assert_msg(!lost.reconnected, "passive loss reconnected")
+                        std.test.assert_msg(lost.outcome_unknown, "passive loss after dispatch must leave the outcome unknown")
+                    },
+                    .None => std.test.fail_msg("passive call after loss = ${bash_error(result)}, want connection lost"),
+                }
+            }
+            assert_passive_counts(h)
+            std.test.assert_eq("generation", client.generation(), original)
+            std.test.assert_eq("replayed to daemon 0", unread_frames(h, 0u64), 0u64)
+            std.test.assert_eq("replayed to daemon 1", unread_frames(h, 1u64), 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+test "pre-cancelled passive run_bash dispatches nothing" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            for closed in [false, true] {
+                if closed {
+                    client.close()
+                }
+                let message = scope {
+                    std.tasks.scope_token().cancel()
+                    bash_error(passive(client, "true", "", 0u64))
+                }
+                std.test.assert_msg(std.text.contains(message, "context canceled"), "pre-cancelled passive call (closed=$closed) = $message")
+            }
+            std.test.assert_eq("dispatched frames", frame_total(h, 0u64), 0u64)
+            assert_passive_counts(h)
+        }, "")
+    }
+    release_script(h)
+}
+
+/// Go: TestExecutorRunBashIfConnectedCancellationDoesNotProbeOrRecover, one variant.
+priv fn passive_cancellation(h: view std.sync.Shared<std.sync.Mutex<Script>>, c: Client, timeout: bool) needs { gh_copilot_codespace.daemontransport.Transport, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.Log, std.test.Asserts } {
+    tune(c, 0, 1000000, 1000000)
+    set_silent(h, 0u64, true)
+    let gen = c.generation()
+    let cell = new_cell()
+    let start = std.sys.Clock.now()
+    let request_id = 0u64
+    scope {
+        let t = fork { put_cell(cell, bash_error(passive(c, "sleep 30", "/workspaces/project", if timeout { 100000000u64 } else { 0u64 }))) }
+        match next_frame(h, 0u64) {
+            .Some(request) => {
+                std.test.assert_eq("first frame type", request.frame_type, gh_copilot_codespace.daemonproto.type_request)
+                std.test.assert_eq("first frame verb", request.verb, gh_copilot_codespace.daemonproto.verb_run_bash)
+                request_id = request.id ?? 0u64
+            },
+            .None => std.test.fail_msg("no run_bash request"),
+        }
+        if timeout {
+            let _ = await_cell(cell, 3000u64)
+        } else {
+            sleep_ms(30u64)
+        }
+        t.cancel()
+    }
+    match next_frame(h, 0u64) {
+        .Some(frame) => {
+            std.test.assert_eq("next frame type", frame.frame_type, gh_copilot_codespace.daemonproto.type_cancel)
+            std.test.assert_eq("cancel id", frame.id ?? 0u64, request_id)
+        },
+        .None => std.test.fail_msg("no cancel frame"),
+    }
+    let want = if timeout { "context deadline exceeded" } else { "context canceled" }
+    let got = take_cell(cell)
+    std.test.assert_msg(std.text.contains(got, want), "passive cancellation error = $got, want $want")
+    std.test.assert_msg(elapsed_ms(start) < 1000u64, "passive cancellation was not bounded")
+    assert_passive_counts(h)
+    std.test.assert_msg(!is_dead(c, gen), "passive cancellation killed the generation")
+    std.test.assert_eq("extra requests", unread_frames(h, 0u64), 0u64)
+    set_silent(h, 0u64, false)
+    std.test.assert_eq("ordinary run_bash after passive cancellation", bash_error(bash(c, "true", "")), "")
+    assert_passive_counts(h)
+}
+
+@timeout(ms: 30000)
+test "passive run_bash cancellation and timeout neither probe nor recover" {
+    for timeout in [false, true] {
+        let h = generations(1u64)
+        provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+            std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client => passive_cancellation(h, client, timeout) }, "")
+        }
+        release_script(h)
+    }
+}
+
+@timeout(ms: 20000)
+test "reconnects after stream death" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            std.test.assert_eq("first ping", ping_error(client, 0u64), "")
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            std.test.assert_eq("ping after stream death", ping_error(client, 0u64), "")
+            let n = counts(h)
+            std.test.assert_eq("spawn count", n.spawns, 2u64)
+            std.test.assert_eq("deploy count (reconnect reuses the deployed path)", n.deploys, 1u64)
+            let paths = h.with_mutex { s => s.paths.clone() }
+            for path in paths {
+                std.test.assert_eq("spawn path", path, "/remote/helper")
+            }
+            std.test.assert_eq("replacement request", next_verb(h, 1u64), gh_copilot_codespace.daemonproto.verb_ping)
+            std.test.assert_msg(client.generation() != original, "client kept the dead generation")
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "idle preflight recovers before sending the user request" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 0, 3600000000000, 20000000)
+            set_silent(h, 0u64, true)
+            std.test.assert_eq("run_bash", bash_error(bash(client, "printf ready", "/workspaces/project")), "")
+            std.test.assert_eq("stale daemon request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+            std.test.assert_eq("user operations on the stale daemon", unread_frames(h, 0u64), 0u64)
+            std.test.assert_eq("replacement request", next_verb(h, 1u64), gh_copilot_codespace.daemonproto.verb_run_bash)
+            let n = counts(h)
+            std.test.assert_eq("spawn count", n.spawns, 2u64)
+            std.test.assert_eq("recover count", n.recovers, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "concurrent idle preflights share one reconnect" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 0, 3600000000000, 20000000)
+            set_silent(h, 0u64, true)
+            let errors = fan_bash(client, 4u64)
+            for i in 0u64..4u64 {
+                std.test.assert_eq("stale daemon request $i", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+            }
+            for message in errors {
+                std.test.assert_eq("run_bash", message, "")
+            }
+            let n = counts(h)
+            std.test.assert_eq("spawn count (one shared reconnect)", n.spawns, 2u64)
+            std.test.assert_eq("recover count (one shared recovery)", n.recovers, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "silent in-flight call fails bounded without replay" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 3600000000000, 10000000, 20000000)
+            set_silent(h, 0u64, true)
+            let start = std.sys.Clock.now()
+            let result = bash(client, "touch /tmp/unknown", "/workspaces/project")
+            let took = elapsed_ms(start)
+            std.test.assert_msg(took < 1000u64, "run_bash took ${took}ms, want a bounded liveness failure")
+            match lost_of(result) {
+                .Some(lost) => std.test.assert_msg(lost.reconnected && lost.outcome_unknown, "connection lost = ${lost.summary()}, want reconnected with unknown outcome"),
+                .None => std.test.fail_msg("run_bash = ${bash_error(result)}, want connection lost"),
+            }
+            std.test.assert_eq("stale request 1", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_run_bash)
+            std.test.assert_eq("stale request 2", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+            sleep_ms(50u64)
+            std.test.assert_eq("replayed requests", unread_frames(h, 1u64), 0u64)
+            std.test.assert_eq("recover count", counts(h).recovers, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "healthy long-running call survives liveness probes" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 3600000000000, 10000000, 100000000)
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_run_bash)
+            scope {
+                let t = fork { bash_error(bash(client, "sleep 1", "/workspaces/project")) }
+                std.test.assert_eq("first request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_run_bash)
+                std.test.assert_eq("liveness request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                unblock_all(h, 0u64)
+                let start = std.sys.Clock.now()
+                std.test.assert_eq("run_bash", t.join_ok(), "")
+                std.test.assert_msg(elapsed_ms(start) < 1000u64, "run_bash did not complete")
+            }
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "cancel during a probe sends the original request's cancel" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 3600000000000, 10000000, 1000000000)
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_run_bash)
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_ping)
+            let cell = new_cell()
+            let request_id = 0u64
+            scope {
+                let t = fork { put_cell(cell, bash_error(bash(client, "sleep 30", "/workspaces/project"))) }
+                match next_frame(h, 0u64) {
+                    .Some(request) => {
+                        std.test.assert_eq("first request", request.verb, gh_copilot_codespace.daemonproto.verb_run_bash)
+                        request_id = request.id ?? 0u64
+                    },
+                    .None => std.test.fail_msg("no run_bash request"),
+                }
+                std.test.assert_eq("liveness request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                t.cancel()
+            }
+            match next_frame(h, 0u64) {
+                .Some(frame) => {
+                    std.test.assert_eq("cancel frame type", frame.frame_type, gh_copilot_codespace.daemonproto.type_cancel)
+                    std.test.assert_eq("cancel frame id", frame.id ?? 0u64, request_id)
+                },
+                .None => std.test.fail_msg("no cancel frame"),
+            }
+            assert_cancelled("run_bash", take_cell(cell))
+            unblock_all(h, 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "cancel after a complete write keeps the connection" {
+    let h = generations(1u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            block_verb(h, 0u64, gh_copilot_codespace.daemonproto.verb_run_bash)
+            let gen = client.generation()
+            let cell = new_cell()
+            let request_id = 0u64
+            scope {
+                let t = fork { put_cell(cell, bash_error(bash(client, "sleep 30", "/workspaces/project"))) }
+                match next_frame(h, 0u64) {
+                    .Some(request) => {
+                        std.test.assert_eq("request", request.verb, gh_copilot_codespace.daemonproto.verb_run_bash)
+                        request_id = request.id ?? 0u64
+                    },
+                    .None => std.test.fail_msg("no run_bash request"),
+                }
+                t.cancel()
+            }
+            assert_cancelled("run_bash", take_cell(cell))
+            std.test.assert_msg(!is_dead(client, gen), "a complete frame followed by cancellation killed the connection")
+            match next_frame(h, 0u64) {
+                .Some(frame) => {
+                    std.test.assert_eq("cancel type", frame.frame_type, gh_copilot_codespace.daemonproto.type_cancel)
+                    std.test.assert_eq("cancel id", frame.id ?? 0u64, request_id)
+                },
+                .None => std.test.fail_msg("no cancel frame"),
+            }
+            std.test.assert_eq("ping after cancellation", ping_error(client, 1000000000u64), "")
+            assert_passive_counts(h)
+            unblock_all(h, 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "slow large response counts byte progress as liveness" {
+    let h = generations(1u64)
+    let payload = std.text.repeat("x", 65536u64)
+    set_result(h, gh_copilot_codespace.daemonproto.verb_run_bash, std.json.encode(gh_copilot_codespace.daemonproto.RunBashResult { stdout: payload.clone(), stderr: "", exit_code: 0 }))
+    set_drip(h, 1024u64, 3000000u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            tune(client, 3600000000000, 10000000, 20000000)
+            match bash(client, "large-output", "/tmp") {
+                Bash.Ok { out } => {
+                    std.test.assert_eq("exit code", out.exit_code, 0)
+                    std.test.assert_eq("stdout bytes", out.stdout.len(), payload.len())
+                },
+                Bash.Err { error } => std.test.fail_msg("run_bash: ${error.message()}"),
+            }
+            std.test.assert_eq("spawn count", counts(h).spawns, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "interrupted call is not replayed" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            set_silent(h, 0u64, true)
+            let failure = scope {
+                let t = fork { ping_failure(client) }
+                std.test.assert_eq("first daemon request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                kill_daemon(h, 0u64)
+                t.join_ok()
+            }
+            match failure {
+                .Some(gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost }) => {
+                    std.test.assert_msg(lost.reconnected, "not reconnected: ${lost.summary()}")
+                    std.test.assert_msg(lost.outcome_unknown, "outcome must be unknown for an in-flight request")
+                    std.test.assert_msg(!lost.cause.is_empty(), "missing terminal stream cause")
+                    std.test.assert_msg(std.text.contains(lost.summary(), "not retried"), "error text lacks no-replay guidance: ${lost.summary()}")
+                },
+                .Some(other) => std.test.fail_msg("ping = ${other.message()}, want connection lost"),
+                .None => std.test.fail_msg("interrupted ping succeeded"),
+            }
+            std.test.assert_eq("spawn count", counts(h).spawns, 2u64)
+            sleep_ms(100u64)
+            std.test.assert_eq("replayed requests", unread_frames(h, 1u64), 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "concurrent callers share one reconnect" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            std.test.assert_eq("first ping", ping_error(client, 0u64), "")
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            for failure in fan_pings(client, 8u64) {
+                match failure {
+                    .Some(error) => std.test.fail_msg("concurrent ping: ${error.message()}"),
+                    .None => {},
+                }
+            }
+            std.test.assert_eq("spawn count (exactly one reconnect)", counts(h).spawns, 2u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "pending calls on a dead generation fail" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            set_silent(h, 0u64, true)
+            let failures = scope {
+                let t = fork { fan_pings(client, 3u64) }
+                for _ in 0u64..3u64 {
+                    let _ = next_frame(h, 0u64)
+                }
+                kill_daemon(h, 0u64)
+                t.join_ok()
+            }
+            std.test.assert_eq("pending calls", failures.len(), 3u64)
+            for failure in failures {
+                match failure {
+                    .Some(gh_copilot_codespace.remote.RemoteError.ConnectionLost { .. }) => {},
+                    .Some(other) => std.test.fail_msg("pending call = ${other.message()}, want connection lost"),
+                    .None => std.test.fail_msg("pending call succeeded after generation death"),
+                }
+            }
+            sleep_ms(100u64)
+            std.test.assert_eq("replayed requests", unread_frames(h, 1u64), 0u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "a stale generation call cannot kill the new generation" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let stale = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, stale), "generation never died")
+            std.test.assert_eq("ping after death", ping_error(client, 0u64), "")
+            let fresh = client.generation()
+            std.test.assert_msg(fresh != stale, "client did not publish a new generation")
+            let reply = scope {
+                std.tasks.scope_token().cancel()
+                call_on(client.state, stale, gh_copilot_codespace.daemonproto.verb_ping, "{}", CallOptions { monitor: false, send_cancel: true, recover: true, deadline_ns: 0u64 })
+            }
+            match reply {
+                Reply.Done { .. } => std.test.fail_msg("call on the stale generation succeeded"),
+                Reply.Failed { .. } => {},
+            }
+            std.test.assert_msg(!is_dead(client, fresh), "stale generation call killed the live generation")
+            std.test.assert_eq("ping on the live generation", ping_error(client, 0u64), "")
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "close prevents reconnect" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            client.close()
+            match ping_failure(client) {
+                .Some(gh_copilot_codespace.remote.RemoteError.Unavailable { message }) => std.test.assert_eq("ping after close", message, err_closed),
+                .Some(other) => std.test.fail_msg("ping after close = ${other.message()}, want ${err_closed}"),
+                .None => std.test.fail_msg("ping after close succeeded"),
+            }
+            std.test.assert_eq("spawn count (no reconnect after close)", counts(h).spawns, 1u64)
+            client.close()
+            std.test.assert_eq("transport close count", counts(h).closes, 1u64)
+        }, "")
+    }
+    std.test.assert_eq("transport close count after teardown", counts(h).closes, 1u64)
+    release_script(h)
+}
+
+@timeout(ms: 30000)
+test "close during reconnect disposes the unpublished stream" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            hold_spawns(h, true)
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            let ping_message = scope {
+                let pinging = fork { ping_error(client, 0u64) }
+                std.test.assert_msg(await_spawn_entered(h), "reconnect spawn never started")
+                let closing = fork { client.close() }
+                sleep_ms(50u64)
+                hold_spawns(h, false)
+                let start = std.sys.Clock.now()
+                closing.join_ok()
+                std.test.assert_msg(elapsed_ms(start) < 10000u64, "close did not return while a reconnect was in flight")
+                pinging.join_ok()
+            }
+            let deadline = std.sys.Clock.now() + 3000000000u64
+            while !daemon_gone(h, 1u64) && std.sys.Clock.now() < deadline {
+                sleep_ms(1u64)
+            }
+            std.test.assert_msg(daemon_gone(h, 1u64), "the unpublished reconnect stream was not disposed")
+            std.test.assert_msg(!ping_message.is_empty(), "ping during close succeeded")
+            std.test.assert_eq("transport close count", counts(h).closes, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "reconnect failure obeys the cooldown" {
+    let h = generations(1u64)
+    set_spawn_failure(h, "codespace is gone")
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            cooldown(client, 300000000)
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            let first = ping_error(client, 0u64)
+            std.test.assert_msg(std.text.contains(first, "codespace is gone"), "ping = $first, want the spawn failure cause")
+            std.test.assert_eq("spawn count", counts(h).spawns, 2u64)
+            for _ in 0u64..5u64 {
+                std.test.assert_msg(!ping_error(client, 0u64).is_empty(), "ping during cooldown succeeded")
+            }
+            std.test.assert_eq("spawn count during cooldown", counts(h).spawns, 2u64)
+            sleep_ms(350u64)
+            std.test.assert_msg(!ping_error(client, 0u64).is_empty(), "ping after cooldown succeeded")
+            std.test.assert_eq("spawn count after cooldown", counts(h).spawns, 3u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "transport recovery failure is bounded and cooled down" {
+    let h = generations(1u64)
+    set_recover_failure(h, "codespace wake failed")
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            cooldown(client, 300000000)
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            let start = std.sys.Clock.now()
+            let first = ping_error(client, 0u64)
+            std.test.assert_msg(std.text.contains(first, "codespace wake failed"), "ping = $first, want the recovery failure")
+            std.test.assert_msg(elapsed_ms(start) < 1000u64, "wake failure was not bounded")
+            std.test.assert_eq("recover count", counts(h).recovers, 1u64)
+            std.test.assert_eq("spawn count (no spawn after failed recovery)", counts(h).spawns, 1u64)
+            for _ in 0u64..3u64 {
+                std.test.assert_msg(!ping_error(client, 0u64).is_empty(), "ping during recovery cooldown succeeded")
+            }
+            std.test.assert_eq("recover count during cooldown", counts(h).recovers, 1u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+/// Kills the first daemon and returns the error of the ping that has to reconnect.
+priv fn ping_after_death(h: view std.sync.Shared<std.sync.Mutex<Script>>, c: Client) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log, std.test.Asserts } {
+    cooldown(c, 1000000000)
+    let original = c.generation()
+    kill_daemon(h, 0u64)
+    std.test.assert_msg(wait_dead(c, original), "generation never died")
+    ping_error(c, 0u64)
+}
+
+@timeout(ms: 20000)
+test "reconnect rejects a capability mismatch" {
+    let h = new_script([full_spec(), spec_without(gh_copilot_codespace.daemonproto.verb_read_file)])
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let message = ping_after_death(h, client)
+            std.test.assert_msg(std.text.contains(message, gh_copilot_codespace.daemonproto.verb_read_file), "ping = $message, want the missing read_file capability")
+            std.test.assert_eq("spawn count (one bounded attempt)", counts(h).spawns, 2u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "reconnect rejects a protocol mismatch" {
+    let h = new_script([full_spec(), FakeSpec { version: "1", verbs: gh_copilot_codespace.daemonproto.all_verbs() }])
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            let message = ping_after_death(h, client)
+            std.test.assert_msg(std.text.contains(message, "unsupported daemon protocol version \"1\""), "ping = $message, want a protocol rejection")
+            std.test.assert_eq("spawn count (one bounded attempt)", counts(h).spawns, 2u64)
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "reconnect refreshes capabilities and keeps the workdir" {
+    let h = new_script([spec_without(gh_copilot_codespace.daemonproto.verb_wait_session), full_spec()])
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            client.set_workdir("/workspaces/project")
+            std.test.assert_msg(!client.supports_wait_session(), "limited daemon supports wait_session")
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            std.test.assert_eq("run_bash after reconnect", bash_error(bash(client, "true", "")), "")
+            std.test.assert_eq("workdir", client.workdir(), "/workspaces/project")
+            match next_frame(h, 1u64) {
+                .Some(frame) => std.test.assert_msg(std.text.contains(frame.params, "/workspaces/project"), "run_bash params = ${frame.params}, want the workdir as cwd"),
+                .None => std.test.fail_msg("no run_bash request on the new daemon"),
+            }
+            std.test.assert_msg(client.supports_wait_session(), "full daemon does not support wait_session after reconnect")
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "request ids stay monotonic across generations" {
+    let h = generations(2u64)
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            std.test.assert_eq("first ping", ping_error(client, 0u64), "")
+            let first_id = match next_frame(h, 0u64) { .Some(frame) => frame.id ?? 0u64, .None => 0u64 }
+            let original = client.generation()
+            kill_daemon(h, 0u64)
+            std.test.assert_msg(wait_dead(client, original), "generation never died")
+            std.test.assert_eq("second ping", ping_error(client, 0u64), "")
+            let second_id = match next_frame(h, 1u64) { .Some(frame) => frame.id ?? 0u64, .None => 0u64 }
+            std.test.assert_msg(first_id > 0u64 && second_id > first_id, "request ids $first_id then $second_id, want strictly increasing")
+        }, "")
+    }
+    release_script(h)
+}
+
+@timeout(ms: 20000)
+test "connection loss prefers the transport's terminal cause" {
+    let h = generations(2u64)
+    let terminal = gh_copilot_codespace.daemontransport.TerminalProcessError { transport: "ssh", wait_error: "exit status 255", exit_code: .Some(255), stderr: "Connection reset by peer" }
+    provide { std.tasks.PoolTasks, std.sys.Host, std.Log.Null, gh_copilot_codespace.daemontransport.Transport.Scripted(h.share()) } {
+        std.test.assert_eq("dial", with_client(h, scripted_timeouts()) { client =>
+            std.test.assert_msg(with_end(h, 0u64, .None, .Some(terminal.clone())), "daemon 0 is gone")
+            set_silent(h, 0u64, true)
+            let failure = scope {
+                let t = fork { ping_failure(client) }
+                std.test.assert_eq("request", next_verb(h, 0u64), gh_copilot_codespace.daemonproto.verb_ping)
+                kill_daemon(h, 0u64)
+                t.join_ok()
+            }
+            match failure {
+                .Some(gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost }) => std.test.assert_msg(std.text.contains(lost.cause, terminal.message()), "cause = ${lost.cause}, want the terminal error"),
+                .Some(other) => std.test.fail_msg("ping = ${other.message()}, want connection lost"),
+                .None => std.test.fail_msg("ping succeeded"),
+            }
+        }, "")
+    }
+    release_script(h)
+}

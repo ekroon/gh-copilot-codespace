@@ -1,0 +1,94 @@
+namespace gh_copilot_codespace.launcher
+
+// `run_launcher` end to end with scripted `gh`, SSH and `execve`: nothing is exec'd and no real
+// Codespace or Copilot is contacted.
+
+/// Runs the launcher under the scripted services and returns its exit code.
+priv fn run_scripted(args: Vec<str>, gh: view LauncherGh, client: view gh_copilot_codespace.ssh.Client, record: view BrowserRecord, calls: std.sync.Channel<str>) -> u8 needs { std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    provide {
+        gh_copilot_codespace.gh.Gh.Launcher(gh),
+        Gum.Fixed(GumOutcome.Missing),
+        Browser.Record(record),
+        ClientFactory.Scripted(client),
+        gh_copilot_codespace.daemon.ExecReplace.Recording(calls),
+    } {
+        run_launcher(args)
+    }
+}
+
+test "run_launcher reports argument errors and exits 1" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    let gh = LauncherGh.new([])
+    defer gh.release()
+    let record = BrowserRecord.new(false)
+    defer record.release()
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        provide { std.sys.Stdio.Capture } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("none", [])
+        defer client.release()
+        assert run_scripted(["--no-codespace", "-c", "x"], gh, client, record, calls) == 1
+        assert captured_stderr() == "Error: --no-codespace and --codespace are mutually exclusive\n"
+        assert gh.calls().is_empty()
+        }
+    }
+    assert calls.len() == 0
+}
+
+test "run_launcher fails when a requested codespace does not exist" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    let gh = LauncherGh.new([("codespace list", ok("[]"))])
+    defer gh.release()
+    let record = BrowserRecord.new(false)
+    defer record.release()
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        provide { std.sys.Stdio.Capture } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("none", [])
+        defer client.release()
+        assert run_scripted(["--remote-native", "-c", "missing"], gh, client, record, calls) == 1
+        let err = captured_stderr()
+        assert err.starts_with("Error: codespace \"missing\": ")
+        assert err.contains("not found")
+        }
+    }
+    assert calls.len() == 0
+}
+
+test "run_launcher without a codespace hands the extension launch to Copilot" {
+    let calls = std.sync.Channel.new<str>(8)
+    defer calls.release()
+    let gh = LauncherGh.new([])
+    defer gh.release()
+    let record = BrowserRecord.new(false)
+    defer record.release()
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let home = std.path.join(root.path(), "home")
+        let runtime = std.path.join(root.path(), "runtime")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(runtime)?
+        let bin = fake_bin(root.path(), ["copilot"])?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", runtime)
+            std.sys.Env.Test.set("PATH", bin)
+            let client = gh_copilot_codespace.ssh.Client.scripted("none", [])
+            defer client.release()
+            assert run_scripted(["--no-codespace", "--prompt", "hi", "--", "--model", "m"], gh, client, record, calls) == 1
+            assert captured_stderr() == "Error: stop exec\n"
+            let shown = captured_stdout()
+            assert shown.contains("  Local cwd:  ")
+            assert shown.contains("\nLaunching Copilot CLI with remote codespace tools...\n  Codespace: none connected yet\n  Tools:     generated Copilot extension\n")
+        }
+        assert calls.recv_timeout(1000000000).unwrap_or("") == std.path.join(bin, "copilot")
+        let argv = std.text.split(calls.recv_timeout(1000000000).unwrap_or(""), "\n")
+        assert argv == ["copilot", "--model", "m", "--interactive=hi"]
+        let env = calls.recv_timeout(1000000000).unwrap_or("")
+        assert env.contains("${gh_copilot_codespace.extension.EXTENSION_TOKEN_ENV}=")
+        assert env.contains("${gh_copilot_codespace.extension.EXTENSION_MANIFEST_ENV}=$runtime/")
+        assert std.sys.Fs.exists(std.path.join(home, ".copilot/extensions/${gh_copilot_codespace.extension.USER_EXTENSION_NAME}/extension.mjs"))?
+        assert gh.calls().is_empty()
+    }
+}

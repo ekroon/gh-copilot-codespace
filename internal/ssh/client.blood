@@ -1,0 +1,420 @@
+namespace gh_copilot_codespace.ssh
+
+/// The default working directory when neither `set_workdir` nor `CODESPACE_WORKDIR` names one.
+priv const default_workdir: str = "/workspaces"
+
+/// The back-off before the second attempt to start the SSH master.
+priv const multiplex_retry_pause_ms: u64 = 3000
+
+/// `ssh -O exit` must not hang on a dead master.
+priv const retire_timeout_ns: u64 = 5_000_000_000
+
+priv fn ssh_state(c: view Client) -> (str, str, str) {
+    c.state.with_mutex { s => (s.config_path.clone(), s.host.clone(), s.control_socket.clone()) }
+}
+
+priv fn set_ssh_state(c: view Client, config_path: str, host: str, control_socket: str) {
+    c.state.with_mutex { s =>
+        s.config_path = config_path.clone()
+        s.host = host.clone()
+        s.control_socket = control_socket.clone()
+    }
+}
+
+priv fn set_config_path(c: view Client, config_path: str) {
+    c.state.with_mutex { s => s.config_path = config_path.clone() }
+}
+
+/// Sets the default working directory used when a command or search names no `cwd`.
+pub fn Client.set_workdir(c: view Client, dir: str) {
+    c.state.with_mutex { s => s.workdir = dir.clone() }
+}
+
+/// The default working directory: the one set with `set_workdir`, else `CODESPACE_WORKDIR`, else
+/// `/workspaces`.
+pub fn Client.workdir(c: view Client) -> str needs { std.sys.Env } {
+    let dir: str = c.state.with_mutex { s => s.workdir.clone() }
+    if !dir.is_empty() {
+        return dir
+    }
+    std.sys.Env.var_non_empty("CODESPACE_WORKDIR") ?? default_workdir
+}
+
+priv fn resolve_workdir(c: view Client, cwd: str) -> str needs { std.sys.Env } {
+    if cwd.is_empty() { c.workdir() } else { cwd.clone() }
+}
+
+priv fn resolve_remote_path(c: view Client, remote_path: str) -> str needs { std.sys.Env } {
+    if remote_path.is_empty() || std.path.is_abs(remote_path) {
+        return remote_path.clone()
+    }
+    std.path.join(c.workdir(), remote_path)
+}
+
+priv fn resolve_rooted_remote_path(path: str, root: str) -> str {
+    if path.is_empty() || std.path.is_abs(path) || root.is_empty() {
+        return path.clone()
+    }
+    std.path.join(root, path)
+}
+
+/// Records `path` as the filesystem helper, only once its compatibility metadata has been verified
+/// by deployment or restore probing.
+pub fn Client.select_filesystem_helper(c: view Client, path: str, info: gh_copilot_codespace.helperinfo.Info) fails { SshError } {
+    if !std.path.is_abs(path) {
+        fail SshError { message: "filesystem helper path ${std.json.encode(path)} is not absolute" }
+    }
+    try {
+        gh_copilot_codespace.helperinfo.validate(info)?
+    } catch {
+        gh_copilot_codespace.helperinfo.HelperInfoError { message } => fail SshError { message: "select filesystem helper: $message" },
+    }
+    c.state.with_mutex { s => s.helper_path = path.clone() }
+}
+
+/// A short, stable control socket path: OpenSSH needs room for a temporary suffix under the
+/// 104-byte `sun_path` limit, so the codespace name is hashed rather than embedded.
+priv fn control_socket_path(config_dir: str, codespace_name: str) -> str needs { std.sys.Env } {
+    let sum = std.crypto.sha256("$config_dir\x00$codespace_name")
+    std.path.join(std.sys.temp_dir(), ".gcs-${std.enc.hex_str(sum[..10])}")
+}
+
+/// Generates an SSH config with ControlMaster and establishes a persistent connection, reusing a
+/// live master when one already exists. When the master cannot be started, later commands fall back
+/// to `gh codespace ssh`.
+pub fn Client.setup_multiplexing(c: view Client) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SshError } {
+    setup_multiplexing(c, false)?
+}
+
+priv fn setup_multiplexing(c: view Client, force_refresh: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SshError } {
+    let home = match std.sys.home_dir() {
+        .Some(h) => h,
+        .None => fail SshError { message: "getting home dir: $$HOME is not defined" },
+    }
+    let config_dir = std.path.join(home, ".copilot/codespace-workdirs")
+    try {
+        std.sys.Fs.make_dir_all(config_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail SshError { message: "creating config dir: ${gh_copilot_codespace.gotext.path_error(kind, path)}" },
+    }
+
+    let name = c.codespace_name()
+    let control_socket = control_socket_path(config_dir, name)
+    let config_path = std.path.join(config_dir, ".ssh-config-$name")
+
+    // Reuse a live master (e.g. one set up by the launcher): asking gh for a new config creates a
+    // new tunnel and may invalidate the existing master and its socket forwardings.
+    let host = ""
+    if !force_refresh {
+        let existing: Option<str> = try { .Some(std.sys.Fs.read_text(config_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if existing is .Some(data) {
+            for line in data.split("\n") {
+                let trimmed = line.trim()
+                if trimmed.starts_with("Host ") {
+                    host = trimmed[5..].clone()
+                }
+                if trimmed.starts_with("ControlPath ") {
+                    control_socket = trimmed[12..].clone()
+                }
+            }
+            if !host.is_empty() && local_succeeds(c, ["ssh", "-F", config_path.clone(), "-O", "check", host.clone()]) {
+                // `ssh -O check` only proves the master process is alive, not that its relay works.
+                if probe_tunnel(c, config_path, host) {
+                    set_ssh_state(c, config_path, host, control_socket)
+                    log(c, "codespace-mcp: reusing existing SSH multiplexing")
+                    return
+                }
+                log(c, "codespace-mcp: existing SSH master alive but tunnel broken, reconnecting")
+            }
+            retire_multiplexing(c, config_path, host, control_socket)?
+        }
+    }
+
+    control_socket = control_socket_path(config_dir, name)
+
+    // gh's config carries the ProxyCommand and identity file.
+    let generated = try {
+        launch(c, ["gh", "codespace", "ssh", "--config", "-c", name], .None, 0)?
+    } catch {
+        ExecError { message } => fail SshError { message: "getting SSH config: $message" },
+    }
+    if generated.exit_code != 0 {
+        fail SshError { message: "getting SSH config: ${gh_copilot_codespace.gotext.exit_status(generated.exit_code)}" }
+    }
+    let config = generated.stdout.clone()
+
+    host = ""
+    for line in config.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Host ") {
+            host = trimmed[5..].clone()
+            break
+        }
+    }
+    if host.is_empty() {
+        fail SshError { message: "could not parse Host from SSH config" }
+    }
+
+    if !config.contains("ControlPath") {
+        config = "$config\tControlPath $control_socket\n"
+    }
+    if !config.contains("ControlPersist") {
+        config = "$config\tControlPersist 600\n"
+    }
+    config = append_ssh_setting(config, "ServerAliveInterval", "5")
+    config = append_ssh_setting(config, "ServerAliveCountMax", "3")
+    config = append_ssh_setting(config, "ConnectTimeout", "10")
+
+    try {
+        std.sys.Fs.write(config_path, std.bytes.of_str(config))?
+    } catch {
+        std.sys.IoError { kind, path } => fail SshError { message: "writing SSH config: ${gh_copilot_codespace.gotext.path_error(kind, path)}" },
+    }
+
+    // Establish the master in the background, retrying once.
+    let master: Vec<str> = ["ssh", "-F", config_path.clone(), "-o", "ControlMaster=yes", "-o", "ControlPersist=600", "-fN", host.clone()]
+    for attempt in 0..2 {
+        let (failure, detail) = try {
+            let out = launch(c, master, .None, 0)?
+            if out.exit_code == 0 { ("", "") } else { (gh_copilot_codespace.gotext.exit_status(out.exit_code), out.stderr.trim()) }
+        } catch {
+            ExecError { message } => (message.clone(), ""),
+        }
+        if failure.is_empty() {
+            break
+        }
+        if attempt == 0 {
+            log(c, "codespace-mcp: SSH multiplexing attempt 1 failed ($detail), retrying...")
+            pause(c, multiplex_retry_pause_ms)
+            continue
+        }
+        log(c, "codespace-mcp: SSH multiplexing failed, using fallback: $failure ($detail)")
+        set_ssh_state(c, "", host, control_socket)
+        return
+    }
+
+    set_ssh_state(c, config_path, host, control_socket)
+    log(c, "codespace-mcp: SSH multiplexing established")
+}
+
+priv fn append_ssh_setting(config: str, name: str, value: str) -> str {
+    if config.contains(name) {
+        return config.clone()
+    }
+    "$config\t$name $value\n"
+}
+
+/// Stops the master (best effort) and removes its socket, then forgets all multiplexing state.
+priv fn retire_multiplexing(c: view Client, config_path: str, host: str, control_socket: str) needs { std.sys.Process, std.sys.Fs } fails { SshError } {
+    if !config_path.is_empty() && !host.is_empty() {
+        let _ = try { launch(c, ["ssh", "-F", config_path.clone(), "-O", "exit", host.clone()], .None, retire_timeout_ns)? } catch { ExecError { .. } => ExecOutput {} }
+    }
+    if !control_socket.is_empty() {
+        try {
+            std.sys.Fs.remove(control_socket)?
+        } catch {
+            std.sys.IoError { kind, path } => if !(kind is .NotFound) {
+                fail SshError { message: "removing stale SSH control socket: ${gh_copilot_codespace.gotext.path_error(kind, path)}" }
+            },
+        }
+    }
+    set_ssh_state(c, "", "", "")
+}
+
+/// The generated SSH config; empty when multiplexing is not active.
+pub fn Client.ssh_config_path(c: view Client) -> str {
+    let (config_path, _, _) = ssh_state(c)
+    config_path
+}
+
+/// Runs the already-wrapped `command` on the Codespace.
+priv fn run_remote(c: view Client, command: str, stdin: Option<str>, multiplexed: bool) -> ExecOutput needs { std.sys.Process } fails { SshError } {
+    let argv = remote_command_argv(c, command, multiplexed)
+    try {
+        launch(c, argv, stdin, 0)?
+    } catch {
+        ExecError { message } => fail SshError { message: "failed to execute command: $message" },
+    }
+}
+
+/// Removes the control socket and stops using the master; later commands go through
+/// `gh codespace ssh`.
+priv fn disable_multiplexing(c: view Client) needs { std.sys.Fs } {
+    let (_, _, control_socket) = ssh_state(c)
+    if !control_socket.is_empty() {
+        try {
+            std.sys.Fs.remove(control_socket)?
+        } catch {
+            std.sys.IoError { kind, path } => if !(kind is .NotFound) {
+                log(c, "codespace-mcp: failed to remove SSH control socket $control_socket: ${gh_copilot_codespace.gotext.path_error(kind, path)}")
+            },
+        }
+    }
+    set_config_path(c, "")
+}
+
+/// Whether a multiplexed exit 255 carries one of OpenSSH's transport-failure markers.
+priv fn is_retryable_transport_failure(multiplexed: bool, exit_code: i64, stderr: str) -> bool {
+    if !multiplexed || exit_code != 255 {
+        return false
+    }
+    let lower = stderr.trim().lower()
+    let markers = [
+        "broken pipe",
+        "connection closed",
+        "connection reset",
+        "control socket",
+        "kex_exchange_identification",
+        "mux_client_",
+        "ssh_exchange_identification",
+        "stdio forwarding failed",
+    ]
+    for marker in markers {
+        if lower.contains(marker) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the multiplexed tunnel still runs a trivial command.
+priv fn probe_multiplexing(c: view Client) -> bool needs { std.sys.Process } {
+    let (config_path, host, _) = ssh_state(c)
+    if config_path.is_empty() || host.is_empty() {
+        return false
+    }
+    probe_tunnel(c, config_path, host)
+}
+
+priv fn probe_tunnel(c: view Client, config_path: str, host: str) -> bool needs { std.sys.Process } {
+    try {
+        let out = launch(c, ["ssh", "-F", config_path.clone(), "-o", "ConnectTimeout=5", host.clone(), "echo ok"], .None, 0)?
+        out.exit_code == 0 && out.stdout.trim() == "ok"
+    } catch {
+        ExecError { .. } => false,
+    }
+}
+
+/// Whether a local command launches and exits 0.
+priv fn local_succeeds(c: view Client, argv: Vec<str>) -> bool needs { std.sys.Process } {
+    try { launch(c, argv, .None, 0)?.exit_code == 0 } catch { ExecError { .. } => false }
+}
+
+/// Whether a failed multiplexed command should be retried once without multiplexing: OpenSSH
+/// reported a transport failure, or it exited 255 silently and the tunnel no longer answers.
+priv fn needs_transport_retry(c: view Client, multiplexed: bool, out: ExecOutput) -> bool needs { std.sys.Process } {
+    if is_retryable_transport_failure(multiplexed, out.exit_code, out.stderr) {
+        return true
+    }
+    multiplexed && out.exit_code == 255 && out.stderr.trim().is_empty() && !probe_multiplexing(c)
+}
+
+priv fn wrap_with_bootstrap(command: str) -> str {
+    "${gh_copilot_codespace.codespaceenv.build_shell_bootstrap()} && $command"
+}
+
+/// Runs `command` on the Codespace after loading the Codespace's injected secrets. A nonzero exit
+/// is a result; only a launch failure is an error.
+pub fn Client.exec(c: view Client, command: str) -> ExecOutput needs { std.sys.Process } fails { SshError } {
+    run_remote(c, wrap_with_bootstrap(command), .None, !c.ssh_config_path().is_empty())?
+}
+
+/// Runs `command` with `input` on stdin. It never replays or falls back after an in-flight failure.
+pub fn Client.exec_with_input(c: view Client, command: str, input: str) -> ExecOutput needs { std.sys.Process } fails { SshError } {
+    run_remote(c, wrap_with_bootstrap(command), .Some(input.clone()), !c.ssh_config_path().is_empty())?
+}
+
+/// Runs a read-only `command`, retrying once without multiplexing after a transport failure: a
+/// read-only command is safe to repeat.
+priv fn exec_read_only(c: view Client, command: str, input: Option<str>) -> ExecOutput needs { std.sys.Process, std.sys.Fs } fails { SshError } {
+    let wrapped = wrap_with_bootstrap(command)
+    let multiplexed = !c.ssh_config_path().is_empty()
+    let out = run_remote(c, wrapped, input, multiplexed)?
+    if !needs_transport_retry(c, multiplexed, out) {
+        return out
+    }
+    log(c, "codespace-mcp: SSH transport failed for read-only command, retrying without multiplexing")
+    disable_multiplexing(c)
+    run_remote(c, wrapped, input, false)?
+}
+
+/// Runs `command` in `cwd` (the default working directory when empty).
+pub fn Client.run_bash(c: view Client, command: str, cwd: str) -> ExecOutput needs { std.sys.Process, std.sys.Env } fails { SshError } {
+    c.exec(wrap_command_in_workdir(command, resolve_workdir(c, cwd)))?
+}
+
+/// Compiles the local terminfo entry for `term` into the Codespace.
+pub fn Client.upload_terminfo(c: view Client, term: str) needs { std.sys.Process, std.sys.Fs } fails { SshError } {
+    let entry = try {
+        launch(c, ["infocmp", "-x", term.clone()], .None, 0)?
+    } catch {
+        ExecError { message } => fail SshError { message: "running infocmp for $term: $message" },
+    }
+    if entry.exit_code != 0 {
+        fail SshError { message: gh_copilot_codespace.gotext.command_failure("infocmp $term", entry.exit_code, entry.stderr) }
+    }
+
+    let wrapped = wrap_with_bootstrap("tic -x - >/dev/null 2>&1")
+    let multiplexed = !c.ssh_config_path().is_empty()
+    let out = try {
+        run_remote(c, wrapped, .Some(entry.stdout.clone()), multiplexed)?
+    } catch {
+        SshError { message } => fail SshError { message: "upload terminfo: $message" },
+    }
+    if needs_transport_retry(c, multiplexed, out) {
+        log(c, "codespace-mcp: SSH transport failed for terminfo upload, retrying without multiplexing")
+        disable_multiplexing(c)
+        out = try {
+            run_remote(c, wrapped, .Some(entry.stdout.clone()), false)?
+        } catch {
+            SshError { message } => fail SshError { message: "upload terminfo: $message" },
+        }
+    }
+    if out.exit_code != 0 {
+        fail SshError { message: gh_copilot_codespace.gotext.command_failure("upload terminfo", out.exit_code, out.stderr) }
+    }
+}
+
+/// Forwards the local Unix socket `local_path` to `remote_path` through the multiplexed master;
+/// the forwarding lives as long as the master. Fails when multiplexing is not active.
+pub fn Client.forward_socket(c: view Client, local_path: str, remote_path: str) needs { std.sys.Process, std.sys.Fs } fails { SshError } {
+    let (config_path, host, _) = ssh_state(c)
+    if config_path.is_empty() {
+        fail SshError { message: "SSH multiplexing not active, cannot forward socket" }
+    }
+    // `ssh -O forward` succeeds without recreating a deleted socket when the master already holds
+    // the same forwarding, so cancel it first.
+    c.cancel_forward(local_path, remote_path)
+    try {
+        std.sys.Fs.remove(local_path)?
+    } catch {
+        std.sys.IoError { kind, path } => if !(kind is .NotFound) {
+            fail SshError { message: "removing stale socket $local_path: ${gh_copilot_codespace.gotext.path_error(kind, path)}" }
+        },
+    }
+    // StreamLocalBindUnlink removes the socket atomically before binding.
+    let argv: Vec<str> = ["ssh", "-F", config_path.clone(), "-o", "StreamLocalBindUnlink=yes", "-O", "forward", "-L", "$local_path:$remote_path", host.clone()]
+    let out = try {
+        launch(c, argv, .None, 0)?
+    } catch {
+        ExecError { message } => fail SshError { message: "ssh forward: $message: " },
+    }
+    if out.exit_code != 0 {
+        fail SshError { message: "ssh forward: ${gh_copilot_codespace.gotext.exit_status(out.exit_code)}: ${"${out.stdout}${out.stderr}".trim()}" }
+    }
+}
+
+/// Cancels a socket forwarding (best effort; it may not exist).
+pub fn Client.cancel_forward(c: view Client, local_path: str, remote_path: str) needs { std.sys.Process } {
+    let (config_path, host, _) = ssh_state(c)
+    if config_path.is_empty() {
+        return
+    }
+    let _ = local_succeeds(c, ["ssh", "-F", config_path, "-O", "cancel", "-L", "$local_path:$remote_path", host])
+}
+
+
+priv fn wrap_command_in_workdir(command: str, cwd: str) -> str {
+    "cd ${std.os.shell_quote(cwd)} && $command"
+}
+

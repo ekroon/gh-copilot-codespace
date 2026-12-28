@@ -1,0 +1,150 @@
+namespace gh_copilot_codespace.daemon
+
+// Pure helpers and shared state: quoting, the opt-out switch, tmux
+// command builders and parsers, process-table parsing and cancellation contexts
+// (`daemon_test.go`, `daemon_wire_test.go`).
+
+priv fn test_state() -> DaemonState {
+    DaemonState.new(DaemonConfig { secrets_path: "", cgroup_root: "", pid: 1, started_at: "", env: ProcessEnv.empty() }, false)
+}
+
+test "quoting and error wrapping match Go" {
+    assert gh_copilot_codespace.gotext.quote("id") == "\"id\""
+    assert wrap_command_in_workdir("ls", "") == "ls"
+    assert wrap_command_in_workdir("ls", "/a b") == "cd '/a b' && ls"
+    assert wrap("read session", failed("boom")).message() == "read session: boom"
+    assert wrap("read session", DaemonError.Canceled) == DaemonError.Canceled
+    assert DaemonError.Canceled.message() == canceled_message
+    assert trim_right_set("out \n\n", "\n ") == "out"
+    assert trim_right_set("\n", "\n") == ""
+    assert parse_int("42") == .Some(42)
+    assert parse_int("-7") == .Some(-7)
+    assert parse_int("x1") == .None
+    assert parse_int("") == .None
+}
+
+test "daemon opt-out accepts 1, true and yes" {
+    for value in ["1", "true", "yes"] {
+        assert daemon_disabled_value(value)
+    }
+    for value in ["", "0", "false", "no", "TRUE"] {
+        assert !daemon_disabled_value(value)
+    }
+    let set = std.sys.EnvMap.from([("COPILOT_CODESPACE_NO_DAEMON", "yes")])?
+    provide { std.sys.Env.Fixed(set) } {
+        assert daemon_disabled()
+    }
+    provide { std.sys.Env.Empty } {
+        assert !daemon_disabled()
+    }
+}
+
+test "session supervisor signals completion" {
+    let got = supervisor_command(SupervisorChannels { session_name: "copilot-session-123", start_channel: "copilot-start-123", completion_channel: "copilot-exit-123" }, "printf first")
+    for want in ["bash -c ", "tmux wait-for", "copilot_exit_code=$$?", "tmux set-option", exit_status_option, "tmux wait-for -S", "exit $$copilot_exit_code"] {
+        assert std.text.contains(got, want)
+    }
+    assert !std.text.contains(got, "status=$$?")
+}
+
+test "tmux environment commands" {
+    assert update_environment_command(["GH_TOKEN", "GITHUB_TOKEN"]) == "tmux set-option -g update-environment 'GH_TOKEN GITHUB_TOKEN'"
+    assert merge_environment_keys("SSH_AUTH_SOCK DISPLAY GH_TOKEN", ["GITHUB_TOKEN", "GH_TOKEN"]) == ["DISPLAY", "GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK"]
+    assert merge_environment_keys("", ["B", "A"]) == ["A", "B"]
+}
+
+test "session exit markers" {
+    assert append_session_exit("", 0) == "[session exited]"
+    assert append_session_exit("out", 0) == "out\n[session exited]"
+    assert append_session_exit("out", 7) == "out\n[session exited]\n[exit code: 7]"
+}
+
+test "tmux channels are random copilot names" {
+    provide { std.sys.Host } {
+        let channel = new_tmux_channel("exit")?
+        assert std.text.starts_with(channel, "copilot-exit-")
+        assert channel.len() == "copilot-exit-".len() + 16
+        assert channel != new_tmux_channel("exit")?
+    }
+}
+
+test "process table parsing" {
+    let ppid = "  PID  PPID\n 10 1\n 11 10\n 12 11\n 13 10\n 20 1\n junk line here\n 0 10\n"
+    assert parse_pid_pairs(ppid) == [(10, 1), (11, 10), (12, 11), (13, 10), (20, 1), (0, 10)]
+    assert descendants_from(ppid, 10) == [11, 12, 13]
+    assert descendants_from(ppid, 99) == []
+    let pgid = "1 1\n10 10\n11 10\n12 12\n"
+    assert group_members_from(pgid, 10) == [10, 11]
+}
+
+test "session id reservation and waiter cancellation" {
+    let st = test_state()
+    st.reserve_session_id("cancel-waiter", "tmux")?
+    let key = st.new_internal()
+    st.tmux.insert("cancel-waiter", TmuxSession { done: false, waiter: .Some(key) })
+    assert st.status(Ctx.internal(key), 0) == .Active
+    st.remove_tmux_session("cancel-waiter")
+    assert st.status(Ctx.internal(key), 0) == .Canceled
+    assert !st.tmux.contains("cancel-waiter")
+    assert !st.session_ids.contains("cancel-waiter")
+    st.reserve_session_id("cancel-waiter", "process")?
+
+    let a = st.new_internal()
+    let b = st.new_internal()
+    st.tmux.insert("a", TmuxSession { done: false, waiter: .Some(a) })
+    st.tmux.insert("b", TmuxSession { done: true, waiter: .Some(b) })
+    st.remove_all_tmux_sessions()
+    assert st.status(Ctx.internal(a), 0) == .Canceled
+    assert st.status(Ctx.internal(b), 0) == .Canceled
+    assert st.tmux.keys().is_empty()
+}
+
+test "context status follows cancellation and deadlines" {
+    let st = test_state()
+    assert st.status(Ctx.background(), 5) == .Active
+    assert st.status(Ctx.request(9), 0) == .Canceled
+    st.inflight.insert(9, false)
+    assert st.status(Ctx.request(9), 0) == .Active
+    let _ = st.inflight.replace(9, true)
+    assert st.status(Ctx.request(9), 0) == .Canceled
+    assert st.status(Ctx.internal(77), 0) == .Canceled
+    let timed = Ctx { cancel: CancelRef.Never, deadline_ns: .Some(100) }
+    assert st.status(timed, 99) == .Active
+    assert st.status(timed, 100) == .DeadlineExceeded
+    provide { std.sys.Host } {
+        let outer = Ctx.background().with_timeout(second_ns)
+        let inner = outer.with_timeout(60 * second_ns)
+        assert inner.deadline_ns == outer.deadline_ns
+        assert outer.with_timeout(ms_ns).deadline_ns != outer.deadline_ns
+    }
+}
+
+test "tmux completion wait times out, completes and observes cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = std.sync.Shared.new_mutex(test_state())
+        defer state.release_mutex()
+        let key = state.with_mutex { st =>
+            let key = st.new_internal()
+            st.tmux.insert("pending", TmuxSession { done: false, waiter: .None })
+            st.tmux.insert("done", TmuxSession { done: true, waiter: .None })
+            key
+        }
+        let started = std.sys.Clock.now()
+        assert wait_for_tmux_completion(state, Ctx.background(), "pending", 10 * ms_ns) == .TimedOut
+        assert std.sys.Clock.now() - started >= 10 * ms_ns
+        assert wait_for_tmux_completion(state, Ctx.background(), "done", second_ns) == .Completed
+        assert wait_for_tmux_completion(state, Ctx.background(), "missing", second_ns) == .Completed
+        state.with_mutex { st => st.cancel_internal(key) }
+        assert wait_for_tmux_completion(state, Ctx.internal(key), "pending", second_ns) == .Canceled
+        scope {
+            let waiter = fork {
+                let s = state.share()
+                defer s.release_mutex()
+                wait_for_tmux_completion(s, Ctx.background(), "pending", 5 * second_ns)
+            }
+            nap(30 * ms_ns)
+            state.with_mutex { st => st.remove_tmux_session("pending") }
+            assert waiter.join_ok() == .Completed
+        }
+    }
+}

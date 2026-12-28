@@ -1,0 +1,234 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Typed daemon operations. Go: executor.go Ping, View, EditFile, CreateFile, ReadFileRooted,
+// WriteFileRooted, RunBash, GrepFiles, GlobFiles, ApplyPatch and the session verbs. The legacy
+// string wrappers (ViewFile, Grep, Glob, WriteFile) are not ported; callers use the typed requests.
+
+/// Issues `verb` and returns its raw result JSON.
+priv fn invoke(c: Client, verb: str, params: str) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    result_of(call(c.state, verb, params, 0u64))?
+}
+
+pub fn Client.view(c: Client, req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let normalized = req.normalize()
+    normalized.path = resolve_in(c.workdir(), normalized.path)
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_view_file, std.json.encode(normalized))?
+    try {
+        std.json.decode<gh_copilot_codespace.remote.ViewResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_view_file, bad),
+    }
+}
+
+pub fn Client.grep(c: Client, req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let normalized = req.normalize()
+    if normalized.cwd.is_empty() {
+        normalized.cwd = c.workdir()
+    }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_grep, std.json.encode(normalized))?
+    try {
+        std.json.decode<gh_copilot_codespace.remote.GrepResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_grep, bad),
+    }
+}
+
+pub fn Client.glob(c: Client, req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let normalized = req.normalize()
+    if normalized.cwd.is_empty() {
+        normalized.cwd = c.workdir()
+    }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_glob, std.json.encode(normalized))?
+    try {
+        std.json.decode<gh_copilot_codespace.remote.GlobResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_glob, bad),
+    }
+}
+
+pub fn Client.apply_patch(c: Client, req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = req.clone()
+    if request.cwd.is_empty() {
+        request.cwd = c.workdir()
+    }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_apply_patch, std.json.encode(request))?
+    try {
+        std.json.decode<gh_copilot_codespace.remote.ApplyPatchResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_apply_patch, bad),
+    }
+}
+
+/// Replaces the single occurrence of `old_str`; returns how many occurrences were replaced.
+pub fn Client.edit_file(c: Client, path: str, old_str: str, new_str: str) -> u64 needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.EditFileParams { path: resolve_in(c.workdir(), path), old_str: old_str.clone(), new_str: new_str.clone() }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_edit_file, std.json.encode(params))?
+    let result = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.EditFileResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_edit_file, bad),
+    }
+    if result.replaced < 0 { 0u64 } else { result.replaced.to_u64() }
+}
+
+/// Creates a file (refusing to overwrite unless `allow_overwrite`); returns the bytes written.
+pub fn Client.create_file(c: Client, path: str, content: str, allow_overwrite: bool) -> u64 needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.CreateFileParams {
+        path: resolve_in(c.workdir(), path),
+        content: content.clone(),
+        allow_overwrite: if allow_overwrite { .Some(true) } else { .None },
+    }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_create_file, std.json.encode(params))?
+    bytes_result(gh_copilot_codespace.daemonproto.verb_create_file, raw)?
+}
+
+/// Reads raw bytes, resolving a relative `path` against `root`.
+pub fn Client.read_file_rooted(c: Client, req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let request = gh_copilot_codespace.remote.RootedReadRequest { path: resolve_in(req.root, req.path), root: req.root.clone() }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_read_file, std.json.encode(request))?
+    let result = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.ReadFileResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_read_file, bad),
+    }
+    let data = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(result.data).view_of(), .Standard)?
+    } catch {
+        std.Malformed => fail gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "daemonclient: decode read_file result: illegal base64 data" },
+    }
+    std.bytes.Bytes.from_vec(move data)
+}
+
+/// Writes raw bytes (base64 in `req.data`) after refusing malformed or oversize payloads locally;
+/// returns the bytes written.
+pub fn Client.write_file_rooted(c: Client, req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let decoded = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(req.data).view_of(), .Standard)?
+    } catch {
+        std.Malformed => fail gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "daemonclient: encode write_file request: illegal base64 data" },
+    }
+    let size = decoded.len()
+    if size > gh_copilot_codespace.daemonproto.max_file_transfer_bytes {
+        fail gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "daemonproto: file transfer exceeds safe maximum: $size bytes exceeds ${gh_copilot_codespace.daemonproto.max_file_transfer_bytes}" }
+    }
+    let request = gh_copilot_codespace.remote.RootedWriteRequest {
+        path: resolve_in(req.root, req.path),
+        root: req.root.clone(),
+        data: req.data.clone(),
+        overwrite: req.overwrite,
+    }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_write_file, std.json.encode(request))?
+    bytes_result(gh_copilot_codespace.daemonproto.verb_write_file, raw)?
+}
+
+priv fn bytes_result(verb: str, raw: str) -> u64 fails { gh_copilot_codespace.remote.RemoteError } {
+    let result = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.BytesResult>(raw)?
+    } catch {
+        bad => fail decode_error(verb, bad),
+    }
+    if result.bytes < 0 { 0u64 } else { result.bytes.to_u64() }
+}
+
+/// Runs `command` (in the workdir when `cwd` is empty), reconnecting lazily but never replaying.
+pub fn Client.run_bash(c: Client, command: str, cwd: str) -> gh_copilot_codespace.remote.BashOutput needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let dir = if cwd.is_empty() { c.workdir() } else { cwd.clone() }
+    let params = std.json.encode(gh_copilot_codespace.daemonproto.RunBashParams { command: command.clone(), cwd: dir })
+    decode_bash(call(c.state, gh_copilot_codespace.daemonproto.verb_run_bash, params, 0u64))?
+}
+
+/// Starts a named terminal session or, with `Process`, a retained non-PTY process.
+pub fn Client.start_session(c: Client, session_id: str, command: str, cwd: str, kind: gh_copilot_codespace.remote.SessionKind) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let dir = if cwd.is_empty() { c.workdir() } else { cwd.clone() }
+    let verb = match kind {
+        gh_copilot_codespace.remote.SessionKind.Terminal => gh_copilot_codespace.daemonproto.verb_start_session,
+        gh_copilot_codespace.remote.SessionKind.Process => gh_copilot_codespace.daemonproto.verb_start_process_session,
+    }
+    let params = gh_copilot_codespace.daemonproto.StartSessionParams { session_id: session_id.clone(), command: command.clone(), cwd: dir }
+    let raw = invoke(c, verb, std.json.encode(params))?
+    session_ack(verb, raw)?
+}
+
+pub fn Client.write_session(c: Client, session_id: str, input: str) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.WriteSessionParams { session_id: session_id.clone(), input: input.clone() }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_write_session, std.json.encode(params))?
+    session_ack(gh_copilot_codespace.daemonproto.verb_write_session, raw)?
+}
+
+pub fn Client.read_session(c: Client, session_id: str) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.SessionIdParams { session_id: session_id.clone() }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_read_session, std.json.encode(params))?
+    output_result(gh_copilot_codespace.daemonproto.verb_read_session, raw)?
+}
+
+/// Waits up to `timeout_ms` for a session to produce output or finish.
+pub fn Client.wait_session(c: Client, session_id: str, timeout_ms: i64) -> gh_copilot_codespace.remote.SessionWait needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.WaitSessionParams { session_id: session_id.clone(), timeout_ms: timeout_ms }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_wait_session, std.json.encode(params))?
+    let result = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.WaitSessionResult>(raw)?
+    } catch {
+        bad => fail decode_error(gh_copilot_codespace.daemonproto.verb_wait_session, bad),
+    }
+    gh_copilot_codespace.remote.SessionWait { output: result.output.clone(), completed: result.completed }
+}
+
+pub fn Client.stop_session(c: Client, session_id: str) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let params = gh_copilot_codespace.daemonproto.SessionIdParams { session_id: session_id.clone() }
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_stop_session, std.json.encode(params))?
+    session_ack(gh_copilot_codespace.daemonproto.verb_stop_session, raw)?
+}
+
+pub fn Client.list_sessions(c: Client) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let raw = invoke(c, gh_copilot_codespace.daemonproto.verb_list_sessions, "{}")?
+    output_result(gh_copilot_codespace.daemonproto.verb_list_sessions, raw)?
+}
+
+/// Session verbs whose result carries nothing the caller needs still must decode as an object.
+priv fn session_ack(verb: str, raw: str) fails { gh_copilot_codespace.remote.RemoteError } {
+    try {
+        let _ = std.json.decode<gh_copilot_codespace.daemonproto.SessionIdResult>(raw)?
+    } catch {
+        bad => fail decode_error(verb, bad),
+    }
+}
+
+priv fn output_result(verb: str, raw: str) -> str fails { gh_copilot_codespace.remote.RemoteError } {
+    let result = try {
+        std.json.decode<gh_copilot_codespace.daemonproto.OutputResult>(raw)?
+    } catch {
+        bad => fail decode_error(verb, bad),
+    }
+    result.output.clone()
+}
+
+/// Whether the live daemon advertised retained process sessions.
+pub fn Client.supports_process_sessions(c: Client) -> bool {
+    c.state.with_mutex { s => gen_supports(s, gh_copilot_codespace.daemonproto.verb_start_process_session) }
+}
+
+/// Whether the live daemon advertised wait_session.
+pub fn Client.supports_wait_session(c: Client) -> bool {
+    c.state.with_mutex { s => gen_supports(s, gh_copilot_codespace.daemonproto.verb_wait_session) }
+}
+
+/// Serves `gh_copilot_codespace.remote.Remote` from one daemon client.
+pub layer gh_copilot_codespace.remote.Remote.Daemon(client: view Client): gh_copilot_codespace.remote.Remote needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult fails { gh_copilot_codespace.remote.RemoteError } { client.view(req)? }
+    fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult fails { gh_copilot_codespace.remote.RemoteError } { client.grep(req)? }
+    fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult fails { gh_copilot_codespace.remote.RemoteError } { client.glob(req)? }
+    fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult fails { gh_copilot_codespace.remote.RemoteError } { client.apply_patch(req)? }
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { gh_copilot_codespace.remote.RemoteError } { client.edit_file(path, old_str, new_str)? }
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { gh_copilot_codespace.remote.RemoteError } { client.create_file(path, content, allow_overwrite)? }
+    fn read_file_rooted(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes fails { gh_copilot_codespace.remote.RemoteError } { client.read_file_rooted(req)? }
+    fn write_file_rooted(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 fails { gh_copilot_codespace.remote.RemoteError } { client.write_file_rooted(req)? }
+    fn run_bash(command: str, cwd: str) -> gh_copilot_codespace.remote.BashOutput fails { gh_copilot_codespace.remote.RemoteError } { client.run_bash(command, cwd)? }
+    fn start_session(session_id: str, command: str, cwd: str, kind: gh_copilot_codespace.remote.SessionKind) fails { gh_copilot_codespace.remote.RemoteError } { client.start_session(session_id, command, cwd, kind)? }
+    fn write_session(session_id: str, input: str) fails { gh_copilot_codespace.remote.RemoteError } { client.write_session(session_id, input)? }
+    fn read_session(session_id: str) -> str fails { gh_copilot_codespace.remote.RemoteError } { client.read_session(session_id)? }
+    fn wait_session(session_id: str, timeout_ms: i64) -> gh_copilot_codespace.remote.SessionWait fails { gh_copilot_codespace.remote.RemoteError } { client.wait_session(session_id, timeout_ms)? }
+    fn stop_session(session_id: str) fails { gh_copilot_codespace.remote.RemoteError } { client.stop_session(session_id)? }
+    fn list_sessions() -> str fails { gh_copilot_codespace.remote.RemoteError } { client.list_sessions()? }
+    fn supports_process_sessions() -> bool { client.supports_process_sessions() }
+    fn supports_wait_session() -> bool { client.supports_wait_session() }
+}

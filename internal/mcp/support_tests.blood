@@ -1,0 +1,426 @@
+namespace gh_copilot_codespace.mcp
+
+// Shared test doubles for the mcp tests: registries over `remote.Fake` (Go `testReg` and
+// `testRegWithExecutor`), a scripted `Gh` (Go `mockGHRunner`), a `CodespaceConnector` that hands
+// out fakes, and a recording `TerminalLauncher`.
+
+priv fn test_info(alias: str, name: str, workdir: str) -> gh_copilot_codespace.registry.CodespaceInfo {
+    gh_copilot_codespace.registry.CodespaceInfo { alias: alias.clone(), name: name.clone(), workdir: workdir.clone() }
+}
+
+/// A registry holding one fake-backed Codespace.
+priv fn fake_registry(info: gh_copilot_codespace.registry.CodespaceInfo, fake: view gh_copilot_codespace.remote.Fake) -> gh_copilot_codespace.registry.Registry needs { std.sys.Process } fails {
+    gh_copilot_codespace.registry.RegistryError,
+} {
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    let failed: Option<gh_copilot_codespace.registry.RegistryError> = try {
+        reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(info, fake))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        reg.release()
+        fail e.clone()
+    }
+    reg
+}
+
+/// Go `testRegWithExecutor`: alias "test", name "test-cs", no workdir.
+priv fn test_registry(fake: view gh_copilot_codespace.remote.Fake) -> gh_copilot_codespace.registry.Registry needs { std.sys.Process } fails {
+    gh_copilot_codespace.registry.RegistryError,
+} {
+    fake_registry(test_info("test", "test-cs", ""), fake)?
+}
+
+priv fn args_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    json_object(pairs)
+}
+
+priv fn no_args() -> std.json.Value {
+    json_object([])
+}
+
+priv fn result_text(r: view ToolResult) -> str {
+    r.clone().text()
+}
+
+priv fn fake_failed(message: str) -> gh_copilot_codespace.remote.RemoteError {
+    gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: message.clone() }
+}
+
+priv fn calls_matching(fake: view gh_copilot_codespace.remote.Fake, kind: str) -> u64 {
+    count_calls(fake.calls(), kind)
+}
+
+/// Counts recorded calls whose snake_case operation name is `kind` ("run_bash", "start_session").
+priv fn count_calls(calls: Vec<gh_copilot_codespace.remote.FakeCall>, kind: str) -> u64 {
+    let n: u64 = 0
+    for c in calls {
+        if fake_call_kind(c) == kind {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn fake_call_kind(c: view gh_copilot_codespace.remote.FakeCall) -> str {
+    match c {
+        gh_copilot_codespace.remote.FakeCall.View { .. } => "view",
+        gh_copilot_codespace.remote.FakeCall.Grep { .. } => "grep",
+        gh_copilot_codespace.remote.FakeCall.Glob { .. } => "glob",
+        gh_copilot_codespace.remote.FakeCall.ApplyPatch { .. } => "apply_patch",
+        gh_copilot_codespace.remote.FakeCall.EditFile { .. } => "edit_file",
+        gh_copilot_codespace.remote.FakeCall.CreateFile { .. } => "create_file",
+        gh_copilot_codespace.remote.FakeCall.ReadFileRooted { .. } => "read_file_rooted",
+        gh_copilot_codespace.remote.FakeCall.WriteFileRooted { .. } => "write_file_rooted",
+        gh_copilot_codespace.remote.FakeCall.RunBash { .. } => "run_bash",
+        gh_copilot_codespace.remote.FakeCall.StartSession { .. } => "start_session",
+        gh_copilot_codespace.remote.FakeCall.WriteSession { .. } => "write_session",
+        gh_copilot_codespace.remote.FakeCall.ReadSession { .. } => "read_session",
+        gh_copilot_codespace.remote.FakeCall.WaitSession { .. } => "wait_session",
+        gh_copilot_codespace.remote.FakeCall.StopSession { .. } => "stop_session",
+        gh_copilot_codespace.remote.FakeCall.ListSessions => "list_sessions",
+    }
+}
+
+// --- scripted gh ---
+
+priv struct GhReply {
+    key: str,
+    result: Result<str, gh_copilot_codespace.gh.GhError>,
+}
+
+priv struct GhScriptState {
+    replies: Vec<GhReply> = []
+    calls: Vec<Vec<str>> = []
+}
+
+/// Go `mockGHRunner`: replies are keyed by the first two arguments ("codespace list", "api
+/// /repos/o/r/codespaces/machines"); unmatched calls return "".
+priv struct GhScript {
+    state: std.sync.Shared<std.sync.Mutex<GhScriptState>>,
+}
+
+priv fn GhScript.new(replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>) -> GhScript {
+    let rs: Vec<GhReply> = []
+    for (key, result) in replies {
+        rs.push(GhReply { key: key.clone(), result: result.clone() })
+    }
+    GhScript { state: std.sync.Shared.new_mutex<GhScriptState>(GhScriptState { replies: rs }) }
+}
+
+priv fn GhScript.release(move s: GhScript) {
+    let GhScript { state } = move s
+    state.release_mutex()
+}
+
+priv fn GhScript.calls(s: view GhScript) -> Vec<Vec<str>> {
+    s.state.with_mutex { st => st.calls.clone() }
+}
+
+priv fn gh_script_run(s: view GhScript, args: Vec<str>) -> str fails { gh_copilot_codespace.gh.GhError } {
+    let key = if args.len() >= 2 { "${args[0]} ${args[1]}" } else { std.text.join(args, " ") }
+    let reply: Option<Result<str, gh_copilot_codespace.gh.GhError>> = s.state.with_mutex { st =>
+        st.calls.push(args.clone())
+        let found: Option<Result<str, gh_copilot_codespace.gh.GhError>> = .None
+        for r in st.replies {
+            if r.key == key && found.is_none() {
+                found = .Some(r.result.clone())
+            }
+        }
+        found
+    }
+    match reply {
+        .None => "",
+        .Some(.Ok(out)) => out.clone(),
+        .Some(.Err(e)) => fail e.clone(),
+    }
+}
+
+priv layer gh_copilot_codespace.gh.Gh.Script(script: view GhScript): gh_copilot_codespace.gh.Gh {
+    fn run(args: Vec<str>) -> str fails { gh_copilot_codespace.gh.GhError } { gh_script_run(script, args)? }
+}
+
+priv fn gh_err(message: str) -> Result<str, gh_copilot_codespace.gh.GhError> {
+    .Err(gh_copilot_codespace.gh.GhError { message: message.clone() })
+}
+
+// --- connector handing out fakes ---
+
+priv struct ConnectorState {
+    requests: Vec<gh_copilot_codespace.transport.ConnectRequest> = []
+    error: Option<gh_copilot_codespace.remote.RemoteError> = .None
+}
+
+/// Connects every Codespace to a share of one `remote.Fake`, or fails with `error`.
+priv struct ConnectorScript {
+    fake: gh_copilot_codespace.remote.Fake,
+    state: std.sync.Shared<std.sync.Mutex<ConnectorState>>,
+}
+
+priv fn ConnectorScript.new(fake: view gh_copilot_codespace.remote.Fake, error: Option<gh_copilot_codespace.remote.RemoteError>) -> ConnectorScript {
+    ConnectorScript { fake: fake.share(), state: std.sync.Shared.new_mutex<ConnectorState>(ConnectorState { error: error.clone() }) }
+}
+
+priv fn ConnectorScript.release(move s: ConnectorScript) {
+    let ConnectorScript { fake, state } = move s
+    fake.release()
+    state.release_mutex()
+}
+
+priv fn ConnectorScript.requests(s: view ConnectorScript) -> Vec<gh_copilot_codespace.transport.ConnectRequest> {
+    s.state.with_mutex { st => st.requests.clone() }
+}
+
+priv fn connector_connect(
+    s: view ConnectorScript,
+    req: gh_copilot_codespace.transport.ConnectRequest,
+) -> gh_copilot_codespace.registry.Backend fails { gh_copilot_codespace.remote.RemoteError } {
+    let error = s.state.with_mutex { st =>
+        st.requests.push(req.clone())
+        st.error.clone()
+    }
+    if error is .Some(e) {
+        fail e.clone()
+    }
+    gh_copilot_codespace.registry.Backend.Fake { fake: s.fake.share() }
+}
+
+priv layer CodespaceConnector.Script(script: view ConnectorScript): CodespaceConnector {
+    fn connect(req: gh_copilot_codespace.transport.ConnectRequest) -> gh_copilot_codespace.registry.Backend fails {
+        gh_copilot_codespace.remote.RemoteError,
+    } {
+        connector_connect(script, req)?
+    }
+}
+
+// --- recording terminal launcher ---
+
+priv struct TerminalRecord {
+    opened: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+}
+
+priv fn TerminalRecord.new() -> TerminalRecord {
+    TerminalRecord { opened: std.sync.Shared.new_mutex<Vec<(str, str)>>([]) }
+}
+
+priv fn TerminalRecord.release(move r: TerminalRecord) {
+    let TerminalRecord { opened } = move r
+    opened.release_mutex()
+}
+
+priv fn TerminalRecord.opened(r: view TerminalRecord) -> Vec<(str, str)> {
+    r.opened.with_mutex { o => o.clone() }
+}
+
+priv fn terminal_record_open(r: view TerminalRecord, command: str, title: str) {
+    r.opened.with_mutex { o => o.push((command.clone(), title.clone())) }
+}
+
+priv layer TerminalLauncher.Record(record: view TerminalRecord): TerminalLauncher {
+    fn open(command: str, title: str) fails { TerminalError } { terminal_record_open(record, command, title) }
+}
+
+// --- lifecycle handlers ---
+
+@derive(Copy)
+priv enum LifecycleTool {
+    Create,
+    Connect,
+    Delete,
+    Options,
+    ListAvailable,
+}
+
+/// Runs one lifecycle handler with the scripted gh and connector of `s`.
+priv fn run_lifecycle(
+    s: view TestServices,
+    reg: view gh_copilot_codespace.registry.Registry,
+    policy: view std.sync.Shared<std.sync.Mutex<CodespaceAccessPolicy>>,
+    tool: LifecycleTool,
+    args: std.json.Value,
+) -> ToolResult needs { std.os.Libc, std.sys.Fs, std.Log } {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Env.Empty,
+        std.sys.Stdio.Null,
+        std.sys.Process.Test,
+        gh_copilot_codespace.gh.Gh.Script(s.gh),
+        CodespaceConnector.Script(s.connector),
+    } {
+        match tool {
+            .Create => create_codespace_handler(reg, policy, [], args),
+            .Connect => connect_codespace_handler(reg, policy, [], args),
+            .Delete => delete_codespace_handler(reg, policy, args),
+            .Options => get_codespace_options_handler(args),
+            .ListAvailable => list_available_codespaces_handler(policy.with_mutex { p => p.clone() }),
+        }
+    }
+}
+
+/// Runs `tool` against `reg` with gh `replies`, a selected/unrestricted policy and a connector
+/// handing out `connect_fake`; returns the result, the allowlist afterwards and the gh calls.
+priv fn lifecycle_call_with(
+    reg: view gh_copilot_codespace.registry.Registry,
+    replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>,
+    policy: CodespaceAccessPolicy,
+    connect_fake: view gh_copilot_codespace.remote.Fake,
+    connect_error: Option<gh_copilot_codespace.remote.RemoteError>,
+    tool: LifecycleTool,
+    args: std.json.Value,
+) -> (ToolResult, Vec<str>, Vec<Vec<str>>, Vec<gh_copilot_codespace.transport.ConnectRequest>) needs { std.os.Libc, std.sys.Fs, std.Log } {
+    let shared = std.sync.Shared.new_mutex<CodespaceAccessPolicy>(policy.clone())
+    let services = TestServices.new(replies, connect_fake, connect_error)
+    let result = run_lifecycle(services, reg, shared, tool, args)
+    let names = shared.with_mutex { p => p.allowed_codespace_names.clone() }
+    let calls = services.gh.calls()
+    let requests = services.connector.requests()
+    services.release()
+    shared.release_mutex()
+    (result, names, calls, requests)
+}
+
+priv fn lifecycle_call(
+    reg: view gh_copilot_codespace.registry.Registry,
+    replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>,
+    policy: CodespaceAccessPolicy,
+    connect_fake: view gh_copilot_codespace.remote.Fake,
+    tool: LifecycleTool,
+    args: std.json.Value,
+) -> (ToolResult, Vec<str>, Vec<Vec<str>>, Vec<gh_copilot_codespace.transport.ConnectRequest>) needs { std.os.Libc, std.sys.Fs, std.Log } {
+    lifecycle_call_with(reg, replies, policy, connect_fake, .None, tool, args)
+}
+
+// --- runtime services for tool calls ---
+
+/// The host services a `ToolRuntime` call needs, with scripted gh, a connector handing out
+/// `connect_fake`, and a recording terminal; real filesystem, virtual clock, empty environment.
+priv struct TestServices {
+    pub gh: GhScript,
+    pub connector: ConnectorScript,
+    pub terminal: TerminalRecord,
+}
+
+priv fn TestServices.new(
+    gh_replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>,
+    connect_fake: view gh_copilot_codespace.remote.Fake,
+    connect_error: Option<gh_copilot_codespace.remote.RemoteError>,
+) -> TestServices {
+    TestServices { gh: GhScript.new(gh_replies), connector: ConnectorScript.new(connect_fake, connect_error), terminal: TerminalRecord.new() }
+}
+
+priv fn TestServices.release(move s: TestServices) {
+    let TestServices { gh, connector, terminal } = move s
+    gh.release()
+    connector.release()
+    terminal.release()
+}
+
+priv fn TestServices.call_tool(s: view TestServices, rt: view ToolRuntime, name: str, args: view std.json.Value) -> Result<ToolResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    try {
+        .Ok(provide {
+            std.sys.Clock.Test,
+            std.sys.Env.Empty,
+            std.sys.Stdio.Null,
+            std.sys.Process.Test,
+            gh_copilot_codespace.gh.Gh.Script(s.gh),
+            CodespaceConnector.Script(s.connector),
+            TerminalLauncher.Record(s.terminal),
+        } {
+            rt.call_tool(name, args)?
+        })
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn TestServices.call(s: view TestServices, rt: view ToolRuntime, name: str, args: view std.json.Value) -> Result<RuntimeCallResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    match s.call_tool(rt, name, args) {
+        .Ok(r) => .Ok(call_result_from(r)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Calls `name` on `rt` with default test services (no gh replies, connector failing closed).
+priv fn call_runtime(rt: view ToolRuntime, name: str, args: view std.json.Value) -> Result<RuntimeCallResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    let spare = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    let services = TestServices.new([], spare, .Some(gh_copilot_codespace.remote.RemoteError.Unavailable { message: "no connector in this test" }))
+    let r = services.call(rt, name, args)
+    services.release()
+    spare.release()
+    r
+}
+
+priv fn TestServices.call_workspace(s: view TestServices, w: view WorkspaceRuntime, name: str, args: view std.json.Value) -> Result<RuntimeCallResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    try {
+        .Ok(provide {
+            std.sys.Clock.Test,
+            std.sys.Env.Empty,
+            std.sys.Stdio.Null,
+            std.sys.Process.Test,
+            gh_copilot_codespace.gh.Gh.Script(s.gh),
+            CodespaceConnector.Script(s.connector),
+            TerminalLauncher.Record(s.terminal),
+        } {
+            w.call(name, args)?
+        })
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Calls `name` on workspace runtime `w` with default test services.
+priv fn call_workspace(w: view WorkspaceRuntime, name: str, args: view std.json.Value) -> Result<RuntimeCallResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    let spare = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    let services = TestServices.new([], spare, .Some(gh_copilot_codespace.remote.RemoteError.Unavailable { message: "no connector in this test" }))
+    let r = services.call_workspace(w, name, args)
+    services.release()
+    spare.release()
+    r
+}
+
+/// The text of every text content item, joined like the model sees it.
+pub fn ToolResult.text(r: ToolResult) -> str {
+    let parts: Vec<str> = []
+    for c in r.content {
+        if c is Content.Text { text } {
+            parts.push(text.clone())
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}

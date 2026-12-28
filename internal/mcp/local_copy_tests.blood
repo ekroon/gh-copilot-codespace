@@ -1,0 +1,806 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports the remote_copy tests of internal/mcp/server_test.go:290-905 and the rooted local-copy
+// race tests of internal/mcp/local_copy_rooted_test.go. Races are injected through a scripted
+// `LocalCopyHooks` layer; every test works in its own `std.test.TempDir`.
+
+// --- filesystem helpers ---
+
+priv fn put_file(path: str, data: [u8], mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, mode)?
+    let failed: Option<std.os.Errno> = try {
+        std.os.write_all(fd, data)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.os.close_quiet(fd)
+        fail e
+    }
+    std.os.close(fd)?
+}
+
+priv fn append_byte(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC, 0u32)?
+    let failed: Option<std.os.Errno> = try {
+        std.os.write_all(fd, std.bytes.of_str("b"))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.os.close_quiet(fd)
+        fail e
+    }
+    std.os.close(fd)?
+}
+
+/// A sparse file of `len` bytes (Go `os.Create` + `Truncate`).
+priv fn sized_file(path: str, len: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o644u32)?
+    let failed: Option<std.os.Errno> = try {
+        std.os.ftruncate(mut fd, len)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.os.close_quiet(fd)
+        fail e
+    }
+    std.os.close(fd)?
+}
+
+priv fn write_text(path: str, text: str, mode: u32) -> bool needs { std.os.Libc } {
+    let written = try put_file(path, std.bytes.of_str(text), mode)
+    written is .Ok(_)
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) ?? []
+}
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(read_file_bytes(path))
+}
+
+priv fn file_exists(path: str) -> bool needs { std.os.Libc } {
+    let st = try std.os.lstat(path)
+    st is .Ok(_)
+}
+
+priv fn file_perm(path: str) -> u32 needs { std.os.Libc } {
+    let .Ok(st) = try std.os.lstat(path) else { return 0u32 }
+    std.sys.stat_mode(st).to_u32() & 0o777u32
+}
+
+priv fn file_inode(path: str) -> u64 needs { std.os.Libc } {
+    let .Ok(st) = try std.os.lstat(path) else { return 0u64 }
+    std.sys.stat_ino(st)
+}
+
+/// Names in `dir` starting with ".copilot-" and ending with `suffix` ("" matches any).
+priv fn copy_artifacts(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.starts_with(".copilot-") && e.name.ends_with(suffix) {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+priv fn make_dir(path: str) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(path)
+    made is .Ok(_)
+}
+
+priv fn make_symlink(target: str, link: str) -> bool needs { std.os.Libc } {
+    let linked = try std.os.symlink(target, link)
+    linked is .Ok(_)
+}
+
+priv fn bytes_of(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in values {
+        out.push(b)
+    }
+    out
+}
+
+// --- scripted race hooks (Go `localCopyReadHooks` / `localCopyWriteHooks`) ---
+
+priv enum HookStep {
+    Nothing,
+    /// Moves directory `parent` to `moved` and replaces it with a symlink to `outside`.
+    SwapParent { parent: str, moved: str, outside: str },
+    AppendByte { path: str },
+    /// Requires a staged ".copilot-*.tmp" in `dir`, then renames `from` over `to`.
+    RenameIfStaged { dir: str, from: str, to: str },
+    Rename { from: str, to: str },
+    /// Truncates and rewrites `path` in place (same inode).
+    RewriteInPlace { path: str, content: str },
+    WriteFile { path: str, content: str },
+    LstatRepeatedly { path: str },
+    /// Writes `content` to `staging` and renames it over `path`.
+    ReplaceViaRename { staging: str, path: str, content: str },
+}
+
+priv struct HookScript {
+    after_parent_open: HookStep = .Nothing,
+    after_stat: HookStep = .Nothing,
+    after_temp_created: HookStep = .Nothing,
+    before_install: HookStep = .Nothing,
+    after_install: HookStep = .Nothing,
+}
+
+priv fn run_hook_step(step: view HookStep) needs { std.os.Libc, std.sys.Fs } fails { LocalCopyHookError } {
+    let failed: Option<str> = try {
+        match step {
+            HookStep.Nothing => {},
+            HookStep.SwapParent { parent, moved, outside } => {
+                std.os.rename(parent, moved)?
+                std.os.symlink(outside, parent)?
+            },
+            HookStep.AppendByte { path } => append_byte(path)?,
+            HookStep.RenameIfStaged { dir, from, to } => {
+                if copy_artifacts(dir, ".tmp").is_empty() {
+                    fail std.os.Errno { code: std.os.ENOENT }
+                }
+                std.os.rename(from, to)?
+            },
+            HookStep.Rename { from, to } => std.os.rename(from, to)?,
+            HookStep.RewriteInPlace { path, content } => {
+                let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_TRUNC | std.os.O_CLOEXEC, 0u32)?
+                let wrote: Option<std.os.Errno> = try {
+                    std.os.write_all(fd, std.bytes.of_str(content))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if wrote is .Some(e) {
+                    std.os.close_quiet(fd)
+                    fail e
+                }
+                std.os.close(fd)?
+            },
+            HookStep.WriteFile { path, content } => put_file(path, std.bytes.of_str(content), 0o600u32)?,
+            HookStep.LstatRepeatedly { path } => {
+                let check = 0u64
+                while check < 100 {
+                    let _ = std.os.lstat(path)?
+                    check = check + 1
+                }
+            },
+            HookStep.ReplaceViaRename { staging, path, content } => {
+                put_file(staging, std.bytes.of_str(content), 0o600u32)?
+                std.os.rename(staging, path)?
+            },
+        }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(gh_copilot_codespace.gotext.errno_code(code)),
+    }
+    if failed is .Some(message) {
+        fail LocalCopyHookError { message: message.clone() }
+    }
+}
+
+priv layer LocalCopyHooks.Script(script: view HookScript): LocalCopyHooks needs { std.os.Libc, std.sys.Fs } {
+    fn after_parent_open() fails { LocalCopyHookError } { run_hook_step(script.after_parent_open)? }
+    fn after_stat() fails { LocalCopyHookError } { run_hook_step(script.after_stat)? }
+    fn after_temp_created() fails { LocalCopyHookError } { run_hook_step(script.after_temp_created)? }
+    fn before_install() fails { LocalCopyHookError } { run_hook_step(script.before_install)? }
+    fn after_install() fails { LocalCopyHookError } { run_hook_step(script.after_install)? }
+}
+
+/// Go `writeLocalFileAtomicRootedWithHooks`, reporting the error text ("" on success).
+priv fn hooked_write(root: str, value: str, content: str, overwrite: bool, script: view HookScript) -> str needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    provide { LocalCopyHooks.Script(script) } {
+        try {
+            write_local_file_atomic_rooted_with_hooks(root, value, std.bytes.of_str(content), overwrite)?
+            ""
+        } catch {
+            LocalCopyError { message } => message.clone(),
+        }
+    }
+}
+
+/// Go `readLocalCopySourceRootedWithHooks`.
+priv fn hooked_read(root: str, value: str, script: view HookScript) -> Result<str, str> needs { std.os.Libc, std.sys.Fs } {
+    provide { LocalCopyHooks.Script(script) } {
+        try {
+            .Ok(std.text.from_utf8_lossy(read_local_copy_source_rooted(root, value)?.into_vec()))
+        } catch {
+            LocalCopyError { message } => .Err(message.clone()),
+        }
+    }
+}
+
+/// Go `remoteCopyHandler(reg, localRoot)` over one fake Codespace aliased "github" with workdir
+/// /workspaces/repo.
+priv fn copy_with(script: gh_copilot_codespace.remote.FakeScript, alias: str, root: str, args: str) -> (ToolResult, Vec<gh_copilot_codespace.remote.FakeCall>) needs {
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Fs,
+    std.Log,
+} {
+    let fake = gh_copilot_codespace.remote.Fake.new(script)
+    let reg = fake_registry(test_info(alias, "cs-abc", "/workspaces/repo"), fake) ?? gh_copilot_codespace.registry.Registry.new()
+    let r = remote_copy_handler(reg, root, j(args))
+    reg.release()
+    let calls = fake.calls()
+    fake.release()
+    (r, calls)
+}
+
+priv fn github_copy(script: gh_copilot_codespace.remote.FakeScript, root: str, args: str) -> (ToolResult, Vec<gh_copilot_codespace.remote.FakeCall>) needs {
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Fs,
+    std.Log,
+} {
+    copy_with(script, "github", root, args)
+}
+
+priv fn rooted_writes(calls: view Vec<gh_copilot_codespace.remote.FakeCall>) -> Vec<gh_copilot_codespace.remote.RootedWriteRequest> {
+    let out: Vec<gh_copilot_codespace.remote.RootedWriteRequest> = []
+    for c in calls {
+        if c is gh_copilot_codespace.remote.FakeCall.WriteFileRooted { req } {
+            out.push(req.clone())
+        }
+    }
+    out
+}
+
+priv fn rooted_reads(calls: view Vec<gh_copilot_codespace.remote.FakeCall>) -> Vec<gh_copilot_codespace.remote.RootedReadRequest> {
+    let out: Vec<gh_copilot_codespace.remote.RootedReadRequest> = []
+    for c in calls {
+        if c is gh_copilot_codespace.remote.FakeCall.ReadFileRooted { req } {
+            out.push(req.clone())
+        }
+    }
+    out
+}
+
+priv fn bash_commands(calls: view Vec<gh_copilot_codespace.remote.FakeCall>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in calls {
+        if c is gh_copilot_codespace.remote.FakeCall.RunBash { command, .. } {
+            out.push(command.clone())
+        }
+    }
+    out
+}
+
+priv fn b64(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+// --- endpoints ---
+
+test "parse_copy_endpoint accepts local paths and cs:// URIs" {
+    let local = parse_copy_endpoint("src/app.go") ?? CopyEndpoint {}
+    assert local == CopyEndpoint { path: "src/app.go" }
+    let remote = parse_copy_endpoint("cs://github/src/app.go") ?? CopyEndpoint {}
+    assert remote == CopyEndpoint { remote: true, alias: "github", path: "src/app.go" }
+    let default_alias = parse_copy_endpoint("cs:///src/app.go") ?? CopyEndpoint {}
+    assert default_alias == CopyEndpoint { remote: true, alias: "", path: "src/app.go" }
+}
+
+test "parse_copy_endpoint rejects a URI without a path and a blank value" {
+    for (input, want) in [("cs://github", "remote URI must be cs://<alias>/<path>"), ("", "path is required")] {
+        let message = try {
+            let _ = parse_copy_endpoint(input)?
+            ""
+        } catch {
+            e => e.message.clone(),
+        }
+        assert message.contains(want)
+    }
+}
+
+// --- local to Codespace ---
+
+test "remote_copy uploads a local file through a rooted remote write" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let content = bytes_of([104u8, 101u8, 0u8, 255u8, 111u8])
+        put_file("$root/src.txt", content, 0o644u32)?
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] },
+            root,
+            "{\"source\":\"src.txt\",\"destination\":\"cs://github/copied.txt\"}",
+        )
+        assert !r.is_error
+        assert result_text(r) == "Copied ${resolve_local_root(root) ?? root}/src.txt to cs://github/copied.txt"
+        let writes = rooted_writes(calls)
+        assert writes.len() == 1
+        assert writes[0].path == "/workspaces/repo/copied.txt"
+        assert writes[0].root == "/workspaces/repo"
+        assert writes[0].data == b64(content)
+        assert !writes[0].overwrite
+        let commands = bash_commands(calls)
+        assert commands.len() == 1 && commands[0].contains("test -e")
+    }
+}
+
+test "remote_copy overwrite uploads without a racy existence preflight" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let content = bytes_of([0u8, 255u8, 110u8, 101u8, 119u8])
+        put_file("$root/src.bin", content, 0o644u32)?
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript {},
+            root,
+            "{\"source\":\"src.bin\",\"destination\":\"cs://github/existing.bin\",\"overwrite\":true}",
+        )
+        assert !r.is_error
+        let writes = rooted_writes(calls)
+        assert writes.len() == 1 && writes[0].data == b64(content) && writes[0].overwrite
+        assert count_calls(calls, "run_bash") == 0
+    }
+}
+
+test "remote_copy requires a regular, non-symlinked local source" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/target.txt", "target", 0o644u32)
+        assert make_symlink("$root/target.txt", "$root/link.txt")
+        for (source, want) in [(".", "regular file"), ("link.txt", "symbolic link")] {
+            let (r, calls) = copy_with(
+                gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] },
+                "test",
+                root,
+                "{\"source\":\"$source\",\"destination\":\"cs://test/copied.bin\"}",
+            )
+            assert r.is_error && result_text(r).contains(want)
+            assert calls.is_empty()
+        }
+    }
+}
+
+test "remote_copy rejects an oversized source before any remote call" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        sized_file("$root/oversized.bin", gh_copilot_codespace.remote.max_file_transfer_bytes + 1)?
+        let (r, calls) = copy_with(
+            gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] },
+            "test",
+            root,
+            "{\"source\":\"oversized.bin\",\"destination\":\"cs://test/copied.bin\"}",
+        )
+        assert r.is_error && result_text(r).contains("exceeds")
+        assert calls.is_empty()
+    }
+}
+
+test "reading a local source refuses growth beyond the transfer limit" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        sized_file("$root/growing.bin", gh_copilot_codespace.remote.max_file_transfer_bytes)?
+        let got = hooked_read(root, "growing.bin", HookScript { after_stat: .AppendByte { path: "$root/growing.bin" } })
+        assert got is .Err(message) && message.contains("grew beyond")
+    }
+}
+
+test "remote_copy resolves cs:// paths against the immutable workdir after remote_cd" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let upload = bytes_of([0u8, 255u8, 117u8, 112u8])
+        let overwrite = bytes_of([110u8, 0u8, 254u8, 119u8])
+        let download = bytes_of([255u8, 0u8, 100u8, 111u8, 119u8, 110u8])
+        put_file("$root/upload.bin", upload, 0o644u32)?
+        put_file("$root/overwrite.bin", overwrite, 0o644u32)?
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {
+            run_bash: [bash_out("/workspaces/repo/internal/mcp\n", 0), bash_out("", 1)],
+            read_file_rooted: [.Ok(download.clone())],
+        })
+        let reg = fake_registry(test_info("github", "cs-abc", "/workspaces/repo"), fake) ?? gh_copilot_codespace.registry.Registry.new()
+        let rt = ToolRuntime.new(reg, LifecycleConfig { local_workdir: root.clone() })
+        let cd = call_runtime(rt, "remote_cd", j("{\"codespace\":\"github\",\"path\":\"internal/mcp\"}"))
+        assert cd is .Ok(c) && c.result_type == "success"
+        for args in [
+            "{\"source\":\"upload.bin\",\"destination\":\"cs://github/root.bin\"}",
+            "{\"source\":\"overwrite.bin\",\"destination\":\"cs://github/root.bin\",\"overwrite\":true}",
+            "{\"source\":\"cs://github/root.bin\",\"destination\":\"download.bin\"}",
+        ] {
+            let r = call_runtime(rt, "remote_copy", j(args))
+            assert r is .Ok(c) && c.result_type == "success"
+        }
+        let current = reg.resolve("github") ?? gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("", "", ""), fake)
+        assert current.current_dir() == "/workspaces/repo/internal/mcp"
+        current.release()
+        rt.release()
+        reg.release()
+        let calls = fake.calls()
+        fake.release()
+        let writes = rooted_writes(calls)
+        assert writes.len() == 2
+        assert writes[1].path == "/workspaces/repo/root.bin" && writes[1].root == "/workspaces/repo"
+        assert writes[1].overwrite && writes[1].data == b64(overwrite)
+        let reads = rooted_reads(calls)
+        assert reads.len() == 1 && reads[0].path == "/workspaces/repo/root.bin" && reads[0].root == "/workspaces/repo"
+        assert read_file_bytes("$root/download.bin") == download
+    }
+}
+
+test "remote_copy refuses an existing remote destination without overwrite" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/src.bin", "new", 0o644u32)
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 0)] },
+            root,
+            "{\"source\":\"src.bin\",\"destination\":\"cs://github/existing.bin\"}",
+        )
+        assert r.is_error
+        assert result_text(r) == "destination /workspaces/repo/existing.bin already exists on codespace \"github\"; set overwrite=true to replace it"
+        assert count_calls(calls, "write_file_rooted") == 0
+    }
+}
+
+// --- Codespace to local ---
+
+test "remote_copy downloads through a rooted remote read" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let content = bytes_of([0u8, 255u8, 114u8, 101u8, 109u8, 111u8, 116u8, 101u8])
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Ok(content.clone())] },
+            root,
+            "{\"source\":\"cs://github/remote.txt\",\"destination\":\"local/remote.txt\"}",
+        )
+        assert !r.is_error
+        assert result_text(r) == "Copied cs://github/remote.txt to ${resolve_local_root(root) ?? root}/local/remote.txt"
+        assert read_file_bytes("$root/local/remote.txt") == content
+        let reads = rooted_reads(calls)
+        assert reads.len() == 1 && reads[0].path == "/workspaces/repo/remote.txt" && reads[0].root == "/workspaces/repo"
+    }
+}
+
+test "remote_copy overwrites a local file atomically and preserves its mode" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/existing.bin", "old", 0o600u32)
+        let content = bytes_of([0u8, 255u8, 110u8, 101u8, 119u8])
+        let (r, _) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Ok(content.clone())] },
+            root,
+            "{\"source\":\"cs://github/remote.bin\",\"destination\":\"existing.bin\",\"overwrite\":true}",
+        )
+        assert !r.is_error
+        assert read_file_bytes("$root/existing.bin") == content
+        assert file_perm("$root/existing.bin") == 0o600u32
+        assert copy_artifacts(root, "").is_empty()
+    }
+}
+
+test "remote_copy leaves the local destination unchanged when the remote read fails" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/existing.bin", "keep", 0o600u32)
+        let (r, _) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Err(fake_failed("read failed"))] },
+            root,
+            "{\"source\":\"cs://github/remote.bin\",\"destination\":\"existing.bin\",\"overwrite\":true}",
+        )
+        assert r.is_error
+        assert read_file_text("$root/existing.bin") == "keep"
+    }
+}
+
+test "remote_copy refuses to overwrite a local symbolic link" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/target.bin", "keep", 0o600u32)
+        assert make_symlink("$root/target.bin", "$root/link.bin")
+        let (r, _) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Ok(std.bytes.of_str("replace"))] },
+            root,
+            "{\"source\":\"cs://github/remote.bin\",\"destination\":\"link.bin\",\"overwrite\":true}",
+        )
+        assert r.is_error && result_text(r).contains("symbolic link")
+        assert read_file_text("$root/target.bin") == "keep"
+    }
+}
+
+test "remote_copy refuses an existing local destination without overwrite" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/existing.txt", "local", 0o644u32)
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Ok(std.bytes.of_str("remote"))] },
+            root,
+            "{\"source\":\"cs://github/remote.txt\",\"destination\":\"existing.txt\"}",
+        )
+        assert r.is_error
+        assert result_text(r) == "destination ${resolve_local_root(root) ?? root}/existing.txt already exists locally; set overwrite=true to replace it"
+        assert count_calls(calls, "read_file_rooted") == 0
+        assert read_file_text("$root/existing.txt") == "local"
+    }
+}
+
+// --- traversal ---
+
+test "remote_copy rejects local traversal outside the workdir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let r = remote_copy_handler(reg, root, j("{\"source\":\"../secret.txt\",\"destination\":\"cs://github/secret.txt\"}"))
+        reg.release()
+        assert r.is_error && result_text(r).contains("escapes local workdir")
+    }
+}
+
+test "remote_copy rejects a source symlink escaping the workdir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside)
+        let root = dir.path()
+        assert write_text("${outside.path()}/secret.txt", "secret", 0o600u32)
+        assert make_symlink("${outside.path()}/secret.txt", "$root/secret-link")
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] },
+            root,
+            "{\"source\":\"secret-link\",\"destination\":\"cs://github/secret.txt\"}",
+        )
+        assert r.is_error && result_text(r).contains("symbolic link")
+        assert count_calls(calls, "write_file_rooted") == 0
+    }
+}
+
+test "remote_copy rejects a destination parent symlink escaping the workdir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside)
+        let root = dir.path()
+        assert make_symlink(outside.path(), "$root/outside-link")
+        let (r, _) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { read_file_rooted: [.Ok(std.bytes.of_str("remote"))] },
+            root,
+            "{\"source\":\"cs://github/remote.txt\",\"destination\":\"outside-link/copied.txt\"}",
+        )
+        assert r.is_error && result_text(r).contains("escapes local workdir")
+        assert !file_exists("${outside.path()}/copied.txt")
+    }
+}
+
+test "remote_copy rejects remote traversal outside the codespace workdir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/src.txt", "hello", 0o644u32)
+        let (r, calls) = github_copy(
+            gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] },
+            root,
+            "{\"source\":\"src.txt\",\"destination\":\"cs://github/../secret.txt\"}",
+        )
+        assert r.is_error && result_text(r).contains("escapes codespace workdir")
+        assert calls.is_empty()
+    }
+}
+
+// --- rooted races (local_copy_rooted_test.go) ---
+
+test "reading a local source pins its parent against a symlink swap" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside)
+        let root = dir.path()
+        assert make_dir("$root/parent")
+        assert write_text("$root/parent/source.txt", "inside", 0o600u32)
+        assert write_text("${outside.path()}/source.txt", "outside", 0o600u32)
+        let got = hooked_read(root, "parent/source.txt", HookScript {
+            after_parent_open: .SwapParent { parent: "$root/parent", moved: "$root/moved-parent", outside: outside.path() },
+        })
+        assert got == .Ok("inside")
+        assert read_file_text("${outside.path()}/source.txt") == "outside"
+    }
+}
+
+test "writing a local destination pins its parent against a symlink swap" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside)
+        let root = dir.path()
+        assert make_dir("$root/parent")
+        assert write_text("$root/parent/destination.txt", "old inside", 0o600u32)
+        assert write_text("${outside.path()}/destination.txt", "outside", 0o600u32)
+        let err = hooked_write(root, "parent/destination.txt", "new inside", true, HookScript {
+            after_parent_open: .SwapParent { parent: "$root/parent", moved: "$root/moved-parent", outside: outside.path() },
+        })
+        assert read_file_text("${outside.path()}/destination.txt") == "outside"
+        // std.os.exchange is path based; on macOS the swapped path no longer names the pinned
+        // parent, so the overwrite fails closed instead of committing (Go renameatx_np commits).
+        if std.os.target() is .Linux {
+            assert err == ""
+            assert read_file_text("$root/moved-parent/destination.txt") == "new inside"
+        } else {
+            assert err.contains("committing local destination")
+            assert read_file_text("$root/moved-parent/destination.txt") == "old inside"
+        }
+    }
+}
+
+test "an overwrite rejects a destination replaced after the staged file was created" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "old", 0o600u32)
+        assert write_text("$root/replacement.txt", "concurrent", 0o600u32)
+        let err = hooked_write(root, "destination.txt", "copied", true, HookScript {
+            after_temp_created: .RenameIfStaged { dir: root.clone(), from: "$root/replacement.txt", to: "$root/destination.txt" },
+        })
+        assert err.contains("changed while staging")
+        assert read_file_text("$root/destination.txt") == "concurrent"
+        assert copy_artifacts(root, ".tmp").is_empty()
+    }
+}
+
+test "an overwrite rejects an in-place change of the same inode" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "original", 0o640u32)
+        let before = file_inode("$root/destination.txt")
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            after_temp_created: .RewriteInPlace { path: "$root/destination.txt", content: "modified" },
+        })
+        assert err.contains("changed while staging")
+        assert read_file_text("$root/destination.txt") == "modified"
+        assert file_inode("$root/destination.txt") == before
+        assert copy_artifacts(root, "").is_empty()
+    }
+}
+
+test "a new destination appearing before install is not replaced" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            before_install: .WriteFile { path: "$root/destination.txt", content: "concurrent" },
+        })
+        assert err.contains("already exists")
+        assert read_file_text("$root/destination.txt") == "concurrent"
+        assert copy_artifacts(root, "").is_empty()
+    }
+}
+
+test "an overwrite rejects a replacement between staging and capture" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "original", 0o640u32)
+        assert write_text("$root/replacement.txt", "concurrent", 0o600u32)
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            after_temp_created: .Rename { from: "$root/replacement.txt", to: "$root/destination.txt" },
+        })
+        assert err.contains("changed while staging")
+        assert read_file_text("$root/destination.txt") == "concurrent"
+        assert copy_artifacts(root, "").is_empty()
+    }
+}
+
+test "an overwrite preserves a replacement and its recovery after capture" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "original", 0o640u32)
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            before_install: .WriteFile { path: "$root/destination.txt", content: "concurrent" },
+        })
+        assert err.contains("recovery preserved at")
+        assert read_file_text("$root/destination.txt") == "concurrent"
+        let recoveries = copy_artifacts(root, ".recover")
+        assert recoveries.len() == 1
+        if recoveries.len() == 1 {
+            assert read_file_text("$root/${recoveries[0]}") == "original"
+        }
+        assert copy_artifacts(root, ".tmp").is_empty()
+    }
+}
+
+test "an overwrite commits when the destination stays unchanged" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "original", 0o600u32)
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            before_install: .LstatRepeatedly { path: "$root/destination.txt" },
+            after_install: .LstatRepeatedly { path: "$root/destination.txt" },
+        })
+        assert err == ""
+        assert read_file_text("$root/destination.txt") == "staged"
+        assert file_perm("$root/destination.txt") == 0o600u32
+        assert copy_artifacts(root, "").is_empty()
+    }
+}
+
+test "an overwrite preserves a concurrent replacement after the atomic install" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert write_text("$root/destination.txt", "original", 0o640u32)
+        let err = hooked_write(root, "destination.txt", "staged", true, HookScript {
+            after_install: .ReplaceViaRename { staging: "$root/replacement.txt", path: "$root/destination.txt", content: "concurrent" },
+        })
+        assert err.contains("recovery preserved at")
+        assert read_file_text("$root/destination.txt") == "concurrent"
+        assert copy_artifacts(root, ".recover").len() == 1
+    }
+}
+
+test "local copies refuse symlinked and non-directory parents" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside)
+        let root = dir.path()
+        assert make_symlink(outside.path(), "$root/link")
+        assert write_text("$root/file", "not a directory", 0o600u32)
+        for path in ["link/source.txt", "file/source.txt"] {
+            let read = hooked_read(root, path, HookScript {})
+            assert read is .Err(message) && message.contains("symbolic link or non-directory parent")
+            let err = hooked_write(root, path, "content", false, HookScript {})
+            assert err.contains("symbolic link or non-directory parent")
+        }
+    }
+}

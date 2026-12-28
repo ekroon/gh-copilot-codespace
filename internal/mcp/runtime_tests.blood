@@ -1,0 +1,94 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/runtime_test.go: the adapter from handler results to runtime results.
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    std.text.count(haystack, needle)
+}
+
+test "call result lifts image and blob content into binary results" {
+    let result = ToolResult {
+        content: [
+            Content.Text { text: "hello" },
+            Content.Image { data: "aW1hZ2U=", mime_type: "image/png" },
+            Content.EmbeddedBlob { uri: "file:///artifact.bin", mime_type: "application/octet-stream", blob: "YmluYXJ5" },
+        ],
+        structured: .Some(json_object([("path", json_str("artifact.bin")), ("size", json_int(6))])),
+    }
+    let got = call_result_from(result)
+    assert got.result_type == "success"
+    assert got.binary_results_for_llm == [
+        RuntimeBinaryResult { data: "aW1hZ2U=", mime_type: "image/png", result_type: "image" },
+        RuntimeBinaryResult { data: "YmluYXJ5", mime_type: "application/octet-stream", result_type: "resource", description: "file:///artifact.bin" },
+    ]
+    assert got.text_result_for_llm == "hello"
+    let .Some(structured) = got.structured_content else {
+        assert false
+        return
+    }
+    assert structured.encode() == r#"{"path":"artifact.bin","size":6}"#
+    let data = std.json.encode(got)
+    assert data.contains(r#""structuredContent""#)
+    assert !data.contains(r#""contents""#)
+    assert count_occurrences(data, "aW1hZ2U=") == 1
+}
+
+test "call result serializes a large image once" {
+    let image_data = std.text.repeat("QUJD", 256 * 1024)
+    let result = ToolResult {
+        content: [
+            Content.Text { text: "large.png (image/png)" },
+            Content.Image { data: image_data.clone(), mime_type: "image/png" },
+        ],
+        structured: .Some(json_object([
+            ("kind", json_str("image")),
+            ("content", json_str("large.png (image/png)")),
+            ("mime_type", json_str("image/png")),
+            ("base64_data", json_str(image_data)),
+            ("truncated", json_bool(false)),
+        ])),
+    }
+    let got = call_result_from(result)
+    assert got.binary_results_for_llm == [RuntimeBinaryResult { data: image_data.clone(), mime_type: "image/png", result_type: "image" }]
+    assert got.text_result_for_llm == "large.png (image/png)"
+    let .Some(structured) = got.structured_content else {
+        assert false
+        return
+    }
+    assert structured.encode() == r#"{"kind":"image","mime_type":"image/png","truncated":false}"#
+    let data = std.json.encode(got)
+    assert count_occurrences(data, image_data) == 1
+    assert !data.contains(r#""contents""#)
+}
+
+test "call result warns on truncated structured text" {
+    let cases: Vec<(str, std.json.Value)> = [
+        ("internal/\ninternal/mcp/\n", json_object([("kind", json_str("directory")), ("truncated", json_bool(true))])),
+        ("one.go\ntwo.go\n", json_object([("paths", json_str_list(["."])), ("truncated", json_bool(true)), ("limit", json_int(2))])),
+        ("1. one\n2. two\n", json_object([("kind", json_str("file")), ("truncated", json_bool(true))])),
+    ]
+    for (text, structured) in cases {
+        let got = call_result_from(tool_structured_success(text, structured))
+        assert got.result_type == "success"
+        assert got.text_result_for_llm.contains(text)
+        let lower = std.text.lower(got.text_result_for_llm)
+        assert lower.contains("warning") && lower.contains("truncated") && lower.contains("narrower")
+        assert got.binary_results_for_llm.is_empty()
+    }
+}
+
+test "call result rejects a truncated image binary" {
+    let result = ToolResult {
+        content: [
+            Content.Text { text: "large.png (image/png)" },
+            Content.Image { data: "aW5jb21wbGV0ZQ==", mime_type: "image/png" },
+        ],
+        structured: .Some(json_object([("kind", json_str("image")), ("mime_type", json_str("image/png")), ("truncated", json_bool(true))])),
+    }
+    let got = call_result_from(result)
+    assert got.result_type == "failure"
+    assert got.binary_results_for_llm.is_empty()
+    for want in ["large.png", "truncated", "forceReadLargeFiles", "narrower"] {
+        assert got.text_result_for_llm.contains(want)
+    }
+}

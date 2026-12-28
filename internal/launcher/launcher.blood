@@ -1,0 +1,164 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of `runLauncher` (cmd/gh-copilot-codespace/main.go:513).
+
+pub const NATIVE_HOST_UI_WARNING: str = "REMOTE-NATIVE LIMITATION: /diff, /cwd, /ide, ! shell and @attachment UI operate on the LOCAL HOST, NOT the Codespace. UI /resume, /agent, /add-dir, /worktree, /fork and workspace switching are unsupported; relaunch instead. Tool routing is not a global shell sandbox. Configured MCP/custom tools retain their own behavior and normal permissions."
+
+priv const NATIVE_READINESS_NOTICE: str = "Source tools are unavailable until 'Remote-native workspace ready' appears. Missing readiness is a startup failure; do not fall back to host tools or UI."
+
+/// Go `selectedCodespaceNames`.
+pub fn selected_codespace_names(selected: view Vec<Codespace>) -> Vec<str> {
+    let names: Vec<str> = []
+    for cs in selected {
+        names.push(cs.name.clone())
+    }
+    unique_strings(names)
+}
+
+/// Go `runLauncher` entry: runs the launcher and, on failure, prints `Error: <err>` and returns 1.
+/// On success the process has been replaced by Copilot; 0 is only returned under a test
+/// `ExecReplace` layer.
+pub fn run_launcher(args: Vec<str>) -> u8 needs { gh_copilot_codespace.gh.Gh, Gum, Browser, ClientFactory, gh_copilot_codespace.daemon.ExecReplace, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    let result = try launch(args)
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("Error: ${e.message}")
+        return 1
+    }
+    0
+}
+
+priv fn launch(args: Vec<str>) needs { gh_copilot_codespace.gh.Gh, Gum, Browser, ClientFactory, gh_copilot_codespace.daemon.ExecReplace, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Unix, std.sys.Net } fails { LauncherError } {
+    let cwd = try {
+        std.sys.cwd()?
+    } catch {
+        e => fail LauncherError { message: "getting current directory: ${io_text(e)}" },
+    }
+    let opts = parse_launcher_args(args)?
+    if !opts.remote_native {
+        launch_with(opts, cwd)?
+        return
+    }
+    // Deployment happens during the initial connection, before the extension manifest exists:
+    // enable source-authority protection before any connection.
+    let patch = try {
+        std.sys.EnvPatch.new().set(gh_copilot_codespace.extension.REMOTE_NATIVE_ENV, "1")?
+    } catch {
+        std.Malformed { .. } => fail LauncherError { message: "enabling native deployment mode: invalid environment entry" },
+    }
+    provide { std.sys.Env.Overlay(move patch) } {
+        launch_with(opts, cwd)?
+    }
+}
+
+priv fn launch_with(opts: LauncherOptions, cwd: str) needs { gh_copilot_codespace.gh.Gh, Gum, Browser, ClientFactory, gh_copilot_codespace.daemon.ExecReplace, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Unix, std.sys.Net } fails { LauncherError } {
+    let self_binary = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail LauncherError { message: "finding executable: ${io_text(e)}" },
+    }
+    let selected = select_launcher_codespaces(opts)?
+    validate_selected_only_selection(opts, selected.len())?
+    validate_remote_native_selection(opts, selected.len())?
+
+    let policy = gh_copilot_codespace.mcp.CodespaceAccessPolicy {}
+    if opts.selected_only.resolve(false) {
+        policy = gh_copilot_codespace.mcp.CodespaceAccessPolicy { selected_only: true, allowed_codespace_names: selected_codespace_names(selected) }
+    }
+    let provisioners = gh_copilot_codespace.provisioner.load_provisioners()
+    let cfg = gh_copilot_codespace.mcp.LifecycleConfig { provisioners: provisioners.clone(), access_policy: policy, local_workdir: cwd.clone() }
+
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    let clients: Vec<gh_copilot_codespace.ssh.Client> = []
+    let connected = try {
+        for cs in selected {
+            clients.push(connect_selected_codespace(reg, cs, provisioners)?)
+        }
+    }
+    if connected is .Err(e) {
+        release_all(move reg, move clients)
+        fail e
+    }
+
+    let prepared = try prepare_extension(self_binary, reg, cfg, opts)
+    let launch = match move prepared {
+        .Ok(l) => l,
+        .Err(e) => {
+            release_all(move reg, move clients)
+            fail LauncherError { message: "preparing extension launch: ${e.message}" }
+        },
+    }
+    let copilot_cwd = if opts.remote_native { launch.local_workdir.clone() } else { cwd.clone() }
+    if opts.remote_native {
+        out("  LOCAL HOST cwd: $copilot_cwd\n")
+        out("  Local artifacts: ${launch.artifact_dir}\n")
+        std.sys.Stdio.eprintln(NATIVE_HOST_UI_WARNING)
+    } else {
+        out("  Local cwd:  $cwd\n")
+    }
+    let checked = try check_launch_directory(copilot_cwd)
+    if checked is .Err(e) {
+        release_all(move reg, move clients)
+        fail e
+    }
+
+    if !opts.remote_native {
+        // Do not register a host folder as a remote repository IDE workspace in native mode.
+        let entries = reg.all()
+        let i: u64 = 0
+        while i < entries.len() && i < clients.len() {
+            let cs = entries[i]
+            if !clients[i].ssh_config_path().is_empty() {
+                let forwarded = try forward_ide_connections(clients[i], cs.name, cs.workdir)
+                if forwarded is .Err(e) {
+                    err_out("Warning: IDE forwarding failed for ${cs.alias}: ${e.message}\n")
+                }
+            }
+            i += 1
+        }
+    }
+
+    if opts.remote_native {
+        out("\nLaunching Copilot CLI with remote-native startup tool filters...\n")
+        std.sys.Stdio.eprintln(NATIVE_READINESS_NOTICE)
+    } else {
+        out("\nLaunching Copilot CLI with remote codespace tools...\n")
+    }
+    if reg.len() == 0 {
+        out("  Codespace: none connected yet\n")
+    }
+    for cs in reg.all() {
+        out("  Codespace: ${cs.name} (alias: ${cs.alias}, repo: ${cs.repository})\n")
+    }
+    out("  Tools:     generated Copilot extension\n")
+    out("\n")
+
+    let copilot_args = launcher_copilot_args(opts)
+    if opts.remote_native {
+        copilot_args = remote_native_copilot_args(copilot_args)
+    }
+    release_all(move reg, move clients)
+    exec_copilot(copilot_args, cwd, copilot_cwd, launch.process_env)?
+}
+
+priv fn prepare_extension(self_binary: str, reg: view gh_copilot_codespace.registry.Registry, cfg: gh_copilot_codespace.mcp.LifecycleConfig, opts: LauncherOptions) -> gh_copilot_codespace.extension.ExtensionLaunch needs { std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { LauncherError } {
+    if opts.remote_native {
+        return prepare_remote_native_launch(self_binary, reg, cfg, opts)?
+    }
+    let config = gh_copilot_codespace.extension.HostConfig {
+        registry_json: reg.entries_json(),
+        local_workdir: cfg.local_workdir.clone(),
+        lifecycle_json: gh_copilot_codespace.mcp.marshal_lifecycle_config_data(cfg),
+    }
+    try {
+        gh_copilot_codespace.extension.prepare_launch(self_binary, config)?
+    } catch {
+        gh_copilot_codespace.extension.ExtensionError { message } => fail LauncherError { message },
+    }
+}
+
+priv fn release_all(move reg: gh_copilot_codespace.registry.Registry, move clients: Vec<gh_copilot_codespace.ssh.Client>) needs { std.sys.Process } {
+    for c in move clients {
+        c.release()
+    }
+    reg.release()
+}

@@ -1,0 +1,952 @@
+namespace gh_copilot_codespace.fsops
+
+// Rooted transfers (Go daemon_rooted_unix.go): every path component below the workdir is opened
+// relative to its parent descriptor without following symbolic links, and writes are installed by
+// a no-replace rename or an atomic exchange that is verified and rolled back when the destination
+// changes concurrently. The unrooted read/write helpers and the patch staging helpers of
+// daemon_filesystem.go live here too.
+
+priv const rooted_chunk: u64 = 64u64 * 1024u64
+
+/// An open workdir-relative parent directory (raw descriptor owned by the caller) and the final
+/// path element.
+priv struct RootedParent {
+    raw: i32
+    name: str
+}
+
+priv fn close_dir_raw(raw: i32) needs { std.os.Libc } {
+    std.os.DirFd.from_raw(raw).close_quiet()
+}
+
+priv fn open_dir_raw(path: str) -> std.Result<i32, i32> needs { std.os.Libc } {
+    try {
+        .Ok(std.os.DirFd.open_dir_nofollow(path)?.into_raw())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn open_dir_at_raw(parent: i32, name: str) -> std.Result<i32, i32> needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: std.Result<i32, i32> = try {
+        .Ok(d.open_dir_at_nofollow(name)?.into_raw())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn mkdir_at_raw(parent: i32, name: str, mode: u32) -> i32 needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: i32 = try {
+        d.mkdir_at_bytes(name, mode)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn open_at_raw(parent: i32, name: str, flags: i32, mode: u32) -> std.Result<std.os.Fd, i32> needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: std.Result<std.os.Fd, i32> = try {
+        .Ok(d.open_at_bytes(name, flags | std.os.O_CLOEXEC, mode)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn unlink_at_raw(parent: i32, name: str) -> i32 needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: i32 = try {
+        d.unlink_at(name, 0i32)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn link_at_raw(parent: i32, from: str, to: str) -> i32 needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: i32 = try {
+        d.link_at_bytes(from, d, to, 0i32)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn fstat_raw(raw: i32) -> std.Result<std.sys.Stat, i32> needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(raw)
+    let got: std.Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(d.borrow().fstat()?))
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = d.into_raw()
+    got
+}
+
+priv fn fstat_code(fd: std.os.Fd) -> std.Result<std.sys.Stat, i32> needs { std.os.Libc } {
+    try {
+        .Ok(std.sys.stat_meta(fd.fstat()?))
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn close_code(move fd: std.os.Fd) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.close(move fd)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rename emulation (Go daemon_rename_{linux,darwin}.go)
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonRenameAtNoReplace` (renameat2 RENAME_NOREPLACE / renameatx_np RENAME_EXCL): installs
+/// `source` as `target` inside one directory, failing with EEXIST when `target` exists. Emulated
+/// with `linkat` (which never replaces) followed by unlinking the source name.
+priv fn rename_at_noreplace(parent: i32, source: str, target: str) -> i32 needs { std.os.Libc } {
+    let linked = link_at_raw(parent, source, target)
+    if linked != 0i32 {
+        return linked
+    }
+    let removed = unlink_at_raw(parent, source)
+    if removed != 0i32 {
+        let _ = unlink_at_raw(parent, target)
+        return removed
+    }
+    0i32
+}
+
+/// Go `daemonRenameNoReplace` for paths: `link(2)` never replaces an existing target.
+priv fn rename_noreplace(source: str, target: str) -> i32 needs { std.os.Libc } {
+    let linked: i32 = try {
+        std.os.link(source, target)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if linked != 0i32 {
+        return linked
+    }
+    let removed: i32 = try {
+        std.os.unlink(source)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if removed != 0i32 {
+        std.os.unlink_quiet(target)
+        return removed
+    }
+    0i32
+}
+
+/// Go `daemonRenameExchange`: atomically swaps two existing paths.
+priv fn rename_exchange(source: str, target: str) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.exchange(source, target)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn rename_at_raw(parent: i32, from: str, to: str) -> i32 needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let got: i32 = try {
+        d.rename_at_bytes(from, d, to)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    let _ = d.into_raw()
+    got
+}
+
+/// Go `daemonRenameAtExchange` relative to the open parent. Linux names the descriptor itself
+/// through `/proc/self/fd` and swaps atomically. Elsewhere std exposes no descriptor-relative
+/// exchange, so the swap stays confined to the opened parent with `linkat` + `renameat`: the
+/// target is first pinned under a hold name, the source then replaces the target atomically and
+/// the hold name finally takes the source name. Unlike `renameatx_np(RENAME_SWAP)` a replacement
+/// of the target landing between the link and the rename is overwritten instead of displaced.
+priv fn rename_at_exchange(parent: RootedParent, source: str, target: str) -> i32 needs { std.os.Libc } {
+    if std.os.linux() {
+        let proc = "/proc/self/fd/${parent.raw}"
+        let probe: bool = try {
+            stat(proc)?.kind is .Dir
+        } catch {
+            OsErr { .. } => false,
+        }
+        if probe {
+            return rename_exchange("$proc/$source", "$proc/$target")
+        }
+    }
+    let hold = "$source.swap"
+    let linked = link_at_raw(parent.raw, target, hold)
+    if linked != 0i32 {
+        return linked
+    }
+    let replaced = rename_at_raw(parent.raw, source, target)
+    if replaced != 0i32 {
+        let _ = unlink_at_raw(parent.raw, hold)
+        return replaced
+    }
+    rename_at_raw(parent.raw, hold, source)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rooted parent walk and destination inspection
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonOpenRootedParent`.
+priv fn open_rooted_parent(path: str, root: str, operation: str, create: bool) -> RootedParent needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let clean_root = try {
+        abs(root)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("$operation file: resolve workdir", OsErr { code, message }),
+    }
+    let p = if std.path.is_abs(path) { path.clone() } else { join(clean_root, path) }
+    let clean_path = try {
+        abs(p)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("$operation file: resolve path", OsErr { code, message }),
+    }
+    let r = std.path.relative(clean_root, clean_path)
+    if r == "." || r == ".." || r.starts_with("../") || std.path.is_abs(r) {
+        fail failed("$operation file: path $p escapes workdir $root")
+    }
+    let parts = std.text.split(r, "/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." {
+            fail failed("$operation file: invalid path $p")
+        }
+    }
+
+    let current = match open_dir_raw(clean_root) {
+        .Ok(raw) => raw,
+        .Err(code) => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail failed("$operation file: workdir $root is a symbolic link or not a directory")
+            }
+            fail failed("$operation file: open workdir: ${gh_copilot_codespace.gotext.errno_code(code)}")
+        },
+    }
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        let part = parts[i].clone()
+        let next = open_dir_at_raw(current, part)
+        if create && next is .Err(code) && code == std.os.ENOENT {
+            let made = mkdir_at_raw(current, part, 0o755u32)
+            if made != 0i32 && made != std.os.EEXIST {
+                close_dir_raw(current)
+                fail failed("$operation file: create parent $part: ${gh_copilot_codespace.gotext.errno_code(made)}")
+            }
+            next = open_dir_at_raw(current, part)
+        }
+        match next {
+            .Ok(raw) => {
+                close_dir_raw(current)
+                current = raw
+            },
+            .Err(code) => {
+                close_dir_raw(current)
+                if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail failed("$operation file: path $p escapes workdir $root through symbolic link")
+                }
+                fail failed("$operation file: open parent $part: ${gh_copilot_codespace.gotext.errno_code(code)}")
+            },
+        }
+        i += 1u64
+    }
+    RootedParent { raw: current, name: parts[parts.len() - 1u64].clone() }
+}
+
+/// Go `daemonRootedDestinationState`.
+@derive(std.Eq, std.Show)
+priv struct DestState {
+    exists: bool = false
+    dev: u64 = 0u64
+    ino: u64 = 0u64
+    mode: u32 = 0u32
+    size: u64 = 0u64
+    digest: Vec<u8> = []
+}
+
+priv fn finish_digest(mut h: std.crypto.Sha256) -> Vec<u8> {
+    let raw = h.finish()
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 32u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn dest_state(st: std.sys.Stat, move digest: Vec<u8>) -> DestState {
+    DestState { exists: true, dev: st.dev, ino: st.inode, mode: st.mode.to_u32(), size: st.len, digest }
+}
+
+priv fn same_stat_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.mode == b.mode && a.len == b.len
+}
+
+/// Go `daemonInspectRootedDestination`.
+priv fn inspect_rooted(cx: Cx, parent: RootedParent, name: str, path: str) -> DestState needs { std.os.Libc } fails { FsError } {
+    let fd = match open_at_raw(parent.raw, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32) {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            if code == std.os.ENOENT {
+                return DestState {}
+            }
+            if code == std.os.ELOOP {
+                fail failed("write file: refusing to overwrite symbolic link path $path")
+            }
+            fail failed("write file: inspect destination: ${gh_copilot_codespace.gotext.errno_code(code)}")
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let before = match fstat_code(fd) {
+        .Ok(st) => st,
+        .Err(code) => fail failed("write file: inspect destination: ${gh_copilot_codespace.gotext.errno_code(code)}"),
+    }
+    if !is_regular(before) {
+        fail failed("write file: destination $path is not a regular file")
+    }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(rooted_chunk)
+    loop {
+        check_cancel(cx)?
+        buf.clear()
+        let n = match read_some(mut buf, fd, rooted_chunk) {
+            .Ok(n) => n,
+            .Err(code) => fail failed("write file: inspect destination content: ${os_err("read", name, code).message}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    let after = match fstat_code(fd) {
+        .Ok(st) => st,
+        .Err(code) => fail failed("write file: inspect destination: ${gh_copilot_codespace.gotext.errno_code(code)}"),
+    }
+    if !same_stat_identity(before, after) {
+        fail failed("write file: destination $path changed during write")
+    }
+    dest_state(after, move finish_digest(mut h))
+}
+
+/// Go `daemonRandomRootedName`: `.copilot-<16 hex>` plus `suffix`.
+priv fn random_rooted_name(suffix: str, attempt: u64) -> str {
+    let seed = std.perf.now_ns() ^ (std.os.current_pid().to_u64() << 32u64)
+    let name = std.text.Builder.from_str(".copilot-")
+    name.push_hex(std.rand.splitmix_word(seed, attempt), 16u64, .Lower)
+    name.push_str(suffix)
+    name.finish()
+}
+
+priv struct NamedTemp {
+    name: str
+    fd: std.os.Fd
+}
+
+/// Go `daemonCreateRootedNamedTemp`.
+priv fn create_rooted_temp(parent: i32, mode: u32, suffix: str) -> NamedTemp needs { std.os.Libc } fails { FsError } {
+    let attempt = 0u64
+    while attempt < 100u64 {
+        let name = random_rooted_name(suffix, attempt)
+        attempt += 1u64
+        let opened = open_at_raw(parent, name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), mode & 0o777u32)
+        match opened {
+            .Err(code) => {
+                if code == std.os.EEXIST {
+                    continue
+                }
+                fail failed(gh_copilot_codespace.gotext.errno_code(code))
+            },
+            .Ok(fd) => {
+                let chmod: i32 = try {
+                    std.os.fchmod(fd.borrow().raw_fd(), mode & 0o777u32)?
+                    0i32
+                } catch {
+                    std.os.Errno { code } => code,
+                }
+                if chmod != 0i32 {
+                    std.os.close_quiet(move fd)
+                    let _ = unlink_at_raw(parent, name)
+                    fail failed("set staged file permissions: ${gh_copilot_codespace.gotext.errno_code(chmod)}")
+                }
+                return NamedTemp { name, fd }
+            },
+        }
+    }
+    fail failed("could not reserve staged file")
+}
+
+/// Go `daemonWriteContext` over an `*os.File` named `name`.
+priv fn write_context(cx: Cx, fd: std.os.Fd, content: [u8], name: str) needs { std.os.Libc } fails { FsError } {
+    let off = 0u64
+    while off < content.len() {
+        check_cancel(cx)?
+        let end = std.num.min(content.len(), off + rooted_chunk)
+        try {
+            write_fd_all(fd, content[off..end], name)?
+        } catch {
+            OsErr { code, message } => fail from_os(OsErr { code, message }),
+        }
+        off = end
+    }
+}
+
+/// Go `daemonCreateRootedRecovery`: snapshots the verified destination into a sibling file.
+priv fn create_rooted_recovery(cx: Cx, parent: RootedParent, path: str, expected: DestState) -> str needs { std.os.Libc } fails { FsError } {
+    let temp = try {
+        create_rooted_temp(parent.raw, expected.mode & 0o777u32, ".recover")?
+    } catch {
+        FsError { kind, message } => fail wrap("write file: create recovery snapshot", FsError { kind, message }),
+    }
+    let NamedTemp { name, fd } = temp
+    let copied: std.Result<(), FsError> = try {
+        copy_recovery(cx, parent, path, expected, fd, name)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let closed = close_code(move fd)
+    if copied is .Err(e) {
+        let _ = unlink_at_raw(parent.raw, name)
+        fail e
+    }
+    if closed != 0i32 {
+        let _ = unlink_at_raw(parent.raw, name)
+        fail failed("write file: create recovery snapshot: ${os_err("close", name, closed).message}")
+    }
+    name
+}
+
+priv fn copy_recovery(cx: Cx, parent: RootedParent, path: str, expected: DestState, recovery: std.os.Fd, recovery_name: str) needs { std.os.Libc } fails { FsError } {
+    let source = match open_at_raw(parent.raw, parent.name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32) {
+        .Ok(fd) => fd,
+        .Err(code) => fail failed("write file: destination $path changed during write: ${gh_copilot_codespace.gotext.errno_code(code)}"),
+    }
+    defer std.os.close_quiet(move source)
+    let before = match fstat_code(source) {
+        .Ok(st) => st,
+        .Err(code) => fail failed("write file: inspect destination: ${gh_copilot_codespace.gotext.errno_code(code)}"),
+    }
+    if !is_regular(before) {
+        fail failed("write file: destination $path is not a regular file")
+    }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(rooted_chunk)
+    loop {
+        check_cancel(cx)?
+        buf.clear()
+        let n = match read_some(mut buf, source, rooted_chunk) {
+            .Ok(n) => n,
+            .Err(code) => fail failed("write file: create recovery snapshot: ${os_err("read", parent.name, code).message}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        try {
+            write_fd_all(recovery, buf.view_of(), recovery_name)?
+        } catch {
+            OsErr { code, message } => fail wrap_os("write file: create recovery snapshot", OsErr { code, message }),
+        }
+        h.update(buf.view_of())
+    }
+    let after = match fstat_code(source) {
+        .Ok(st) => st,
+        .Err(code) => fail failed("write file: inspect destination: ${gh_copilot_codespace.gotext.errno_code(code)}"),
+    }
+    let actual = dest_state(after, move finish_digest(mut h))
+    if !same_stat_identity(before, after) || actual != expected {
+        fail failed("write file: destination $path changed during write")
+    }
+    try {
+        chmod_fd(recovery, expected.mode & 0o777u32, recovery_name)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("write file: create recovery snapshot", OsErr { code, message }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rooted read
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonReadRootedFile`.
+priv fn read_rooted_file(path: str, root: str, mut cx: Cx, hook: Ev -> Out) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let parent = open_rooted_parent(path, root, "read", false)?
+    defer close_dir_raw(parent.raw)
+    try {
+        fire(mut cx, hook, .RootedParentOpened)?
+    } catch {
+        FsError { kind, message } => fail wrap("read file: after opening parent", FsError { kind, message }),
+    }
+    let fd = match open_at_raw(parent.raw, parent.name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32) {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            if code == std.os.ELOOP {
+                fail failed("read file: refusing symbolic link path $path")
+            }
+            fail failed("read file: ${gh_copilot_codespace.gotext.errno_code(code)}")
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    read_bounded(fd, parent.name, mut cx, hook)?
+}
+
+/// Go `daemonReadBoundedFile`: at most `max_file_transfer_bytes`, through the cancellable reader.
+priv fn read_bounded(fd: std.os.Fd, name: str, mut cx: Cx, hook: Ev -> Out) -> std.bytes.Bytes needs { std.os.Libc } fails { FsError } {
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    let info = try {
+        fstat(fd, name)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("read file", OsErr { code, message }),
+    }
+    if !is_regular(info) {
+        fail failed("read file: source $name is not a regular file")
+    }
+    if info.len > max {
+        fail failed("$file_transfer_too_large: ${info.len} bytes exceeds $max")
+    }
+    check_cancel(cx)?
+    let data = std.bytes.Bytes.new()
+    let limit = max + 1u64
+    while data.len() < limit {
+        check_cancel(cx)?
+        let chunk = std.num.min(limit - data.len(), rooted_chunk)
+        let n = match read_some(mut data, fd, chunk) {
+            .Ok(n) => n,
+            .Err(code) => fail failed("read file: ${os_err("read", name, code).message}"),
+        }
+        if n > 0u64 {
+            notify(mut cx, hook, .RootedRead { n })
+        }
+        check_cancel(cx)?
+        if n == 0u64 {
+            break
+        }
+    }
+    if data.len() > max {
+        fail failed("$file_transfer_too_large: file grew beyond $max bytes")
+    }
+    data
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rooted write
+// ---------------------------------------------------------------------------------------------
+
+/// Cleanup obligations of one rooted write (Go's deferred `committed`/`recoveryName` state).
+priv struct RootedTx {
+    temp_name: str
+    committed: bool = false
+    recovery: str = ""
+    preserve: bool = false
+}
+
+/// Go `daemonWriteRootedFile`.
+priv fn write_rooted_file(path: str, content: [u8], overwrite: bool, root: str, mut cx: Cx, hook: Ev -> Out) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    if content.len() > max {
+        fail failed("$file_transfer_too_large: ${content.len()} bytes exceeds $max")
+    }
+    let parent = open_rooted_parent(path, root, "write", true)?
+    defer close_dir_raw(parent.raw)
+    try {
+        fire(mut cx, hook, .RootedParentOpened)?
+    } catch {
+        FsError { kind, message } => fail wrap("write file: after opening parent", FsError { kind, message }),
+    }
+
+    let mode = 0o644u32
+    let destination = inspect_rooted(cx, parent, parent.name, path)?
+    if destination.exists {
+        if !overwrite {
+            fail failed("write file: $path already exists")
+        }
+        mode = destination.mode & 0o777u32
+    }
+
+    let temp = try {
+        create_rooted_temp(parent.raw, mode, ".tmp")?
+    } catch {
+        FsError { kind, message } => fail wrap("write file", FsError { kind, message }),
+    }
+    let NamedTemp { name, fd } = temp
+    let tx = RootedTx { temp_name: name }
+    let wrote: std.Result<(), FsError> = try {
+        write_context(cx, fd, content, tx.temp_name)?
+        .Ok(())
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let closed = close_code(move fd)
+    let outcome: std.Result<(), FsError> = if wrote is .Err(e) {
+        .Err(wrap("write file", e))
+    } else if closed != 0i32 {
+        .Err(failed("write file: ${os_err("close", tx.temp_name, closed).message}"))
+    } else {
+        try {
+            install_rooted(path, overwrite, parent, destination, mut tx, mut cx, hook)?
+            .Ok(())
+        } catch {
+            FsError { kind, message } => .Err(FsError { kind, message }),
+        }
+    }
+    if !tx.committed {
+        let _ = unlink_at_raw(parent.raw, tx.temp_name)
+    }
+    if !tx.recovery.is_empty() && !tx.preserve {
+        let _ = unlink_at_raw(parent.raw, tx.recovery)
+    }
+    if outcome is .Err(e) {
+        fail e
+    }
+}
+
+priv fn install_rooted(path: str, overwrite: bool, parent: RootedParent, destination: DestState, mut tx: RootedTx, mut cx: Cx, hook: Ev -> Out) needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    try {
+        fire(mut cx, hook, .RootedBeforeCommit)?
+    } catch {
+        FsError { kind, message } => fail wrap("write file: before commit", FsError { kind, message }),
+    }
+    if destination.exists {
+        tx.recovery = create_rooted_recovery(cx, parent, path, destination)?
+    }
+    check_cancel(cx)?
+    try {
+        fire(mut cx, hook, .RootedBeforeInstall)?
+    } catch {
+        FsError { kind, message } => fail wrap("write file: before install", FsError { kind, message }),
+    }
+    check_cancel(cx)?
+
+    if !destination.exists {
+        let code = rename_at_noreplace(parent.raw, tx.temp_name, parent.name)
+        if code != 0i32 {
+            if code == std.os.EEXIST {
+                fail failed("write file: $path already exists")
+            }
+            fail failed("write file: commit: ${gh_copilot_codespace.gotext.errno_code(code)}")
+        }
+        tx.committed = true
+        return
+    }
+
+    let recovery_path = join(dir(path), tx.recovery)
+    let current: std.Result<DestState, FsError> = try {
+        .Ok(inspect_rooted(cx, parent, parent.name, path)?)
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    match current {
+        .Err(e) => {
+            tx.preserve = true
+            fail failed("write file: destination $path changed during write: ${e.message}; recovery preserved at $recovery_path")
+        },
+        .Ok(state) => {
+            if state != destination {
+                tx.preserve = true
+                fail failed("write file: destination $path changed during write; recovery preserved at $recovery_path")
+            }
+        },
+    }
+    let staged = try {
+        inspect_rooted(cx, parent, tx.temp_name, path)?
+    } catch {
+        FsError { kind, message } => fail wrap("write file: inspect staged content", FsError { kind, message }),
+    }
+    let swapped = rename_at_exchange(parent, tx.temp_name, parent.name)
+    if swapped != 0i32 {
+        fail failed("write file: commit: ${gh_copilot_codespace.gotext.errno_code(swapped)}")
+    }
+
+    let after_install: Option<str> = match hook(.RootedAfterInstall) {
+        .Continue => .None,
+        .Cancel => {
+            cx.cancelled = true
+            .None
+        },
+        .Fail { message } => .Some(message),
+    }
+    let displaced: std.Result<DestState, FsError> = try {
+        .Ok(inspect_rooted(cx, parent, tx.temp_name, path)?)
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let live: std.Result<DestState, FsError> = try {
+        .Ok(inspect_rooted(cx, parent, parent.name, path)?)
+    } catch {
+        FsError { kind, message } => .Err(FsError { kind, message }),
+    }
+    let displaced_ok = displaced is .Ok(d) && d == destination
+    let live_ok = live is .Ok(l) && l == staged
+    if after_install.is_some() || !displaced_ok || !live_ok {
+        tx.preserve = true
+        if live_ok && rename_at_exchange(parent, tx.temp_name, parent.name) == 0i32 {
+            if after_install is .Some(message) && displaced_ok {
+                tx.preserve = false
+                fail failed("write file: after install: $message")
+            }
+            if displaced is .Err(e) {
+                fail failed("write file: destination $path changed during atomic replacement: ${e.message}; recovery preserved at $recovery_path")
+            }
+            fail failed("write file: destination $path changed during atomic replacement; recovery preserved at $recovery_path")
+        }
+        tx.committed = true
+        let displaced_path = join(dir(path), tx.temp_name)
+        fail failed("write file: destination $path changed during atomic replacement; recovery preserved at $recovery_path and displaced path preserved at $displaced_path")
+    }
+
+    tx.committed = true
+    let removed = unlink_at_raw(parent.raw, tx.temp_name)
+    if removed != 0i32 {
+        tx.preserve = true
+        let displaced_path = join(dir(path), tx.temp_name)
+        fail failed("write file: installed staged content but displaced destination cleanup failed; recovery preserved at $recovery_path and displaced path preserved at $displaced_path: ${gh_copilot_codespace.gotext.errno_code(removed)}")
+    }
+    let cleaned = unlink_at_raw(parent.raw, tx.recovery)
+    if cleaned != 0i32 {
+        tx.preserve = true
+        fail failed("write file: installed staged content but recovery cleanup failed; recovery preserved at $recovery_path: ${gh_copilot_codespace.gotext.errno_code(cleaned)}")
+    }
+    tx.recovery = ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unrooted read/write (Go daemonReadFile / daemonWriteFile / daemonWriteFileAtomic)
+// ---------------------------------------------------------------------------------------------
+
+/// Go `daemonWriteFileAtomic` (the mode argument is unused there as well: an existing file's
+/// permissions are kept and new files get 0644).
+priv fn write_file_atomic(path: str, content: [u8], allow_overwrite: bool, mut cx: Cx) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let d = dir(path)
+    try {
+        mkdir_all(d, 0o755u32)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    write_rooted_file(base(path), content, allow_overwrite, d, mut cx, no_hook)?
+}
+
+/// Go `daemonWriteFileWithHooks`.
+priv fn write_file_with(path: str, content: [u8], overwrite: bool, root: str, mut cx: Cx, hook: Ev -> Out) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    if path.is_empty() {
+        fail failed("write file: path is required")
+    }
+    let max = gh_copilot_codespace.remote.max_file_transfer_bytes
+    if content.len() > max {
+        fail failed("$file_transfer_too_large: ${content.len()} bytes exceeds $max")
+    }
+    if !root.is_empty() {
+        return write_rooted_file(path, content, overwrite, root, mut cx, hook)?
+    }
+    let resolved = resolve_write_path(path, root)?
+    let info: std.Result<std.sys.Stat, OsErr> = try {
+        .Ok(lstat(resolved)?)
+    } catch {
+        OsErr { code, message } => .Err(OsErr { code, message }),
+    }
+    match info {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail failed("write file: refusing to overwrite symbolic link path $resolved")
+            }
+            if !is_regular(st) {
+                fail failed("write file: destination $resolved is not a regular file")
+            }
+            if !overwrite {
+                fail failed("write file: $resolved already exists")
+            }
+        },
+        .Err(e) => {
+            if e.code != std.os.ENOENT {
+                fail wrap_os("write file", e)
+            }
+        },
+    }
+    try {
+        write_file_atomic(resolved, content, overwrite, mut cx)?
+    } catch {
+        FsError { kind, message } => {
+            if !overwrite && std.text.contains(message, "already exists") {
+                fail failed("write file: $resolved already exists")
+            }
+            fail wrap("write file", FsError { kind, message })
+        },
+    }
+}
+
+/// Go `daemonReadFileWithHooks`.
+priv fn read_file_with(path: str, root: str, mut cx: Cx, hook: Ev -> Out) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    if path.is_empty() {
+        fail failed("read file: path is required")
+    }
+    if !root.is_empty() {
+        return read_rooted_file(path, root, mut cx, hook)?
+    }
+    let resolved = resolve_read_path(path, root)?
+    let info = try {
+        stat(resolved)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("read file", OsErr { code, message }),
+    }
+    if !is_regular(info) {
+        fail failed("read file: source $resolved is not a regular file")
+    }
+    let fd = try {
+        open_read_nofollow(resolved)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("read file", OsErr { code, message }),
+    }
+    defer std.os.close_quiet(move fd)
+    read_bounded(fd, resolved, mut cx, hook)?
+}
+
+/// Go `daemonResolveReadPath` / `daemonResolveWritePath` workdir confinement.
+priv fn confine_resolved(op: str, what: str, path: str, root: str, resolved: str) -> str needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    if root.is_empty() {
+        return resolved.clone()
+    }
+    let clean_root = try {
+        abs(root)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("$op file: resolve workdir", OsErr { code, message }),
+    }
+    let resolved_root = try {
+        eval_symlinks(clean_root)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("$op file: resolve workdir", OsErr { code, message }),
+    }
+    let r = std.path.relative(resolved_root, resolved)
+    if r == ".." || r.starts_with("../") || std.path.is_abs(r) {
+        fail failed("$op file: path $path escapes workdir $root")
+    }
+    resolved.clone()
+}
+
+/// Go `daemonResolveReadPath`.
+priv fn resolve_read_path(path: str, root: str) -> str needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let p = if !root.is_empty() && !std.path.is_abs(path) { join(root, path) } else { path.clone() }
+    let clean_path = try {
+        abs(p)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("read file: resolve path", OsErr { code, message }),
+    }
+    let resolved = try {
+        resolve_path_symlinks(clean_path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("read file: resolve path", OsErr { code, message }),
+    }
+    confine_resolved("read", "source", p, root, resolved)?
+}
+
+/// Go `daemonResolveWritePath`.
+priv fn resolve_write_path(path: str, root: str) -> str needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let p = if !root.is_empty() && !std.path.is_abs(path) { join(root, path) } else { path.clone() }
+    let clean_path = try {
+        abs(p)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("write file: resolve path", OsErr { code, message }),
+    }
+    let parent = try {
+        resolve_path_symlinks(dir(clean_path))?
+    } catch {
+        OsErr { code, message } => fail wrap_os("write file: resolve parent", OsErr { code, message }),
+    }
+    confine_resolved("write", "destination", p, root, join(parent, base(clean_path)))?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sibling temporary files (Go createDaemonTempFile / daemonStageFile)
+// ---------------------------------------------------------------------------------------------
+
+/// Go `createDaemonTempFile`: `.<base>.<pid>.<nanos>.tmp`, created exclusively with mode 0600.
+priv fn create_temp_file(directory: str, file_base: str) -> NamedTemp needs { std.os.Libc } fails { OsErr } {
+    let b = if file_base.is_empty() || file_base == "." || file_base == "/" { "daemon-create" } else { file_base.clone() }
+    let pid = std.os.current_pid()
+    let now = std.perf.now_ns()
+    let attempt = 0u64
+    while attempt < 100u64 {
+        let name = join(directory, ".$b.$pid.${now + attempt}.tmp")
+        attempt += 1u64
+        let got: std.Result<std.os.Fd, i32> = try {
+            .Ok(std.os.open(name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600u32)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(fd) => return NamedTemp { name, fd },
+            .Err(code) => {
+                if code != std.os.EEXIST {
+                    fail os_err("open", name, code)
+                }
+            },
+        }
+    }
+    fail OsErr { code: std.os.EEXIST, message: "could not allocate temporary file in $directory" }
+}
+
+/// Go `daemonStageFile`: writes `content` to a fresh sibling of `path` and returns its path.
+priv fn stage_file(path: str, content: [u8], mode: u32, cx: Cx) -> str needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    let d = dir(path)
+    try {
+        mkdir_all(d, 0o755u32)?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let temp = try {
+        create_temp_file(d, base(path))?
+    } catch {
+        OsErr { code, message } => fail from_os(OsErr { code, message }),
+    }
+    let NamedTemp { name, fd } = temp
+    let written: std.Result<(), FsError> = try {
+        write_fd_all(fd, content, name)?
+        chmod_fd(fd, mode, name)?
+        .Ok(())
+    } catch {
+        OsErr { code, message } => .Err(from_os(OsErr { code, message })),
+    }
+    let stopped = is_cancelled(cx)
+    let closed = close_code(move fd)
+    if written is .Err(e) {
+        remove_quiet(name)
+        fail e
+    }
+    if stopped {
+        remove_quiet(name)
+        fail canceled()
+    }
+    if closed != 0i32 {
+        remove_quiet(name)
+        fail failed(os_err("close", name, closed).message)
+    }
+    if is_cancelled(cx) {
+        remove_quiet(name)
+        fail canceled()
+    }
+    name
+}

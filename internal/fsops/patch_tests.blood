@@ -1,0 +1,927 @@
+namespace gh_copilot_codespace.fsops
+
+// Ports the apply_patch cases of cmd/gh-copilot-codespace/daemon_filesystem_test.go and the
+// filesystem behaviour asserted by internal/ssh/client_filesystem_test.go's apply_patch runner
+// tests. Go's injected runner-script races map onto the `Patch*` hook events.
+
+priv fn patch_text(body: Vec<str>) -> str {
+    let lines: Vec<str> = ["*** Begin Patch"]
+    for line in body {
+        lines.push(line.clone())
+    }
+    lines.push("*** End Patch")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn patch_req(dir: str, body: Vec<str>) -> gh_copilot_codespace.remote.ApplyPatchRequest {
+    gh_copilot_codespace.remote.ApplyPatchRequest { patch: patch_text(body), cwd: dir.clone() }
+}
+
+/// Go `daemonApplyPatchWithHooks`.
+priv fn patch_hooked(dir: str, body: Vec<str>, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.ApplyPatchResult needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    apply_patch_with(patch_req(dir, body), mut cx, hook)?
+}
+
+priv fn patch_err(dir: str, body: Vec<str>) -> FsError needs { std.sys.Fs, std.os.Libc } {
+    fs_err(try { let _ = apply_patch(patch_req(dir, body))?; .Ok(()) } catch { e => .Err(e) })
+}
+
+priv fn hooked_err(dir: str, body: Vec<str>, mut cx: Cx, hook: Ev -> Out) -> FsError needs { std.sys.Fs, std.os.Libc } {
+    fs_err(try { let _ = patch_hooked(dir, body, mut cx, hook)?; .Ok(()) } catch { e => .Err(e) })
+}
+
+/// The `.<name>.backup.*.tmp` recovery backups next to `name`.
+priv fn backups_of(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    names_like(dir, ".$name.backup.", ".tmp")?
+}
+
+/// Rewrites `path` in place and restores its mtime, so only the content changes (Go
+/// `os.WriteFile` + `os.Chtimes(path, info.ModTime(), info.ModTime())`).
+priv fn rewrite_keeping_mtime(path: str, content: str) -> std.Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let before = lstat(path)?
+        overwrite_in_place(path, content)?
+        std.sys.Fs.set_times(path, .At { value: before.modified }, .At { value: before.modified })?
+        let after = lstat(path)?
+        if !(same_file(before, after) && before.len == after.len && before.modified == after.modified && before.mode == after.mode) {
+            return .Err("failed to preserve $path metadata")
+        }
+        .Ok(())
+    } catch {
+        _ => .Err("rewrite $path failed"),
+    }
+}
+
+/// Removes `path` (if present) and writes a fresh file with `mode`: a new inode.
+priv fn recreate(path: str, content: str, mode: u32) -> std.Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    remove_quiet(path)
+    create_in_place(path, content, mode)
+}
+
+priv fn missing(path: str) -> bool needs { std.os.Libc } {
+    !exists(path)
+}
+
+/// True when permission bits do not stop us writing into `dir` (running as root).
+priv fn ignores_permissions(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = std.path.join(dir, ".probe")
+    try {
+        put(probe, "")?
+        std.sys.Fs.remove(probe)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Denied, path: _ } => false,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+test "apply patch adds, updates with move and deletes files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            put(std.path.join(dir, "old.txt"), "one\ntwo\nthree\nfour\n")?
+            put(std.path.join(dir, "remove.txt"), "gone\n")?
+
+            let got = apply_patch(patch_req(dir, [
+                "*** Add File: added.txt", "+alpha", "+beta",
+                "*** Update File: old.txt", "*** Move to: moved.txt",
+                "@@", " one", "-two", "+TWO", " three",
+                "@@", " four", "+five",
+                "*** Delete File: remove.txt",
+            ]))?
+            assert got.files_changed == .Some(3i64)
+            for want in ["added.txt", "moved.txt", "remove.txt"] {
+                assert std.text.contains(got.output, want)
+            }
+            assert missing(std.path.join(dir, "old.txt"))
+            assert missing(std.path.join(dir, "remove.txt"))
+            assert read_back(std.path.join(dir, "added.txt"))? == "alpha\nbeta\n"
+            assert read_back(std.path.join(dir, "moved.txt"))? == "one\nTWO\nthree\nfour\nfive\n"
+        }?
+    }
+}
+
+test "apply patch context header anchors duplicate content" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "duplicate.txt")
+            put(path, "section one\nvalue=old\nsection two\nvalue=old\n")?
+            let _ = apply_patch(patch_req(dir, ["*** Update File: duplicate.txt", "@@ section two", "-value=old", "+value=new"]))?
+            assert read_back(path)? == "section one\nvalue=old\nsection two\nvalue=new\n"
+        }?
+    }
+}
+
+test "apply patch end of file marker targets the final match" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put(path, "value\nmiddle\nvalue\n")?
+            let _ = apply_patch(patch_req(dir, ["*** Update File: sample.txt", "@@", "-value", "+VALUE", "*** End of File"]))?
+            assert read_back(path)? == "value\nmiddle\nVALUE\n"
+        }?
+    }
+}
+
+test "apply patch rejects a missing hunk anchor without mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put(path, "section\nvalue\n")?
+            let e = patch_err(dir, ["*** Update File: sample.txt", "@@ missing section", "-value", "+VALUE"])
+            // The Python runner said "could not apply patch"; the daemon names the unmatched context.
+            assert std.text.contains(e.message, "context \"missing section\" did not match file contents")
+            assert read_back(path)? == "section\nvalue\n"
+        }?
+    }
+}
+
+test "apply patch rejects symbolic link sources" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("update", ["*** Update File: link.txt", "@@", "-before", "+after"]),
+            ("delete", ["*** Delete File: link.txt"]),
+            ("move", ["*** Update File: link.txt", "*** Move to: moved.txt"]),
+            ("move only", ["*** Update File: link.txt", "*** Move to: moved.txt"]),
+        ]
+        for (name, body) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let target = std.path.join(dir, "target.txt")
+                let link = std.path.join(dir, "link.txt")
+                put(target, "before\n")?
+                symlink(target, link)?
+
+                let e = patch_err(dir, body.clone())
+                assert (name.clone(), std.text.contains(e.message, "symbolic link")) == (name.clone(), true)
+                assert lstat(link)?.kind is .Symlink
+                assert read_back(target)? == "before\n"
+                assert missing(std.path.join(dir, "moved.txt"))
+            }?
+        }
+    }
+}
+
+test "apply patch rejects aliased source conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        for alias_kind in ["symlinked parent component", "hard link inode alias"] {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let source = put_in(dir, "real/source.txt", "before\n")?
+                let alias = if alias_kind == "symlinked parent component" {
+                    symlink(std.path.join(dir, "real"), std.path.join(dir, "alias"))?
+                    "alias/source.txt"
+                } else {
+                    std.os.link(source, std.path.join(dir, "hardlink.txt"))?
+                    "hardlink.txt"
+                }
+                let e = patch_err(dir, ["*** Update File: $alias", "@@", "-before", "+after", "*** Delete File: real/source.txt"])
+                assert (alias_kind.clone(), std.text.contains(e.message, "conflicts with")) == (alias_kind.clone(), true)
+                assert read_back(source)? == "before\n"
+            }?
+        }
+    }
+}
+
+test "apply patch rejects two updates of one file through a symlinked directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = put_in(dir, "real/sample.txt", "value\n")?
+            symlink(std.path.join(dir, "real"), std.path.join(dir, "alias"))?
+            let e = patch_err(dir, [
+                "*** Update File: real/sample.txt", "@@", "-value", "+REAL",
+                "*** Update File: alias/sample.txt", "@@", "-value", "+ALIAS",
+            ])
+            assert std.text.contains(e.message, "conflicts with")
+            assert read_back(path)? == "value\n"
+        }?
+    }
+}
+
+test "apply patch preserves the final newline and line endings of updated sources" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, str, str, str)> = [
+            ("with final newline", "alpha\nbeta\n", "", "alpha\nBETA\n"),
+            ("without final newline", "alpha\nbeta", "", "alpha\nBETA"),
+            ("move and update without final newline", "alpha\nbeta", "moved.txt", "alpha\nBETA"),
+            ("crlf with final newline", "alpha\r\nbeta\r\n", "", "alpha\r\nBETA\r\n"),
+            ("crlf without final newline", "alpha\r\nbeta", "", "alpha\r\nBETA"),
+        ]
+        for (name, original, move_to, want) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let source = std.path.join(dir, "source.txt")
+                put(source, original)?
+                let body: Vec<str> = ["*** Update File: source.txt"]
+                if !move_to.is_empty() {
+                    body.push("*** Move to: $move_to")
+                }
+                for line in ["@@", "-beta", "+BETA"] {
+                    body.push(line.clone())
+                }
+                let _ = apply_patch(patch_req(dir, body))?
+
+                let result = if move_to.is_empty() { source.clone() } else { std.path.join(dir, move_to) }
+                if !move_to.is_empty() {
+                    assert missing(source)
+                }
+                assert (name.clone(), read_back(result)?) == (name.clone(), want.clone())
+            }?
+        }
+    }
+}
+
+test "apply patch deleting every line produces an empty file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let got = apply_patch_hunks(new_cx(), std.bytes.of_str("only\n"), [PHunk { lines: [PLine { op: '-', text: "only" }] }])?
+        assert got.len() == 0u64
+
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put(path, "only line\n")?
+            let _ = apply_patch(patch_req(dir, ["*** Update File: sample.txt", "@@", "-only line"]))?
+            assert read_back(path)? == ""
+        }?
+    }
+}
+
+test "apply patch rejects mixed and bare CR line endings without mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        for original in ["alpha\r\nbeta\ngamma\r\n", "alpha\rbeta\rgamma\r"] {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let path = std.path.join(dir, "sample.txt")
+                put(path, original)?
+                let e = patch_err(dir, ["*** Update File: sample.txt", "@@", "-beta", "+BETA"])
+                assert std.text.contains(e.message, "mixed line endings are not supported")
+                assert read_back(path)? == original
+            }?
+        }
+    }
+}
+
+test "apply patch keeps the update source present before and after install" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "source.txt")
+            put(path, "before\n")?
+            let checks = 0u64
+            let _ = patch_hooked(dir, ["*** Update File: source.txt", "@@", "-before", "+after"], mut background_cx()) { ev =>
+                let index = match ev {
+                    .PatchBeforeActionInstall { index } => index,
+                    .PatchAfterActionInstall { index } => index,
+                    _ => return .Continue,
+                }
+                if index != 0u64 {
+                    return .Fail { message: "install action index = $index, want 0" }
+                }
+                let i = 0u64
+                while i < 100u64 {
+                    if missing(path) {
+                        return .Fail { message: "source missing during install" }
+                    }
+                    i += 1u64
+                }
+                checks += 1u64
+                .Continue
+            }?
+            assert checks == 2u64
+            assert read_back(path)? == "after\n"
+        }?
+    }
+}
+
+test "apply patch preserves a concurrent replacement after install" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "source.txt")
+            put(path, "before\n")?
+            let e = hooked_err(dir, ["*** Update File: source.txt", "@@", "-before", "+after"], mut background_cx()) { ev =>
+                if ev is .PatchAfterActionInstall { .. } { step(replace_by_rename(dir, path, "concurrent\n", 0o600u32)) } else { .Continue }
+            }
+            assert std.text.contains(e.message, "recovery backup preserved")
+            assert read_back(path)? == "concurrent\n"
+            assert backups_of(dir, "source.txt")?.len() == 1u64
+        }?
+    }
+}
+
+test "apply patch move only does not overwrite a concurrent destination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let source = std.path.join(dir, "source.txt")
+            let target = std.path.join(dir, "target.txt")
+            put(source, "source\n")?
+            let e = hooked_err(dir, ["*** Add File: earlier.txt", "+earlier", "*** Update File: source.txt", "*** Move to: target.txt"], mut background_cx()) { ev =>
+                match ev {
+                    .PatchBeforeMoveOnly { source: s, target: t } => {
+                        if base(s) != "source.txt" || base(t) != "target.txt" {
+                            return .Fail { message: "move hook paths = $s -> $t" }
+                        }
+                        step(create_in_place(t, "concurrent\n", 0o644u32))
+                    },
+                    _ => .Continue,
+                }
+            }
+            assert std.text.contains(e.message, "already exists")
+            assert read_back(source)? == "source\n"
+            assert read_back(target)? == "concurrent\n"
+            assert missing(std.path.join(dir, "earlier.txt"))
+        }?
+    }
+}
+
+test "apply patch moves and deletes large files without reading their content" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let large = 16u64 << 20u64
+            for name in ["move.bin", "delete.bin"] {
+                truncate_to(std.path.join(dir, name), large)?
+            }
+            let reads = 0u64
+            let _ = patch_hooked(dir, ["*** Update File: move.bin", "*** Move to: moved.bin", "*** Delete File: delete.bin"], mut background_cx()) { ev =>
+                if ev is .PatchContentRead { .. } {
+                    reads += 1u64
+                    return .Fail { message: "unexpected full content read" }
+                }
+                .Continue
+            }?
+            assert reads == 0u64
+            assert lstat(std.path.join(dir, "moved.bin"))?.len == large
+            assert missing(std.path.join(dir, "move.bin"))
+            assert missing(std.path.join(dir, "delete.bin"))
+        }?
+    }
+}
+
+test "apply patch revalidates a later source after an earlier commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let first = std.path.join(dir, "first.txt")
+            let later = std.path.join(dir, "later.txt")
+            put(first, "before\n")?
+            put(later, "later\n")?
+            let calls = 0u64
+            let e = hooked_err(dir, ["*** Update File: first.txt", "@@", "-before", "+after", "*** Delete File: later.txt"], mut background_cx()) { ev =>
+                match ev {
+                    .PatchAfterActionCommit { index } => {
+                        calls += 1u64
+                        if index != 0u64 { .Continue } else { step(rewrite_keeping_mtime(later, "other\n")) }
+                    },
+                    _ => .Continue,
+                }
+            }
+            assert std.text.contains(e.message, "file changed during patch: later.txt")
+            assert calls == 1u64
+            assert read_back(first)? == "before\n"
+            assert read_back(later)? == "other\n"
+        }?
+    }
+}
+
+test "apply patch captures the source before update, delete or move" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(Vec<str>, str)> = [
+            (["*** Update File: source.txt", "@@", "-before", "+after"], ""),
+            (["*** Delete File: source.txt"], ""),
+            (["*** Update File: source.txt", "*** Move to: moved.txt"], "moved.txt"),
+        ]
+        for (body, target) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let source = std.path.join(dir, "source.txt")
+                put(source, "before\n")?
+                let e = hooked_err(dir, body.clone(), mut background_cx()) { ev =>
+                    match ev {
+                        .PatchActionValidated { index } => {
+                            if index != 0u64 {
+                                return .Fail { message: "validated action index = $index, want 0" }
+                            }
+                            step(recreate(source, "concurrent\n", 0o600u32))
+                        },
+                        _ => .Continue,
+                    }
+                }
+                assert std.text.contains(e.message, "file changed during patch")
+                assert read_back(source)? == "concurrent\n"
+                assert mode_bits(source)? == 0o600u32
+                if !target.is_empty() {
+                    assert missing(std.path.join(dir, target))
+                }
+            }?
+        }
+    }
+}
+
+test "apply patch rejects a source change after staging without mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let source = std.path.join(dir, "source.txt")
+            let deleted = std.path.join(dir, "delete.txt")
+            put(source, "before\n")?
+            put(deleted, "delete\n")?
+            let e = hooked_err(dir, [
+                "*** Add File: nested/new.txt", "+new",
+                "*** Update File: source.txt", "@@", "-before", "+after",
+                "*** Delete File: delete.txt",
+            ], mut background_cx()) { ev =>
+                if !(ev is .PatchAfterStage) {
+                    return .Continue
+                }
+                if missing(std.path.join(dir, "nested")) {
+                    return .Fail { message: "staged target directory missing" }
+                }
+                step(rewrite_keeping_mtime(source, "alter!\n"))
+            }
+            assert std.text.contains(e.message, "file changed during patch")
+            assert read_back(source)? == "alter!\n"
+            assert read_back(deleted)? == "delete\n"
+            assert missing(std.path.join(dir, "nested/new.txt"))
+            assert missing(std.path.join(dir, "nested"))
+        }?
+    }
+}
+
+test "apply patch reports malformed input as a bad request without mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let e = fs_err(try {
+                let _ = apply_patch(gh_copilot_codespace.remote.ApplyPatchRequest {
+                    patch: "*** Begin Patch\n*** Update File: broken.txt\nnot-a-patch-line\n*** End Patch\n",
+                    cwd: dir.clone(),
+                })?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            })
+            assert e.kind is .BadRequest
+        }?
+    }
+}
+
+test "apply patch check failure is atomic" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "old.txt")
+            put(path, "keep\n")?
+            let e = patch_err(dir, ["*** Add File: new.txt", "+new", "*** Update File: old.txt", "@@", "-missing", "+changed"])
+            assert e.message != "<no error>"
+            assert read_back(path)? == "keep\n"
+            assert missing(std.path.join(dir, "new.txt"))
+        }?
+    }
+}
+
+test "apply patch preflights later write targets before mutating" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "old.txt")
+            put(path, "keep\n")?
+            let locked = std.path.join(dir, "locked")
+            mkdir(locked)?
+            chmod(locked, 0o500u32)?
+            if ignores_permissions(locked)? {
+                std.r#test.skip("permission bits are not enforced for this user")
+                return
+            }
+            let e = patch_err(dir, ["*** Update File: old.txt", "@@", "-keep", "+changed", "*** Add File: locked/new.txt", "+new"])
+            assert e.message != "<no error>"
+            assert read_back(path)? == "keep\n"
+            assert missing(std.path.join(locked, "new.txt"))
+            chmod(locked, 0o755u32)?
+        }?
+    }
+}
+
+test "apply patch commit-time topology failure rolls back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let update = std.path.join(dir, "update.txt")
+            let deleted = std.path.join(dir, "delete.txt")
+            put(update, "before\n")?
+            put(deleted, "keep\n")?
+            let e = patch_err(dir, [
+                "*** Update File: update.txt", "@@", "-before", "+after",
+                "*** Delete File: delete.txt",
+                "*** Add File: a/b.txt", "+nested",
+                "*** Add File: a", "+conflict",
+            ])
+            assert e.message != "<no error>"
+            assert missing(std.path.join(dir, "a"))
+            assert read_back(update)? == "before\n"
+            assert read_back(deleted)? == "keep\n"
+        }?
+    }
+}
+
+test "apply patch rollback preserves concurrent replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        // (name, setup, first operation, restored source, file whose recovery backup is kept)
+        let cases: Vec<(str, str, Vec<str>, str, str)> = [
+            ("add", "", ["*** Add File: watched.txt", "+patch"], "", ""),
+            ("update", "watched.txt", ["*** Update File: watched.txt", "@@", "-before", "+after"], "", "watched.txt"),
+            ("delete", "watched.txt", ["*** Delete File: watched.txt"], "", "watched.txt"),
+            ("move", "source.txt", ["*** Update File: source.txt", "*** Move to: watched.txt"], "source.txt", "source.txt"),
+            ("move with update", "source.txt", ["*** Update File: source.txt", "*** Move to: watched.txt", "@@", "-before", "+after"], "source.txt", "source.txt"),
+        ]
+        for (name, setup, first, restored, backup_for) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                if !setup.is_empty() {
+                    put(std.path.join(dir, setup), "before\n")?
+                }
+                let watched = std.path.join(dir, "watched.txt")
+                let body = first.clone()
+                body.push("*** Add File: later.txt")
+                body.push("+later")
+                let e = hooked_err(dir, body, mut background_cx()) { ev =>
+                    match ev {
+                        .PatchAfterActionCommit { index } => {
+                            if index != 0u64 {
+                                return .Fail { message: "injected later failure" }
+                            }
+                            step(recreate(watched, "watcher\n", 0o644u32))
+                        },
+                        _ => .Continue,
+                    }
+                }
+                assert (name.clone(), std.text.contains(e.message, "rollback")) == (name.clone(), true)
+                assert read_back(watched)? == "watcher\n"
+                if !restored.is_empty() {
+                    assert read_back(std.path.join(dir, restored))? == "before\n"
+                }
+                assert missing(std.path.join(dir, "later.txt"))
+
+                if backup_for.is_empty() {
+                    assert names_like(dir, ".", ".tmp")? == []
+                } else {
+                    let backups = backups_of(dir, backup_for)?
+                    assert (name.clone(), backups.len()) == (name.clone(), 1u64)
+                    let backup = std.path.join(dir, backups[0])
+                    assert std.text.contains(e.message, backup)
+                    assert read_back(backup)? == "before\n"
+                }
+            }?
+        }
+    }
+}
+
+test "apply patch rollback compares the installed digest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "watched.txt")
+            put(path, "before\n")?
+            let e = hooked_err(dir, ["*** Update File: watched.txt", "@@", "-before", "+after!", "*** Add File: later.txt", "+later"], mut background_cx()) { ev =>
+                match ev {
+                    .PatchAfterActionCommit { index } => {
+                        if index != 0u64 {
+                            return .Fail { message: "injected later failure" }
+                        }
+                        step(rewrite_keeping_mtime(path, "watch!\n"))
+                    },
+                    _ => .Continue,
+                }
+            }
+            assert std.text.contains(e.message, "rollback")
+            assert read_back(path)? == "watch!\n"
+        }?
+    }
+}
+
+test "apply patch cancellation after a commit rolls back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let first = std.path.join(dir, "first.txt")
+            put(first, "keep\n")?
+            // Go cancels its context once first.txt has gone, i.e. right after the delete commits.
+            let e = hooked_err(dir, ["*** Delete File: first.txt", "*** Add File: second.txt", "+second"], mut new_cx()) { ev =>
+                if ev is .PatchAfterActionCommit { index: 0u64 } && missing(first) { .Cancel } else { .Continue }
+            }
+            assert e == canceled()
+            assert read_back(first)? == "keep\n"
+            assert missing(std.path.join(dir, "second.txt"))
+        }?
+    }
+}
+
+test "apply patch honors an already canceled context" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let e = hooked_err(dir, ["*** Add File: new.txt", "+new"], mut Cx { cancelled: true }, no_hook)
+            assert e == canceled()
+            assert missing(std.path.join(dir, "new.txt"))
+        }?
+    }
+}
+
+// --- Behaviour formerly asserted against the Python runner (internal/ssh/client_filesystem_test.go).
+// The runner's "malformed patch" / "could not apply patch" wording is the daemon's "invalid patch"
+// (a bad request) and its hunk-mismatch messages here.
+
+/// Replaces `path` by rename and then fails the hook, like the runner's injected
+/// `os.replace(...); raise OSError(...)`.
+priv fn replace_then_fail(dir: str, path: str, message: str) -> Out needs { std.sys.Fs, std.os.Libc } {
+    match replace_by_rename(dir, path, "concurrent\n", 0o644u32) {
+        .Ok(_) => .Fail { message: message.clone() },
+        .Err(m) => .Fail { message: m.clone() },
+    }
+}
+
+test "apply patch rejects malformed patches as bad requests without mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("invalid hunk line", ["*** Update File: sample.txt", "@@", "invalid line"]),
+            ("empty add body", ["*** Add File: empty.txt"]),
+            ("update without hunks", ["*** Update File: sample.txt"]),
+        ]
+        for (name, body) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let path = std.path.join(dir, "sample.txt")
+                put(path, "one\ntwo\n")?
+                let e = patch_err(dir, body.clone())
+                assert (name.clone(), e.kind is .BadRequest, std.text.starts_with(e.message, "invalid patch: ")) == (name.clone(), true, true)
+                assert read_back(path)? == "one\ntwo\n"
+                assert missing(std.path.join(dir, "empty.txt"))
+            }?
+        }
+    }
+}
+
+test "apply patch hunk failure does not partially mutate files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let a = std.path.join(dir, "a.txt")
+            let b = std.path.join(dir, "b.txt")
+            put(a, "alpha\nbeta\n")?
+            put(b, "one\ntwo\n")?
+            let e = patch_err(dir, ["*** Update File: a.txt", "@@", "-alpha", "+ALPHA", "*** Update File: b.txt", "@@", "-three", "+THREE"])
+            assert std.text.contains(e.message, "hunk did not match file contents")
+            assert read_back(a)? == "alpha\nbeta\n"
+            assert read_back(b)? == "one\ntwo\n"
+        }?
+    }
+}
+
+test "apply patch reports updates and adds and leaves no temporary files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let sample = std.path.join(dir, "sample.txt")
+            put(sample, "alpha\nbeta\n")?
+            let got = apply_patch(patch_req(dir, ["*** Update File: sample.txt", "@@", "-beta", "+BETA", "*** Add File: nested/new.txt", "+hello", "+world"]))?
+            assert got.files_changed == .Some(2i64)
+            assert std.text.contains(got.output, "Updated sample.txt")
+            assert std.text.contains(got.output, "Added nested/new.txt")
+            assert read_back(sample)? == "alpha\nBETA\n"
+            let added = std.path.join(dir, "nested/new.txt")
+            assert read_back(added)? == "hello\nworld\n"
+            assert mode_bits(added)? == 0o644u32
+            assert names_like(dir, ".sample.txt.", ".tmp")? == []
+        }?
+    }
+}
+
+test "apply patch rejects two updates of the same path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put(path, "alpha\nbeta\n")?
+            let e = patch_err(dir, ["*** Update File: sample.txt", "@@", "-alpha", "+ALPHA", "*** Update File: sample.txt", "@@", "-beta", "+BETA"])
+            assert std.text.contains(e.message, "conflicts with")
+            assert read_back(path)? == "alpha\nbeta\n"
+        }?
+    }
+}
+
+test "apply patch move only keeps binary content, identity and metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let source = std.path.join(dir, "blob.bin")
+            let hardlink = std.path.join(dir, "blob-hardlink.bin")
+            let target = std.path.join(dir, "nested/moved.bin")
+            let content: Vec<u8> = [0x00u8, 0x01u8, 0xfeu8, 0xffu8, 0x7fu8]
+            put_bytes(source, content)?
+            chmod(source, 0o751u32)?
+            let when = std.time.Timestamp { ns: 1700000000i64 * 1000000000i64 }
+            std.sys.Fs.set_times(source, .At { value: when }, .At { value: when })?
+            std.os.link(source, hardlink)?
+            let before = lstat(source)?
+
+            let got = apply_patch(patch_req(dir, ["*** Update File: blob.bin", "*** Move to: nested/moved.bin"]))?
+            assert got == gh_copilot_codespace.remote.ApplyPatchResult { output: "Updated blob.bin -> nested/moved.bin", files_changed: .Some(1i64) }
+            assert missing(source)
+            assert std.sys.Fs.read(target)? == content
+            let after = lstat(target)?
+            assert same_file(before, after) && same_file(after, lstat(hardlink)?)
+            assert perm_of(after) == 0o751u32
+            assert after.modified == before.modified
+        }?
+    }
+}
+
+test "apply patch move only rejects destination and parent conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        // (case, occupied path, move target, expected error)
+        let cases: Vec<(str, str, str, str)> = [
+            ("destination exists", "target.bin", "target.bin", "already exists"),
+            ("parent is a file", "parent", "parent/target.bin", "not a directory"),
+        ]
+        for (name, occupied, target, want) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let source = std.path.join(dir, "source.bin")
+                put_bytes(source, [0x00u8, 0x01u8, 0x02u8])?
+                put(std.path.join(dir, occupied), "occupied")?
+                let before = lstat(source)?
+                let e = patch_err(dir, ["*** Update File: source.bin", "*** Move to: $target"])
+                assert (name.clone(), std.text.contains(e.message, want)) == (name.clone(), true)
+                assert std.sys.Fs.read(source)? == [0x00u8, 0x01u8, 0x02u8]
+                assert same_file(before, lstat(source)?)
+            }?
+        }
+    }
+}
+
+test "apply patch move only rejects a target that another operation nests under" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let source = std.path.join(dir, "source.txt")
+            put(source, "source\n")?
+            let e = patch_err(dir, ["*** Update File: source.txt", "*** Move to: nested/moved.txt", "*** Add File: nested/moved.txt/child.txt", "+child"])
+            // The daemon only reserves exact paths, so the nesting surfaces when the move is committed
+            // (the Python runner reported a planning-time "conflicts with"); either way nothing changes.
+            assert std.text.contains(e.message, "move target nested/moved.txt already exists")
+            assert read_back(source)? == "source\n"
+            assert missing(std.path.join(dir, "nested"))
+        }?
+    }
+}
+
+test "apply patch commit failure or cancellation rolls back earlier actions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        for cancel in [false, true] {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let a = std.path.join(dir, "a.txt")
+                let b = std.path.join(dir, "b.txt")
+                put(a, "alpha\n")?
+                put(b, "beta\n")?
+                // Interrupts the delete of b.txt, the second action.
+                let e = hooked_err(dir, ["*** Update File: a.txt", "@@", "-alpha", "+ALPHA", "*** Delete File: b.txt"], mut new_cx()) { ev =>
+                    match ev {
+                        .PatchAfterActionCommit { index: 0u64 } => if cancel { .Cancel } else { .Continue },
+                        .PatchActionValidated { index: 1u64 } => .Fail { message: "injected commit failure" },
+                        _ => .Continue,
+                    }
+                }
+                if cancel {
+                    assert e == canceled()
+                } else {
+                    assert std.text.contains(e.message, "injected commit failure")
+                }
+                assert read_back(a)? == "alpha\n"
+                assert read_back(b)? == "beta\n"
+                assert names_like(dir, ".", ".tmp")? == []
+            }?
+        }
+    }
+}
+
+test "apply patch commit failure rolls back adds and deletes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let deleted = std.path.join(dir, "deleted.txt")
+            let last = std.path.join(dir, "final.txt")
+            put(deleted, "deleted\n")?
+            put(last, "final\n")?
+            let e = hooked_err(dir, ["*** Delete File: deleted.txt", "*** Add File: added.txt", "+added", "*** Delete File: final.txt"], mut background_cx()) { ev =>
+                if ev is .PatchActionValidated { index: 2u64 } { .Fail { message: "injected commit failure" } } else { .Continue }
+            }
+            assert std.text.contains(e.message, "injected commit failure")
+            assert read_back(deleted)? == "deleted\n"
+            assert read_back(last)? == "final\n"
+            assert missing(std.path.join(dir, "added.txt"))
+        }?
+    }
+}
+
+test "apply patch move only later failure or cancellation restores the moved source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        for cancel in [false, true] {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let source = std.path.join(dir, "source.bin")
+                let later = std.path.join(dir, "later.txt")
+                let content: Vec<u8> = [0x00u8, 0xfeu8, 0xffu8]
+                put_bytes(source, content)?
+                chmod(source, 0o751u32)?
+                put(later, "later\n")?
+                let before = lstat(source)?
+                let e = hooked_err(dir, ["*** Update File: source.bin", "*** Move to: nested/moved.bin", "*** Delete File: later.txt"], mut new_cx()) { ev =>
+                    match ev {
+                        .PatchAfterActionCommit { index: 0u64 } => if cancel { .Cancel } else { .Continue },
+                        .PatchActionValidated { index: 1u64 } => .Fail { message: "injected commit failure" },
+                        _ => .Continue,
+                    }
+                }
+                if cancel {
+                    assert e == canceled()
+                } else {
+                    assert std.text.contains(e.message, "injected commit failure")
+                }
+                assert std.sys.Fs.read(source)? == content
+                assert same_file(before, lstat(source)?)
+                assert missing(std.path.join(dir, "nested/moved.bin"))
+                assert missing(std.path.join(dir, "nested"))
+                assert read_back(later)? == "later\n"
+            }?
+        }
+    }
+}
+
+test "apply patch rollback keeps a source path reoccupied before a later failure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        // (case, first operation, keeps a recovery backup of the original)
+        // Unlike the Python runner, which left a rolled-back move at moved.txt, the daemon moves the
+        // source back through its backup, so the original survives in the reported backup.
+        let cases: Vec<(str, Vec<str>, bool)> = [
+            ("add", ["*** Add File: subject.txt", "+added"], false),
+            ("update", ["*** Update File: subject.txt", "@@", "-original", "+updated"], true),
+            ("delete", ["*** Delete File: subject.txt"], true),
+            ("move", ["*** Update File: subject.txt", "*** Move to: moved.txt"], true),
+        ]
+        for (name, first, keeps_backup) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let subject = std.path.join(dir, "subject.txt")
+                if name != "add" {
+                    put(subject, "original\n")?
+                }
+                let last = std.path.join(dir, "final.txt")
+                put(last, "final\n")?
+                let body = first.clone()
+                body.push("*** Delete File: final.txt")
+                let e = hooked_err(dir, body, mut background_cx()) { ev =>
+                    if ev is .PatchActionValidated { index: 1u64 } { replace_then_fail(dir, subject, "injected later commit failure") } else { .Continue }
+                }
+                assert (name.clone(), std.text.contains(e.message, "injected later commit failure (rollback failed: ")) == (name.clone(), true)
+                assert read_back(subject)? == "concurrent\n"
+                assert read_back(last)? == "final\n"
+                assert missing(std.path.join(dir, "moved.txt"))
+                let backups = backups_of(dir, "subject.txt")?
+                if keeps_backup {
+                    assert (name.clone(), backups.len()) == (name.clone(), 1u64)
+                    assert std.text.contains(e.message, "original backup preserved at ")
+                    assert std.text.contains(e.message, backups[0])
+                    assert read_back(std.path.join(dir, backups[0]))? == "original\n"
+                    assert names_like(dir, ".subject.txt.", ".tmp")?.len() == 1u64
+                } else {
+                    assert backups == []
+                }
+            }?
+        }
+    }
+}
+
+test "apply patch detects a same-metadata content change after validation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put(path, "alpha\n")?
+            let e = hooked_err(dir, ["*** Update File: sample.txt", "@@", "-alpha", "+ALPHA"], mut background_cx()) { ev =>
+                if ev is .PatchActionValidated { index: 0u64 } { step(rewrite_keeping_mtime(path, "racer\n")) } else { .Continue }
+            }
+            assert std.text.contains(e.message, "file changed during")
+            assert read_back(path)? == "racer\n"
+        }?
+    }
+}
+
+test "apply patch rejects a concurrent chmod of the source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.r#test.with_temp_dir("fsops") { dir =>
+            let path = std.path.join(dir, "sample.txt")
+            put_mode(path, "original\n", 0o644u32)?
+            let e = hooked_err(dir, ["*** Update File: sample.txt", "@@", "-original", "+updated"], mut background_cx()) { ev =>
+                if ev is .PatchAfterStage {
+                    return step(try { chmod(path, 0o600u32)?; .Ok(()) } catch { _ => .Err("chmod failed") })
+                }
+                .Continue
+            }
+            assert std.text.contains(e.message, "file changed during patch")
+            assert read_back(path)? == "original\n"
+            assert mode_bits(path)? == 0o600u32
+        }?
+    }
+}
+
+test "apply patch preserves a source replaced before commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("update", ["*** Update File: sample.txt", "@@", "-original", "+updated"]),
+            ("delete", ["*** Delete File: sample.txt"]),
+            ("move", ["*** Update File: sample.txt", "*** Move to: moved.txt"]),
+        ]
+        for (name, body) in cases {
+            std.r#test.with_temp_dir("fsops") { dir =>
+                let path = std.path.join(dir, "sample.txt")
+                put(path, "original\n")?
+                let e = hooked_err(dir, body.clone(), mut background_cx()) { ev =>
+                    if ev is .PatchAfterStage { step(replace_by_rename(dir, path, "concurrent\n", 0o644u32)) } else { .Continue }
+                }
+                assert (name.clone(), std.text.contains(e.message, "file changed during patch")) == (name.clone(), true)
+                assert read_back(path)? == "concurrent\n"
+                assert missing(std.path.join(dir, "moved.txt"))
+            }?
+        }
+    }
+}

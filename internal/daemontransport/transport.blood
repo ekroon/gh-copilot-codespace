@@ -1,0 +1,131 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Transports start the daemon somewhere and return a byte stream speaking daemonproto frames.
+// Go: internal/daemontransport/transport.go.
+
+/// Returned by transports that are seams for future work (devcontainer, WSL).
+pub const not_implemented: str = "daemontransport: not implemented"
+
+/// Bytes of daemon stderr retained for terminal errors. Bounded so a noisy daemon cannot grow the
+/// client's memory.
+pub const stderr_tail_limit: u64 = 8192
+
+/// How long `Stream.close` waits for the daemon to exit after stdin closes before killing it.
+pub const close_wait_ns: u64 = 2000000000
+
+@derive(std.Eq, std.Show)
+pub struct TransportError {
+    pub message: str
+}
+
+/// Reports why a daemon process exited without the client asking it to: the wait status and the
+/// retained tail of its stderr.
+@derive(std.Eq, std.Show)
+pub struct TerminalProcessError {
+    pub transport: str = ""
+    /// Go's `exec.ExitError` text ("exit status 3", "signal: killed"); empty for a clean exit.
+    pub wait_error: str = ""
+    /// The exit code, `-1` when a signal ended the process, `.None` when unknown.
+    pub exit_code: Option<i64> = .None
+    pub stderr: str = ""
+}
+
+pub fn TerminalProcessError.message(e: TerminalProcessError) -> str {
+    let out = "daemontransport: "
+    if !e.transport.is_empty() {
+        out.push(e.transport)
+        out.push(" ")
+    }
+    out.push("daemon process exited")
+    if !e.wait_error.is_empty() {
+        out.push(": ")
+        out.push(e.wait_error)
+    }
+    if !e.stderr.is_empty() {
+        out.push(": stderr: ")
+        out.push(e.stderr)
+    }
+    out
+}
+
+/// Keeps the last `limit` bytes written to a daemon's stderr and how many bytes were seen in total.
+pub struct StderrTail {
+    limit: u64,
+    buf: std.bytes.Bytes,
+    written: u64,
+}
+
+pub fn StderrTail.new(limit: u64) -> StderrTail {
+    StderrTail { limit, buf: std.bytes.Bytes.new(), written: 0u64 }
+}
+
+pub fn StderrTail.append(mut t: StderrTail, p: [u8]) {
+    if t.limit == 0u64 {
+        return
+    }
+    t.written = t.written + p.len
+    if p.len >= t.limit {
+        t.buf.clear()
+        t.buf.push_bytes(p[p.len - t.limit..p.len])
+        return
+    }
+    t.buf.push_bytes(p)
+    if t.buf.len() > t.limit {
+        let excess = t.buf.len() - t.limit
+        t.buf.consume(excess)
+    }
+}
+
+/// The retained tail, trimmed, prefixed with `...` when earlier output was dropped.
+pub fn StderrTail.text(t: StderrTail) -> str {
+    if t.buf.len() == 0u64 {
+        return ""
+    }
+    let tail = std.text.trim(std.text.from_utf8_lossy(t.buf.view_of()))
+    if tail.is_empty() {
+        return ""
+    }
+    if t.written > t.buf.len() {
+        return "...$tail"
+    }
+    tail
+}
+
+
+/// The remote shell command that starts the daemon from the deployed helper at `remote_path`.
+pub fn daemon_remote_command(remote_path: str) -> str {
+    "${std.os.shell_quote(remote_path)} daemon"
+}
+
+/// Renders an exit status the way Go's `exec.ExitError` does.
+pub fn wait_error_text(exit: std.sys.Exit) -> str {
+    match exit {
+        std.sys.Exit.Code { code } => if code == 0u8 { "" } else { "exit status $code" },
+        std.sys.Exit.Signal { number } => "signal: ${gh_copilot_codespace.gotext.signal(number)}",
+        std.sys.Exit.Unknown => "",
+    }
+}
+
+pub fn exit_code_of(exit: std.sys.Exit) -> Option<i64> {
+    match exit {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        std.sys.Exit.Signal { .. } => .Some(-1),
+        std.sys.Exit.Unknown => .None,
+    }
+}
+
+/// Starts daemons for one kind of target. Production uses `Transport.Ssh`; tests supply scripted
+/// in-memory layers.
+pub service Transport {
+    /// Short transport name used in errors ("ssh", "local").
+    fn name() -> str;
+    /// Prepares the helper binary on the target and returns its path there.
+    fn deploy() -> str fails { TransportError };
+    /// Starts `<remote_path> daemon` on the target. The stream belongs to the caller.
+    fn spawn(remote_path: str) -> Stream fails { TransportError };
+    /// Refreshes transport state (wakes a stopped Codespace) before a reconnect. Go's `Recoverer`;
+    /// transports without one implement it as a no-op.
+    fn recover() fails { TransportError };
+    /// Releases transport-level resources. Called once by the client's `close`.
+    fn close();
+}

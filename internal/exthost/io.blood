@@ -1,0 +1,80 @@
+namespace gh_copilot_codespace.exthost
+
+// The extension host's byte streams: request bytes in, response lines out and diagnostics to
+// stderr (Go passes `in io.Reader`, `out io.Writer` and `os.Stderr`).
+
+@derive(std.Eq, std.Show)
+pub struct HostIoError {
+    pub message: str
+}
+
+/// The host's stdio. `read_chunk` returns an empty vector at end of input; `close_output` is
+/// Go's shutdown `out.Close()`, which unblocks a writer stuck on a full pipe.
+pub shareable service HostIo {
+    fn read_chunk() -> Vec<u8> fails { HostIoError };
+    fn write_line(line: str) fails { HostIoError };
+    fn close_output();
+    fn log(line: str);
+}
+
+/// Process stdin/stdout/stderr. Standard output cannot be closed early: the process exit does it.
+pub layer HostIo.Stdio: HostIo needs { std.sys.Stdio } {
+    fn read_chunk() -> Vec<u8> fails { HostIoError } {
+        let buf = std.bytes.Bytes.new()
+        try {
+            let _ = std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { kind, path } => fail HostIoError { message: "read ${if path.is_empty() { "/dev/stdin" } else { path }}: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+        buf.into_vec()
+    }
+    fn write_line(line: str) fails { HostIoError } {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail HostIoError { message: "write /dev/stdout: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+        }
+    }
+    fn close_output() {}
+    fn log(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// In-process streams for tests: `input` carries raw chunks (closing it is end of input),
+/// `output` receives each response line and `logs` each diagnostic line. `close_output` closes
+/// `output`, so a pending or later write fails like Go's write to a closed pipe.
+pub layer HostIo.Channels(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<str>, logs: std.sync.Channel<str>): HostIo {
+    fn read_chunk() -> Vec<u8> fails { HostIoError } {
+        recv_chunk(input)
+    }
+    fn write_line(line: str) fails { HostIoError } {
+        send_line(output, line)?
+    }
+    fn close_output() {
+        output.close()
+    }
+    fn log(line: str) {
+        let _ = logs.send(line.clone())
+    }
+}
+
+priv fn recv_chunk(input: std.sync.Channel<Vec<u8>>) -> Vec<u8> {
+    try {
+        input.recv()?
+    } catch {
+        std.sync.ChannelClosed {} => Vec.new<u8>(),
+    }
+}
+
+priv fn send_line(output: std.sync.Channel<str>, line: str) fails { HostIoError } {
+    let delivered = match output.send(line.clone()) {
+        .Ok { .. } => true,
+        .Err { .. } => false,
+    }
+    // A send blocked on an unread channel returns once `close_output` closes it, like Go's
+    // write that fails when a stuck pipe is closed.
+    if !delivered || output.is_closed() {
+        fail HostIoError { message: "io: read/write on closed pipe" }
+    }
+}

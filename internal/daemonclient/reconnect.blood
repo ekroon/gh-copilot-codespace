@@ -1,0 +1,468 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Dialing, handshakes, lazy reconnects and Close. Go: executor.go Dial/Close and reconnect.go.
+//
+// Go runs one shared reconnect in a goroutine that callers wait on. Here the caller that finds the
+// connection gone runs the reconnect itself inside a `defer` block, which masks its own task's
+// cancellation, so a caller giving up never aborts the shared attempt; other callers poll the
+// `reconnecting` flag and may give up on their own.
+
+/// Why the handshake ended.
+priv enum HelloOutcome {
+    Ready { stream: gh_copilot_codespace.daemontransport.Stream, verbs: Vec<str>, leftover: std.bytes.Bytes },
+    Failed { message: str },
+}
+
+/// A connected but not yet published generation, or why connecting failed.
+priv enum ConnectOutcome {
+    Ready { gen: Generation },
+    Failed { message: str },
+}
+
+/// The result of looking for a live generation. Go: obtainConnection.
+priv enum Obtained {
+    Ready { gen: u64 },
+    Closed,
+    Canceled,
+    Failed { message: str },
+}
+
+priv enum ObtainStep {
+    Live { gen: u64 },
+    Closed,
+    Wait,
+    Cooldown { remaining_ns: u64, err: str },
+    Exhausted { err: str },
+    Reconnect,
+}
+
+/// Deploys the helper, spawns the daemon and completes the handshake. A failure leaves the
+/// transport open (Go: Dial does not close it); deploy and spawn errors pass through verbatim.
+pub fn dial(timeouts: Timeouts) -> Client needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } fails { gh_copilot_codespace.remote.RemoteError } {
+    let remote_path = try {
+        gh_copilot_codespace.daemontransport.Transport.deploy()?
+    } catch {
+        gh_copilot_codespace.daemontransport.TransportError { message } => fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: message.clone() },
+    }
+    let state = std.sync.Shared.new_mutex(ClientState {
+        transport_name: gh_copilot_codespace.daemontransport.Transport.name(),
+        remote_path: remote_path,
+        workdir: "",
+        timeouts: timeouts,
+        closed: false,
+        transport_closed: false,
+        reconnecting: false,
+        reconnect_failures: 0u64,
+        last_reconnect_err: "",
+        cooldown_until_ns: 0u64,
+        next_id: 0u64,
+        next_generation: 0u64,
+        current: 0u64,
+        gens: Vec.new<Generation>(),
+        pending: std.Map.new<u64, Slot>(),
+    })
+    let message = dial_connect(state)
+    if message.is_empty() {
+        return Client { state }
+    }
+    state.release_mutex_with { move s => drop_state(move s) }
+    fail gh_copilot_codespace.remote.RemoteError.Unavailable { message: message }
+}
+
+/// Connects the first generation and publishes it; returns the failure text, "" on success.
+priv fn dial_connect(h: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> str needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let outcome = connect(h, 0u64)
+    match move outcome {
+        ConnectOutcome.Failed { message } => message.clone(),
+        ConnectOutcome.Ready { gen } => {
+            let leftover = h.with_mutex { mut s => publish_first(mut s, move gen) }
+            if leftover {
+                route_published(h)
+            }
+            ""
+        },
+    }
+}
+
+priv fn publish_first(mut s: ClientState, move gen: Generation) -> bool {
+    let id = gen.id
+    let has_leftover = gen.buffer.len() > 0u64
+    s.gens.push(move gen)
+    s.current = id
+    has_leftover
+}
+
+/// Routes whatever arrived right behind the hello.
+priv fn route_published(h: view std.sync.Shared<std.sync.Mutex<ClientState>>) needs { std.Log } {
+    let logs = h.with_mutex { mut s => route_current(mut s) }
+    for line in logs {
+        std.Log.warn(line)
+    }
+}
+
+priv fn route_current(mut s: ClientState) -> Vec<str> {
+    let logs = Vec.new<str>()
+    if gen_index(s, s.current) is .Some(i) {
+        route_buffer(mut s, i, mut logs)
+    }
+    logs
+}
+
+/// Spawns a daemon and waits for its hello. `deadline_ns` (0 = none) bounds a reconnect. Go:
+/// connect.
+priv fn connect(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, deadline_ns: u64) -> ConnectOutcome needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let remote_path = h.with_mutex { s => s.remote_path.clone() }
+    let st = try {
+        gh_copilot_codespace.daemontransport.Transport.spawn(remote_path)?
+    } catch {
+        gh_copilot_codespace.daemontransport.TransportError { message } => return ConnectOutcome.Failed { message: message.clone() },
+    }
+    let (id, hello_ns) = h.with_mutex { mut s => {
+        s.next_generation = s.next_generation + 1u64
+        (s.next_generation, s.timeouts.hello_ns)
+    } }
+    let hello_wait = if hello_ns <= 0 { 10000000000u64 } else { hello_ns.to_u64() }
+    let outcome = handshake(h, move st, std.sys.Clock.now() + hello_wait, deadline_ns)
+    match move outcome {
+        HelloOutcome.Failed { message } => ConnectOutcome.Failed { message: message.clone() },
+        HelloOutcome.Ready { stream, verbs, leftover } => ConnectOutcome.Ready { gen: new_generation(id, move verbs, move stream, move leftover, std.sys.Clock.now()) },
+    }
+}
+
+/// What the first line of a fresh stream turned out to be.
+priv enum FirstLine {
+    Pending,
+    Frame { frame: gh_copilot_codespace.daemonproto.Frame },
+    Bad { message: str },
+}
+
+/// Waits for the daemon hello and validates protocol version and filesystem capabilities. Go:
+/// handshake.
+priv fn handshake(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, move st: gh_copilot_codespace.daemontransport.Stream, hello_deadline: u64, deadline_ns: u64) -> HelloOutcome needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let first = first_line(mut buf)
+        match move first {
+            FirstLine.Frame { frame } => {
+                let problem = hello_problem(frame)
+                if !problem.is_empty() {
+                    st.close()
+                    return HelloOutcome.Failed { message: problem }
+                }
+                return HelloOutcome.Ready { stream: move st, verbs: frame.verbs.clone(), leftover: move buf }
+            },
+            FirstLine.Bad { message } => {
+                st.close()
+                return HelloOutcome.Failed { message: "daemonclient: daemon exited before hello: $message" }
+            },
+            FirstLine.Pending => {},
+        }
+        if (h.with_mutex { s => s.closed }) {
+            st.close()
+            return HelloOutcome.Failed { message: "context canceled" }
+        }
+        let now = std.sys.Clock.now()
+        if deadline_ns != 0u64 && now >= deadline_ns {
+            st.close()
+            return HelloOutcome.Failed { message: "context deadline exceeded" }
+        }
+        if now >= hello_deadline {
+            st.close()
+            return HelloOutcome.Failed { message: "daemonclient: timed out waiting for daemon hello" }
+        }
+        let wait = std.num.min(gh_copilot_codespace.daemontransport.read_step_ns * 5u64, hello_deadline - now)
+        match st.read_within(wait) {
+            gh_copilot_codespace.daemontransport.ReadOutcome.Data { bytes } => buf.push_bytes(bytes.view_of()),
+            gh_copilot_codespace.daemontransport.ReadOutcome.Timeout => {},
+            gh_copilot_codespace.daemontransport.ReadOutcome.Interrupted => {
+                st.close()
+                return HelloOutcome.Failed { message: "context canceled" }
+            },
+            gh_copilot_codespace.daemontransport.ReadOutcome.Eof => {
+                let recorded = if has_partial_frame(buf) { "daemonproto: decode frame: unexpected EOF" } else { "EOF" }
+                let terminal = st.close_with_cause(false, terminal_cause_grace_ns)
+                return HelloOutcome.Failed { message: "daemonclient: daemon exited before hello: ${cause_text(recorded, true, terminal)}" }
+            },
+            gh_copilot_codespace.daemontransport.ReadOutcome.Failed { message } => {
+                let recorded = "daemonproto: decode frame: $message"
+                let terminal = st.close_with_cause(false, terminal_cause_grace_ns)
+                return HelloOutcome.Failed { message: "daemonclient: daemon exited before hello: ${cause_text(recorded, is_closed_stream_symptom(recorded), terminal)}" }
+            },
+        }
+    }
+}
+
+/// Decodes the first non-blank line of `buf`, consuming it.
+priv fn first_line(mut buf: std.bytes.Bytes) -> FirstLine {
+    loop {
+        let .Some(nl) = std.bytes.find_byte_opt(buf.view_of(), 10u8) else { return FirstLine.Pending }
+        let line = try { buf.to_str_range(0u64, nl)? } catch { std.Malformed => return FirstLine.Bad { message: "daemonproto: decode frame: invalid UTF-8 in frame" } }
+        buf.consume(nl + 1u64)
+        if !line.trim().is_empty() {
+            return try {
+                FirstLine.Frame { frame: std.json.decode<gh_copilot_codespace.daemonproto.Frame>(line)? }
+            } catch {
+                bad => FirstLine.Bad { message: "daemonproto: decode frame: ${bad.format()}" },
+            }
+        }
+    }
+}
+
+/// Why a first frame is not an acceptable hello, "" when it is.
+priv fn hello_problem(frame: gh_copilot_codespace.daemonproto.Frame) -> str {
+    if frame.frame_type != gh_copilot_codespace.daemonproto.type_hello {
+        return "daemonclient: expected hello frame, got ${std.json.encode(frame.frame_type)}"
+    }
+    if frame.version != gh_copilot_codespace.daemonproto.protocol_version {
+        return "daemonclient: unsupported daemon protocol version ${std.json.encode(frame.version)} (want ${std.json.encode(gh_copilot_codespace.daemonproto.protocol_version)})"
+    }
+    let missing = Vec.new<str>()
+    for verb in gh_copilot_codespace.daemonproto.filesystem_verbs() {
+        if !frame.verbs.contains(verb) {
+            missing.push(verb.clone())
+        }
+    }
+    if !missing.is_empty() {
+        return "daemonclient: daemon missing required filesystem capabilities: ${std.text.join(missing, ", ")}"
+    }
+    ""
+}
+
+/// Returns a live generation other than `avoid` (0 = none), reconnecting at most
+/// `max_reconnect_attempts_per_call` times. Go: obtainConnection.
+priv fn obtain(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, avoid: u64) -> Obtained needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let attempts = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        let step = h.with_mutex { mut s => obtain_step(mut s, avoid, attempts, now) }
+        match step {
+            ObtainStep.Live { gen } => return Obtained.Ready { gen: gen },
+            ObtainStep.Closed => return Obtained.Closed,
+            ObtainStep.Wait => {
+                if std.tasks.scope_cancelled() {
+                    return Obtained.Canceled
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+            },
+            ObtainStep.Cooldown { remaining_ns, err } => return Obtained.Failed { message: "daemonclient: reconnect on cooldown for another ${(remaining_ns + 999999u64) / 1000000u64}ms: $err" },
+            ObtainStep.Exhausted { err } => return Obtained.Failed { message: err.clone() },
+            ObtainStep.Reconnect => {
+                attempts = attempts + 1u64
+                {
+                    defer { reconnect(h) }
+                }
+                if std.tasks.scope_cancelled() {
+                    return Obtained.Canceled
+                }
+            },
+        }
+    }
+}
+
+priv fn obtain_step(mut s: ClientState, avoid: u64, attempts: u64, now: u64) -> ObtainStep {
+    if s.closed {
+        return ObtainStep.Closed
+    }
+    if s.current != 0u64 && s.current != avoid && !gen_dead(s, s.current) {
+        return ObtainStep.Live { gen: s.current }
+    }
+    if s.reconnecting {
+        return ObtainStep.Wait
+    }
+    if s.cooldown_until_ns > now {
+        let err = if s.last_reconnect_err.is_empty() { "daemonclient: daemon connection is unavailable" } else { s.last_reconnect_err.clone() }
+        return ObtainStep.Cooldown { remaining_ns: s.cooldown_until_ns - now, err: err }
+    }
+    if attempts >= max_reconnect_attempts_per_call {
+        let err = if s.last_reconnect_err.is_empty() { "daemonclient: daemon connection is unstable" } else { s.last_reconnect_err.clone() }
+        return ObtainStep.Exhausted { err: err }
+    }
+    s.reconnecting = true
+    ObtainStep.Reconnect
+}
+
+/// One transport recovery, spawn and handshake; never redeploys. Go: reconnect.
+priv fn reconnect(h: view std.sync.Shared<std.sync.Mutex<ClientState>>) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let (previous, name, reconnect_ns) = h.with_mutex { s => (s.current, s.transport_name.clone(), s.timeouts.reconnect_ns) }
+    if previous != 0u64 {
+        let _ = finalize_if_possible(h, previous)
+        let cause = h.with_mutex { s => gen_cause(s, previous) }
+        std.Log.warn("daemonclient: daemon connection lost ($cause); reconnecting")
+    }
+    let budget = if reconnect_ns <= 0 { 90000000000u64 } else { reconnect_ns.to_u64() }
+    let deadline = std.sys.Clock.now() + budget
+    let recover_error = try {
+        gh_copilot_codespace.daemontransport.Transport.recover()?
+        ""
+    } catch {
+        gh_copilot_codespace.daemontransport.TransportError { message } => message.clone(),
+    }
+    if !recover_error.is_empty() {
+        record_reconnect_failure(h, "daemonclient: recover $name transport: $recover_error")
+        return
+    }
+    let outcome = connect(h, deadline)
+    match move outcome {
+        ConnectOutcome.Failed { message } => record_reconnect_failure(h, message),
+        ConnectOutcome.Ready { gen } => {
+            let id = gen.id
+            let rejected = h.with_mutex { mut s => publish(mut s, move gen) }
+            match move rejected {
+                .Some(unpublished) => drop_generation(move unpublished),
+                .None => {
+                    route_published(h)
+                    if previous != 0u64 {
+                        dispose_generation(h, previous)
+                    }
+                    let pruned = h.with_mutex { mut s => prune_generations(mut s) }
+                    pruned.drain_with { move g => drop_generation(move g) }
+                    std.Log.warn("daemonclient: reconnected to daemon (generation $id)")
+                },
+            }
+        },
+    }
+}
+
+/// Publishes a reconnected generation, or hands it back when the client closed meanwhile.
+priv fn publish(mut s: ClientState, move gen: Generation) -> Option<Generation> {
+    s.reconnecting = false
+    if s.closed {
+        return .Some(move gen)
+    }
+    let id = gen.id
+    s.gens.push(move gen)
+    s.current = id
+    s.reconnect_failures = 0u64
+    s.last_reconnect_err = ""
+    s.cooldown_until_ns = 0u64
+    .None
+}
+
+/// How many generations are kept for late cause lookups once they are settled.
+priv const retained_generations: u64 = 4
+
+/// Drops settled generations that no pending request still refers to, keeping the newest few.
+priv fn prune_generations(mut s: ClientState) -> Vec<Generation> {
+    let pruned = Vec.new<Generation>()
+    loop {
+        let settled = Vec.new<u64>()
+        for g in s.gens.view_linear() {
+            if g.finalized && g.id != s.current && g.id + retained_generations <= s.current && !slot_refers(s, g.id) {
+                settled.push(g.id)
+            }
+        }
+        if settled.is_empty() {
+            return pruned
+        }
+        let gen = settled[0]
+        let .Some(i) = gen_index(s, gen) else { return pruned }
+        match move s.gens.try_remove(i) {
+            .Some(g) => pruned.push(move g),
+            .None => return pruned,
+        }
+    }
+}
+
+priv fn slot_refers(s: ClientState, gen: u64) -> bool {
+    for slot in s.pending.values_view() {
+        if slot.gen == gen {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_reconnect_failure(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, message: str) needs { std.sys.Clock, std.Log } {
+    let now = std.sys.Clock.now()
+    h.with_mutex { mut s => {
+        s.reconnecting = false
+        s.reconnect_failures = s.reconnect_failures + 1u64
+        s.last_reconnect_err = message.clone()
+        s.cooldown_until_ns = now + reconnect_backoff_ns(s.timeouts, s.reconnect_failures).to_u64()
+    } }
+    std.Log.warn("daemonclient: daemon reconnect failed: $message")
+}
+
+/// A live generation for a new operation, reconnecting lazily. Go: connectionFor.
+priv fn connection_for(h: view std.sync.Shared<std.sync.Mutex<ClientState>>) -> Obtained needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    poll_current(h)
+    obtain(h, 0u64)
+}
+
+/// The error for a failed `connection_for`. Go: connectionFor's ConnectionLostError.
+priv fn not_obtained(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, outcome: Obtained) -> CallError {
+    match outcome {
+        Obtained.Ready { .. } => CallError.Local { message: "daemonclient: internal error: connection obtained" },
+        Obtained.Closed => CallError.Closed,
+        Obtained.Canceled => CallError.Canceled,
+        Obtained.Failed { message } => {
+            let (old, cause) = h.with_mutex { s => {
+                let dead = s.current != 0u64 && gen_dead(s, s.current)
+                (s.current, if dead { gen_cause(s, s.current) } else { "" })
+            } }
+            CallError.NotSent { lost: gh_copilot_codespace.remote.ConnectionLost {
+                cause: cause,
+                reconnected: false,
+                reconnect_error: message.clone(),
+                outcome_unknown: false,
+                old_generation: old,
+                new_generation: 0u64,
+            } }
+        },
+    }
+}
+
+/// Restores a connection after generation `gen` died and reports the outcome; the interrupted
+/// operation is never replayed. Go: connectionLost.
+priv fn connection_lost(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, cause: str, unknown: bool) -> gh_copilot_codespace.remote.ConnectionLost needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let lost = gh_copilot_codespace.remote.ConnectionLost {
+        cause: cause.clone(),
+        reconnected: false,
+        reconnect_error: "",
+        outcome_unknown: unknown,
+        old_generation: gen,
+        new_generation: 0u64,
+    }
+    match obtain(h, gen) {
+        Obtained.Ready { gen: next } => {
+            lost.reconnected = true
+            lost.new_generation = next
+        },
+        Obtained.Closed => lost.reconnect_error = err_closed,
+        Obtained.Canceled => lost.reconnect_error = "context canceled",
+        Obtained.Failed { message } => lost.reconnect_error = message.clone(),
+    }
+    lost
+}
+
+/// Disposes the current generation, prevents further reconnects and closes the transport exactly
+/// once; safe to call repeatedly and while another task reconnects. Go: Close.
+pub fn Client.close(c: Client) needs { gh_copilot_codespace.daemontransport.Transport, std.sys.Process, std.sys.Clock, std.Log } {
+    let h = c.state
+    let first = h.with_mutex { mut s => {
+        let was_closed = s.closed
+        s.closed = true
+        if was_closed { std.u64.MAX } else { s.current }
+    } }
+    if first == std.u64.MAX {
+        return
+    }
+    if first != 0u64 {
+        dispose_generation(h, first)
+    }
+    while (h.with_mutex { s => s.reconnecting }) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    let published = h.with_mutex { s => s.current }
+    if published != 0u64 && published != first {
+        dispose_generation(h, published)
+    }
+    let close_transport = h.with_mutex { mut s => {
+        let todo = !s.transport_closed
+        s.transport_closed = true
+        todo
+    } }
+    if close_transport {
+        gh_copilot_codespace.daemontransport.Transport.close()
+    }
+}

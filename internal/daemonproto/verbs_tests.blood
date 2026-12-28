@@ -1,0 +1,20 @@
+namespace gh_copilot_codespace.daemonproto
+
+test "create_file omits allow_overwrite unless set" {
+    let plain = CreateFileParams { path: "/a", content: "x" }
+    assert std.json.encode(plain) == "{\"path\":\"/a\",\"content\":\"x\"}"
+    let overwrite = CreateFileParams { path: "/a", content: "x", allow_overwrite: .Some(true) }
+    assert std.json.encode(overwrite) == "{\"path\":\"/a\",\"content\":\"x\",\"allow_overwrite\":true}"
+}
+
+test "run_bash result keeps the Go wire names" {
+    let decoded = std.json.decode<RunBashResult>("{\"stdout\":\"hi\",\"stderr\":\"\",\"exit_code\":3}")?
+    assert decoded == RunBashResult { stdout: "hi", stderr: "", exit_code: 3 }
+}
+
+test "wait_session params round-trip" {
+    let params = WaitSessionParams { session_id: "copilot-1", timeout_ms: 2500 }
+    let line = std.json.encode(params)
+    assert line == "{\"session_id\":\"copilot-1\",\"timeout_ms\":2500}"
+    assert std.json.decode<WaitSessionParams>(line)? == params
+}

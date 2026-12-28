@@ -1,0 +1,138 @@
+namespace gh_copilot_codespace.codespaceenv
+
+/// Codespaces refreshes these base64-encoded secrets (including `GITHUB_TOKEN`) while a
+/// Codespace runs; a long-lived process must re-read them instead of trusting its startup env.
+pub const secrets_path: str = "/workspaces/.codespaces/shared/.env-secrets"
+
+const dotcom_api_url: str = "https://api.github.com"
+const dotcom_server_url: str = "https://github.com"
+const max_secret_line_bytes: u64 = 1024 * 1024
+
+/// Shell prelude that refreshes the Codespaces secrets in a remote shell.
+pub fn build_shell_bootstrap() -> str {
+    build_shell_bootstrap_from_path(secrets_path)
+}
+
+/// `build_shell_bootstrap` reading the secrets from `path`.
+pub fn build_shell_bootstrap_from_path(path: str) -> str {
+    let quoted_path = std.os.shell_quote(path)
+    let server = std.os.shell_quote(dotcom_server_url)
+    let api = std.os.shell_quote(dotcom_api_url)
+    std.text.join([
+        "if [ -f $quoted_path ]; then",
+        r#"while IFS= read -r line || [ -n "$line" ]; do
+key="$(printf '%s' "$line" | sed 's/=.*//')"
+value="$(printf '%s' "$line" | sed 's/^[^=]*=//')"
+if [ -n "$key" ]; then
+decoded="$(printf '%s' "$value" | base64 --decode 2>/dev/null)"
+if [ $? -ne 0 ]; then
+decoded="$(printf '%s' "$value" | base64 -D 2>/dev/null)" || continue
+fi
+case "$key" in
+GITHUB_TOKEN|GH_TOKEN) export "$key=$decoded" 2>/dev/null ;;
+*) printenv "$key" >/dev/null 2>&1 || export "$key=$decoded" 2>/dev/null ;;
+esac
+fi"#,
+        "done < $quoted_path",
+        "true",
+        "fi",
+        r#"if [ -z "${GITHUB_SERVER_URL:-}" ]; then
+api_url="${GITHUB_API_URL:-}"
+api_url="${api_url%/}"
+if [ -z "$api_url" ]; then"#,
+        "export GITHUB_SERVER_URL=$server",
+        "elif [ \"$$api_url\" = $api ]; then",
+        "export GITHUB_SERVER_URL=$server",
+        r#"elif [ "${api_url%/api/v3}" != "$api_url" ]; then
+export GITHUB_SERVER_URL="${api_url%/api/v3}"
+else
+export GITHUB_SERVER_URL="$api_url"
+fi
+fi
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+export GH_TOKEN="$GITHUB_TOKEN"
+elif [ -n "${GH_TOKEN:-}" ]; then
+export GITHUB_TOKEN="$GH_TOKEN"
+fi"#,
+    ], "\n")
+}
+
+/// `ApplyProcessBootstrapFromPath` against `env`. Blood has no process-wide `setenv`, so
+/// long-lived processes keep an explicit environment and hand it to every child they spawn.
+/// Tokens always refresh, other secrets only fill gaps, and the two token names mirror each other.
+pub fn apply_bootstrap(mut env: std.OrderedMap<str, str>, secrets: view Map<str, str>) {
+    for (key, value) in secrets.entries() {
+        if should_overwrite_existing(key) || !env.contains(key) {
+            let _ = env.replace(key.clone(), value.clone())
+        }
+    }
+    let github_token = env.get_cloned("GITHUB_TOKEN") ?? ""
+    let gh_token = env.get_cloned("GH_TOKEN") ?? ""
+    if !github_token.is_empty() {
+        let _ = env.replace("GH_TOKEN", github_token)
+    } else if !gh_token.is_empty() {
+        let _ = env.replace("GITHUB_TOKEN", gh_token)
+    }
+    if (env.get_cloned("GITHUB_SERVER_URL") ?? "").is_empty() {
+        let api = env.get_cloned("GITHUB_API_URL") ?? ""
+        let _ = env.replace("GITHUB_SERVER_URL", github_server_url(api))
+    }
+}
+
+/// `ProcessBootstrapKeysFromPath`: the names the bootstrap refreshes, including the derived
+/// GitHub authentication variables, sorted.
+pub fn bootstrap_keys(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let keys: Vec<str> = ["GITHUB_API_URL", "GITHUB_SERVER_URL", "GITHUB_TOKEN", "GH_TOKEN"]
+    for key in load_secrets(path).keys() {
+        if !keys.contains(key) {
+            keys.push(key.clone())
+        }
+    }
+    std.slice.sort(mut keys)
+    keys
+}
+
+/// Decoded secrets; a missing or unreadable file has none.
+pub fn load_secrets(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return Map.new() }
+    parse_secrets(std.text.from_utf8_lossy(data))
+}
+
+/// Parses `KEY=<base64>` lines, skipping lines without a key or with invalid base64. Like Go's
+/// line scanner, an over-long line ends the scan.
+priv fn parse_secrets(text: str) -> Map<str, str> {
+    let secrets: Map<str, str> = Map.new()
+    for raw in std.text.split(text, "\n") {
+        if raw.len() > max_secret_line_bytes {
+            break
+        }
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        let pair = try { line.split_once("=")? } catch { std.NotFound {} => continue }
+        if pair.before.is_empty() {
+            continue
+        }
+        let decoded = try { std.enc.base64_decode_vec(pair.after, .Standard)? } catch { std.Malformed { .. } => continue }
+        secrets.insert(pair.before, std.text.from_utf8_lossy(decoded))
+    }
+    secrets
+}
+
+priv fn should_overwrite_existing(key: str) -> bool {
+    key == "GITHUB_TOKEN" || key == "GH_TOKEN"
+}
+
+/// Derives the web server URL from a GitHub API URL; GHES APIs end in `/api/v3`.
+priv fn github_server_url(api_url: str) -> str {
+    let api = api_url.clone()
+    while api.ends_with("/") {
+        api = api[..api.len() - 1].clone()
+    }
+    if api.is_empty() || api == dotcom_api_url {
+        return dotcom_server_url
+    }
+    if api.ends_with("/api/v3") {
+        return api[..api.len() - 7].clone()
+    }
+    api
+}
+

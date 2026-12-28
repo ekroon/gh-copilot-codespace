@@ -1,0 +1,646 @@
+namespace gh_copilot_codespace.exthost
+
+// Go native_status.go: the remote-native status line. A sampler task pins one Codespace and
+// writes a private cache file once per second from a passive query over the live daemon
+// connection; the `native-status` renderer only reads that cache.
+
+/// Names the cache file the sampler writes and the status line command reads.
+pub const STATUS_FILE_ENV: str = "COPILOT_CODESPACE_STATUS_FILE"
+
+priv const space_char: std.text.Char = 32
+priv const status_interval_ns: u64 = 1000000000
+priv const status_timeout_ns: u64 = 2000000000
+priv const status_max_age_ns: i64 = 30000000000
+priv const status_max_bytes: u64 = 16384
+
+/// Only Git metadata: no index refresh, diff or worktree scan. `symbolic-ref` exits 1 for a
+/// detached HEAD, but other failures must not become a success.
+pub const STATUS_GIT_QUERY: str = "git --no-optional-locks symbolic-ref --quiet --short HEAD || {\n\tcode=$$?\n\t[ \"$$code\" -eq 1 ] || exit \"$$code\"\n\tcommit=$$(git --no-optional-locks rev-parse --verify --short HEAD) || exit $$?\n\tprintf 'detached@%s\\n' \"$$commit\"\n}"
+
+/// One cache record (Go `nativeStatusCache`). A branch is usable only with a fresh `checked_at`
+/// and no error; every record keeps the pinned identity.
+@derive(std.Eq, std.Show)
+pub struct StatusCache {
+    pub version: i64 = 1,
+    pub alias: str = "",
+    pub name: str = "",
+    pub cwd: str = "",
+    /// `.None` is Go's zero time.
+    pub checked_at: Option<std.time.Timestamp> = .None,
+    pub branch: str = "",
+    pub error: str = "",
+}
+
+priv fn gq(s: str) -> str {
+    gh_copilot_codespace.extension.go_quote(s)
+}
+
+/// Encodes the record like Go's `json.NewEncoder(file).Encode(status)`, newline included.
+pub fn StatusCache.json(s: view StatusCache) -> str {
+    let checked = match s.checked_at {
+        .Some(t) => std.time.format_rfc3339(t),
+        .None => "0001-01-01T00:00:00Z",
+    }
+    let out = "{\"version\":${s.version},\"alias\":${gq(s.alias)},\"name\":${gq(s.name)},\"cwd\":${gq(s.cwd)},\"checkedAt\":${gq(checked)}"
+    if !s.branch.is_empty() {
+        out = "$out,\"branch\":${gq(s.branch)}"
+    }
+    if !s.error.is_empty() {
+        out = "$out,\"error\":${gq(s.error)}"
+    }
+    "$out}\n"
+}
+
+/// Decodes a cache file like Go's `json.Unmarshal` into `nativeStatusCache`: fields match
+/// case-insensitively, the last duplicate wins, `null` leaves a field unchanged and unknown
+/// members are ignored. `.None` is any unmarshal error.
+pub fn decode_status_cache(data: [u8]) -> Option<StatusCache> {
+    let value = try {
+        std.json.Value.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let status = StatusCache { version: 0 }
+    let failed = false
+    match value {
+        std.json.Value.Null => {},
+        std.json.Value.Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i).lower()
+                let v = std.buf.get(values, i)
+                if key == "version" {
+                    match v {
+                        std.json.Value.Null => {},
+                        std.json.Value.Number { value } => {
+                            match go_int(value.text) {
+                                .Some(n) => status.version = n,
+                                .None => failed = true,
+                            }
+                        },
+                        _ => failed = true,
+                    }
+                } else if key == "checkedat" {
+                    match v {
+                        std.json.Value.Null => {},
+                        std.json.Value.Str { value } => {
+                            let parsed = try {
+                                Option.Some(std.time.parse_rfc3339(value)?)
+                            } catch {
+                                std.Malformed { .. } => Option.None<std.time.Timestamp>,
+                            }
+                            match parsed {
+                                .Some(t) => status.checked_at = .Some(t),
+                                .None => return .None,
+                            }
+                        },
+                        _ => return .None,
+                    }
+                } else if key == "alias" || key == "name" || key == "cwd" || key == "branch" || key == "error" {
+                    match v {
+                        std.json.Value.Null => {},
+                        std.json.Value.Str { value } => {
+                            if key == "alias" {
+                                status.alias = value.clone()
+                            } else if key == "name" {
+                                status.name = value.clone()
+                            } else if key == "cwd" {
+                                status.cwd = value.clone()
+                            } else if key == "branch" {
+                                status.branch = value.clone()
+                            } else {
+                                status.error = value.clone()
+                            }
+                        },
+                        _ => failed = true,
+                    }
+                }
+            }
+        },
+        _ => return .None,
+    }
+    if failed {
+        return .None
+    }
+    .Some(status)
+}
+
+/// A JSON number Go decodes into `int`: an integer literal within `i64`.
+priv fn go_int(text: str) -> Option<i64> {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        return .None
+    }
+    try {
+        Option.Some(std.text.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None<i64>,
+        std.Overflow {} => Option.None<i64>,
+    }
+}
+
+/// Go `nativeStatusText`: strips terminal escape sequences, turns whitespace into spaces, drops
+/// control and format characters, collapses runs of spaces and keeps at most `limit` characters.
+pub fn status_text(text: str, limit: u64) -> str {
+    let chars = Vec.new<std.text.Char>()
+    for c in std.text.chars(text) {
+        chars.push(c)
+    }
+    let kept = Vec.new<std.text.Char>()
+    let i = 0u64
+    while i < chars.len() {
+        let n = escape_len(chars, i)
+        if n > 0 {
+            i = i + n
+            continue
+        }
+        let c = chars[i]
+        if std.text.is_whitespace(c) {
+            kept.push(space_char)
+        } else if !is_control(c) && !is_format(c) {
+            kept.push(c)
+        }
+        i = i + 1
+    }
+    let words = Vec.new<str>()
+    let word = ""
+    for c in kept {
+        if c == space_char {
+            if !word.is_empty() {
+                words.push(word)
+                word = ""
+            }
+        } else {
+            std.text.push_char(mut word, c)
+        }
+    }
+    if !word.is_empty() {
+        words.push(word)
+    }
+    let joined = std.text.join(words, " ")
+    if std.text.char_count(joined) <= limit {
+        return joined
+    }
+    let out = ""
+    let count = 0u64
+    for c in std.text.chars(joined) {
+        if count == limit {
+            break
+        }
+        std.text.push_char(mut out, c)
+        count = count + 1
+    }
+    "$out…"
+}
+
+/// The length of the escape sequence at `at`, or 0. Mirrors Go's leftmost-first alternation
+/// `(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[@-~]`.
+priv fn escape_len(chars: view Vec<std.text.Char>, at: u64) -> u64 {
+    let c = chars[at]
+    if c == 155 {
+        return csi_tail(chars, at + 1, at)
+    }
+    if c != 27 {
+        return 0
+    }
+    let n = chars.len()
+    if at + 1 < n && chars[at + 1] == 91 {
+        let csi = csi_tail(chars, at + 2, at)
+        if csi > 0 {
+            return csi
+        }
+    }
+    if at + 1 < n && chars[at + 1] == 93 {
+        let j = at + 2
+        while j < n && chars[j] != 7 && chars[j] != 27 {
+            j = j + 1
+        }
+        if j < n && chars[j] == 7 {
+            return j + 1 - at
+        }
+        if j + 1 < n && chars[j] == 27 && chars[j + 1] == 92 {
+            return j + 2 - at
+        }
+    }
+    let j = at + 1
+    while j < n && chars[j] >= 32 && chars[j] <= 47 {
+        j = j + 1
+    }
+    if j < n && chars[j] >= 64 && chars[j] <= 126 {
+        return j + 1 - at
+    }
+    0
+}
+
+/// Parameters, intermediates and the final byte of a CSI sequence starting at `from`.
+priv fn csi_tail(chars: view Vec<std.text.Char>, from: u64, start: u64) -> u64 {
+    let n = chars.len()
+    let j = from
+    while j < n && chars[j] >= 48 && chars[j] <= 63 {
+        j = j + 1
+    }
+    while j < n && chars[j] >= 32 && chars[j] <= 47 {
+        j = j + 1
+    }
+    if j < n && chars[j] >= 64 && chars[j] <= 126 {
+        return j + 1 - start
+    }
+    0
+}
+
+/// Go `unicode.IsControl`: the C0 and C1 control characters.
+priv fn is_control(c: std.text.Char) -> bool {
+    c < 32 || (c >= 127 && c < 160)
+}
+
+/// Go `unicode.Is(unicode.Cf, c)` (Unicode 15 format characters).
+priv fn is_format(c: std.text.Char) -> bool {
+    c == 173
+        || (c >= 1536 && c <= 1541)
+        || c == 1564
+        || c == 1757
+        || c == 1807
+        || (c >= 2192 && c <= 2193)
+        || c == 2274
+        || c == 6158
+        || (c >= 8203 && c <= 8207)
+        || (c >= 8234 && c <= 8238)
+        || (c >= 8288 && c <= 8292)
+        || (c >= 8294 && c <= 8303)
+        || c == 65279
+        || (c >= 65529 && c <= 65531)
+        || c == 69821
+        || c == 69837
+        || (c >= 78896 && c <= 78911)
+        || (c >= 113824 && c <= 113827)
+        || (c >= 119155 && c <= 119162)
+        || c == 917505
+        || (c >= 917536 && c <= 917631)
+}
+
+/// A cache read: the record and, when it cannot be trusted, why (Go `readNativeStatusCache`).
+pub struct CacheRead {
+    pub status: StatusCache,
+    pub reason: str,
+}
+
+pub fn read_status_cache(path: str) -> CacheRead needs { std.sys.Fs } {
+    let empty = StatusCache { version: 0 }
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return CacheRead { status: empty, reason: "cache unavailable; initializing or host unavailable" },
+    }
+    if !(st.kind is .File) || (st.mode & 511u16) != 384u16 {
+        return CacheRead { status: empty, reason: "cache unavailable: requires a private regular file" }
+    }
+    if st.len > status_max_bytes {
+        return CacheRead { status: empty, reason: "malformed cache" }
+    }
+    let data = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, status_max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .Invalid { "malformed cache" } else { "cache unavailable: cannot read" }
+            return CacheRead { status: empty, reason }
+        },
+    }
+    let decoded = decode_status_cache(data.view_of())
+    let .Some(status) = decoded else {
+        return CacheRead { status: empty, reason: "malformed cache" }
+    }
+    if status.version != 1 || status.checked_at is .None || (status.alias.is_empty() && status.name.is_empty()) || !std.path.is_abs(status.cwd) {
+        return CacheRead { status: empty, reason: "malformed cache" }
+    }
+    CacheRead { status, reason: "" }
+}
+
+/// Go `runNativeStatus`'s invocation error.
+@derive(std.Eq, std.Show)
+pub struct StatusUsageError {
+    pub message: str
+}
+
+/// Checks the `native-status` arguments: exactly one absolute cache path.
+pub fn status_path_arg(args: view Vec<str>) -> str fails { StatusUsageError } {
+    if args.len() != 1 || !std.path.is_abs(args[0]) {
+        fail StatusUsageError { message: "usage: native-status ABS_PATH" }
+    }
+    args[0].clone()
+}
+
+/// The status line for the cache at `path` (Go `runNativeStatus` after draining stdin).
+/// Operational cache failures render as an unknown branch with the reason.
+pub fn render_status(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let read = read_status_cache(path)
+    let status = read.status
+    let reason = read.reason
+    let checked = "checked unknown"
+    if status.checked_at is .Some(at) {
+        let age = std.time.between(at, std.sys.Clock.wall()).ns
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: floor_seconds(at.ns) })
+        checked = "checked $stamp (${age / 1000000000}s ago)"
+        if age < 0 {
+            reason = "future cache timestamp"
+            checked = "checked $stamp (future timestamp)"
+        } else if age > status_max_age_ns {
+            reason = "stale cache; host unavailable"
+        }
+    }
+    if reason.is_empty() {
+        reason = status.error.clone()
+    }
+    let branch = status_text(status.branch, 96)
+    if reason.is_empty() && branch.is_empty() {
+        reason = "branch unknown"
+    }
+    if !reason.is_empty() {
+        branch = "unknown (${status_text(reason, 140)})"
+    }
+    let target = status_text(status.alias, 64)
+    if target.is_empty() {
+        target = status_text(status.name, 64)
+    }
+    if target.is_empty() {
+        target = "unavailable"
+    }
+    let cwd = status_text(status.cwd, 180)
+    if cwd.is_empty() {
+        cwd = "unknown"
+    }
+    // Keep branch and observation age ahead of long paths on narrow terminals.
+    "remote $target | branch: $branch | $checked | cwd: $cwd\n"
+}
+
+priv fn floor_seconds(ns: i64) -> i64 {
+    let rem = ns % 1000000000
+    if rem < 0 { ns - rem - 1000000000 } else { ns - rem }
+}
+
+/// What a passive status probe saw.
+@derive(std.Eq, std.Show)
+pub enum ProbeOutcome {
+    Output { stdout: str, stderr: str, code: i64 },
+    /// The probe ran and failed (Go's error from `RunBashIfConnected`).
+    Failed { message: str },
+    /// The target cannot be queried passively; nothing was sent.
+    Unsupported { reason: str },
+}
+
+/// The passive query seam (Go's optional `connectedStatusExecutor`). It must never wake,
+/// reconnect or replay: without a live daemon connection it answers `Unsupported`.
+pub service StatusProbe {
+    fn probe(move target: gh_copilot_codespace.registry.ManagedCodespace, command: str, cwd: str, timeout_ns: u64) -> ProbeOutcome;
+}
+
+/// Queries through the pinned live daemon connection only.
+pub layer StatusProbe.Live: StatusProbe needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    fn probe(move target: gh_copilot_codespace.registry.ManagedCodespace, command: str, cwd: str, timeout_ns: u64) -> ProbeOutcome {
+        let outcome = live_probe(target, command, cwd, timeout_ns)
+        target.release()
+        outcome
+    }
+}
+
+priv fn live_probe(target: view gh_copilot_codespace.registry.ManagedCodespace, command: str, cwd: str, timeout_ns: u64) -> ProbeOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    match target.backend {
+        .Live { conn } => {
+            // Direct SSH spawns a process and transport per call: never poll through it.
+            if !conn.uses_daemon() {
+                return .Unsupported { reason: "persistent daemon unavailable; direct SSH polling disabled" }
+            }
+            try {
+                let out = conn.run_bash_if_connected(command, cwd, timeout_ns)?
+                ProbeOutcome.Output { stdout: out.stdout.clone(), stderr: out.stderr.clone(), code: out.exit_code }
+            } catch {
+                e => ProbeOutcome.Failed { message: e.message() },
+            }
+        },
+        .Fake { .. } => .Unsupported { reason: "persistent executor does not support passive status queries" },
+    }
+}
+
+/// Creating the sampler failed (Go `newNativeStatusSampler`).
+@derive(std.Eq, std.Show)
+pub struct StatusError {
+    pub message: str
+}
+
+/// Go `nativeStatusSampler`: the pinned identity captured once, before serving requests,
+/// because `remote_cd` later changes the Codespace's working directory.
+pub struct StatusSampler {
+    reg: gh_copilot_codespace.registry.Registry,
+    instance: u64,
+    pinned: StatusCache,
+    path: str,
+}
+
+/// Pins `alias` and publishes an initial "initializing" record.
+pub fn StatusSampler.new(reg: view gh_copilot_codespace.registry.Registry, alias: str, path: str) -> StatusSampler needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, HostIo } fails { StatusError } {
+    if !std.path.is_abs(path) {
+        fail StatusError { message: "native status cache must be an absolute path" }
+    }
+    let primary = try {
+        reg.resolve(alias)?
+    } catch {
+        gh_copilot_codespace.registry.RegistryError { message } => fail StatusError { message: "pinning native status: $message" },
+    }
+    let workdir = primary.current_dir()
+    let instance = primary.instance()
+    let name = primary.info.name.clone()
+    primary.release()
+    if !std.path.is_abs(workdir) || std.path.normalize(workdir) == "/" {
+        fail StatusError { message: "native status requires a connected executor and pinned remote workdir" }
+    }
+    let s = StatusSampler {
+        reg: reg.share(),
+        instance,
+        pinned: StatusCache { alias: alias.clone(), name, cwd: std.path.normalize(workdir) },
+        path: path.clone(),
+    }
+    let initial = s.pinned.clone()
+    initial.checked_at = .Some(std.sys.Clock.wall())
+    initial.error = "initializing"
+    let published = try publish_status(s.path, initial)
+    if published is .Err(e) {
+        HostIo.log("native status cache: ${e.message}")
+        s.release()
+        fail StatusError { message: "initializing native status cache: ${e.message}" }
+    }
+    s
+}
+
+pub fn StatusSampler.release(move s: StatusSampler) needs { std.sys.Process } {
+    let StatusSampler { reg, instance: _, pinned: _, path: _ } = move s
+    reg.release()
+}
+
+/// Why the pinned target can no longer be trusted, or "" (Go `targetError`).
+priv fn StatusSampler.target_error(s: view StatusSampler) -> str needs { std.sys.Process } {
+    let current = try {
+        Option.Some(s.reg.resolve(s.pinned.alias)?)
+    } catch {
+        gh_copilot_codespace.registry.RegistryError { .. } => Option.None<gh_copilot_codespace.registry.ManagedCodespace>,
+    }
+    match move current {
+        .None => "pinned target removed or disconnected",
+        .Some(cs) => {
+            let replaced = cs.instance() != s.instance
+            cs.release()
+            if replaced { "pinned target replaced; start a new native session" } else { "" }
+        },
+    }
+}
+
+/// One observation (Go `sample`): a fresh copy of the pinned record, never the previous branch.
+pub fn StatusSampler.sample(s: view StatusSampler) -> StatusCache needs { std.sys.Process, std.sys.Clock, StatusProbe } {
+    let result = s.pinned.clone()
+    result.checked_at = .Some(std.sys.Clock.wall())
+    result.error = s.target_error()
+    if !result.error.is_empty() {
+        return result
+    }
+    let target = try {
+        Option.Some(s.reg.resolve(s.pinned.alias)?)
+    } catch {
+        gh_copilot_codespace.registry.RegistryError { .. } => Option.None<gh_copilot_codespace.registry.ManagedCodespace>,
+    }
+    let .Some(cs) = move target else {
+        result.error = "pinned target removed or disconnected"
+        return result
+    }
+    match StatusProbe.probe(move cs, STATUS_GIT_QUERY, s.pinned.cwd, status_timeout_ns) {
+        .Unsupported { reason } => result.error = reason.clone(),
+        .Failed { message } => result.error = "remote probe failed: ${status_text(message, 120)}",
+        .Output { stdout, stderr, code } => {
+            if code != 0 {
+                result.error = "remote git/cwd exit $code: ${status_text(stderr, 120)}"
+            } else {
+                let branch = stdout.trim()
+                if branch.is_empty() || branch.contains("\r") || branch.contains("\n") {
+                    result.error = "remote git returned invalid branch metadata"
+                } else {
+                    result.branch = branch
+                }
+            }
+        },
+    }
+    // Also reject a replacement or removal while the request was in flight.
+    let late = s.target_error()
+    if !late.is_empty() {
+        result.branch = ""
+        result.error = late
+    }
+    result
+}
+
+/// Writes `status` atomically: a private temporary file in the cache's directory, renamed only
+/// once complete and closed.
+pub fn StatusSampler.publish(s: view StatusSampler, status: view StatusCache) needs { std.sys.Fs, std.sys.Random } fails { StatusError } {
+    publish_status(s.path, status)?
+}
+
+priv fn publish_status(path: str, status: view StatusCache) needs { std.sys.Fs, std.sys.Random } fails { StatusError } {
+    let dir = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => "/",
+    }
+    let suffix = try {
+        let b = std.sys.Random.bytes(4)?
+        b[0].to_u64() << 24 | b[1].to_u64() << 16 | b[2].to_u64() << 8 | b[3].to_u64()
+    } catch {
+        std.os.Errno { code } => fail StatusError { message: "random temp name: errno $code" },
+    }
+    let temp = std.path.join(dir, ".native-status-$suffix")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        e => fail StatusError { message: "$e" },
+    }
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(status.json()).view_of())
+    let closed = try std.sys.Fs.close(move fd)
+    let failure: Option<str> = match written {
+        .Err(e) => .Some("$e"),
+        .Ok(_) => match closed {
+            .Err(e) => .Some("$e"),
+            .Ok(_) => {
+                let renamed = try std.sys.Fs.rename(temp, path)
+                match renamed {
+                    .Err(e) => .Some("$e"),
+                    .Ok(_) => .None,
+                }
+            },
+        },
+    }
+    if failure is .Some(message) {
+        // Best-effort cleanup, as Go ignores os.Remove here; the write failure is what matters.
+        let _ = try std.sys.Fs.remove(temp)
+        fail StatusError { message }
+    }
+}
+
+priv fn StatusSampler.publish_or_report(s: view StatusSampler, status: view StatusCache) needs { std.sys.Fs, std.sys.Random, HostIo } {
+    let published = try s.publish(status)
+    if published is .Err(e) {
+        HostIo.log("native status cache: ${e.message}")
+    }
+}
+
+/// The sampler loop (Go `start`'s goroutine): an immediate first sample, then one per tick until
+/// `stop` is set. One task runs one probe at a time, so ticks coalesce and nothing overlaps; a
+/// stop cancels the probe in flight. The final record says the host exited.
+pub fn StatusSampler.run(s: view StatusSampler, stop: view std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, StatusProbe, HostIo } {
+    let origin = std.sys.Clock.now()
+    let consumed = 0u64
+    loop {
+        if stop.is_set() {
+            break
+        }
+        let observed = race {
+            Option.Some(s.sample()),
+            stopped_sample(stop),
+        }
+        let .Some(result) = observed else { break }
+        s.publish_or_report(result)
+        let elapsed = std.sys.Clock.now() - origin
+        let due = (consumed + 1) * status_interval_ns
+        if elapsed >= due {
+            consumed = elapsed / status_interval_ns
+            continue
+        }
+        consumed = consumed + 1
+        if stop.wait_timeout(due - elapsed) {
+            break
+        }
+    }
+    let final = s.pinned.clone()
+    final.checked_at = .Some(std.sys.Clock.wall())
+    final.error = "disconnected: extension host exited"
+    s.publish_or_report(final)
+}
+
+priv fn stopped_sample(stop: view std.sync.WaitFlag) -> Option<StatusCache> {
+    let _ = stop.wait_cancel(.None)
+    .None
+}
+
+/// Go `runExtensionHostWithNativeStatus`: runs the sampler for exactly the server's lifetime,
+/// including a server that ends at end of input while `parent` is still clear.
+pub fn serve_with_status(bootstrap: view Option<Bootstrap>, parent: view std.sync.WaitFlag, sampler: view Option<StatusSampler>) needs { std.tasks.Tasks, HostIo, HostRuntime, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, StatusProbe } fails { ServeError } {
+    let .Some(s) = sampler else {
+        serve(bootstrap, parent)?
+        return
+    }
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    let outcome: Result<(), ServeError> = .Ok(())
+    scope {
+        let task = fork { s.run(stop) }
+        outcome = try serve(bootstrap, parent)
+        stop.notify_all()
+        task.join_ok()
+    }
+    match outcome {
+        .Err(e) => fail e,
+        .Ok(_) => {},
+    }
+}

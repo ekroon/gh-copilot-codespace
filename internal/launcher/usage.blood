@@ -1,0 +1,39 @@
+namespace gh_copilot_codespace.launcher
+
+// Port of `printUsage` (cmd/gh-copilot-codespace/main.go:39).
+
+pub const USAGE: str = r#"Usage: gh copilot-codespace [flags] [-- copilot-args...]
+
+Run Copilot CLI against remote GitHub Codespace(s) via SSH.
+
+Flags:
+  -c, --codespace NAME   Use a specific codespace (repeatable, or comma-separated)
+      --no-codespace     Skip picker; with --remote-native create a new Codespace
+      --create-repo OWNER/REPO
+                         Repository for native --no-codespace (default: current repo)
+      --prompt TEXT      Start an interactive session and submit this prompt
+      --autopilot        Start Copilot in Autopilot mode (combine with --prompt)
+      --selected-only[=BOOL]
+                         Limit the agent to codespaces selected at startup
+      --remote-native    Opt in to pinned remote workspace tools (one initial codespace)
+      --skill-root PATH  Explicit absolute remote skill root (native only, repeatable)
+      --artifact-dir PATH
+                         Absolute local artifact root (native only)
+
+Native forwarding: only --model VALUE, --reasoning-effort VALUE and Copilot's
+permission flags (--allow-all, --yolo, --allow-all-tools, --allow-all-paths,
+--allow-all-urls) are supported.
+Native UI /diff, /cwd, ! shell and @attachment remain LOCAL HOST operations.
+Do not use UI workspace/session switching in native mode; relaunch instead.
+
+Subcommands:
+  exec                   Execute a command on the codespace (used internally)
+  filesystem             Execute one structured filesystem request (used internally)
+  helper-info            Report helper capabilities (used internally)
+  daemon                 Run daemon protocol server (used internally)
+"#
+
+/// Go `printUsage`: the launcher help, on stderr.
+pub fn print_usage() needs { std.sys.Stdio } {
+    err_out(USAGE)
+}

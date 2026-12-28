@@ -1,0 +1,104 @@
+namespace gh_copilot_codespace.daemonproto
+
+// Verb payloads. view_file, grep, glob, apply_patch, read_file and write_file reuse the
+// gh_copilot_codespace.remote contract types (ViewRequest/ViewResult, GrepRequest/GrepResult,
+// GlobRequest/GlobResult, ApplyPatchRequest/ApplyPatchResult, RootedReadRequest,
+// RootedWriteRequest) so the daemon and the helper CLI share one wire shape.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PingResult {
+    pub pong: bool = false
+    @std.Json(omit_empty)
+    pub pid: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub started_at: str = ""
+}
+
+/// `data` carries base64 file bytes (Go's `[]byte` JSON encoding).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReadFileResult {
+    pub data: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EditFileParams {
+    pub path: str = ""
+    pub old_str: str = ""
+    pub new_str: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EditFileResult {
+    pub replaced: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateFileParams {
+    pub path: str = ""
+    pub content: str = ""
+    @std.Json(omit_empty)
+    pub allow_overwrite: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BytesResult {
+    pub bytes: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RunBashParams {
+    pub command: str = ""
+    @std.Json(omit_empty)
+    pub cwd: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RunBashResult {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub exit_code: i64 = 0
+}
+
+/// Shared by start_session and start_process_session.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StartSessionParams {
+    pub session_id: str = ""
+    pub command: str = ""
+    @std.Json(omit_empty)
+    pub cwd: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionIdResult {
+    pub session_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WriteSessionParams {
+    pub session_id: str = ""
+    pub input: str = ""
+}
+
+/// Shared by read_session and stop_session.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionIdParams {
+    pub session_id: str = ""
+}
+
+/// Shared by read_session and list_sessions.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OutputResult {
+    pub output: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WaitSessionParams {
+    pub session_id: str = ""
+    pub timeout_ms: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WaitSessionResult {
+    pub output: str = ""
+    pub completed: bool = false
+}

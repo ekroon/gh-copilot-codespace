@@ -1,0 +1,77 @@
+namespace gh_copilot_codespace.mcp
+
+// Port of internal/mcp/connection_error.go. Go's `errors.As` sees a wrapped
+// `*daemonclient.ConnectionLostError`; here the variant is `RemoteError.ConnectionLost`, and
+// wrapping context is passed explicitly as a prefix.
+
+/// The guidance shown when the daemon connection died with the operation in flight, or `.None`
+/// for every other error. The executor never replays interrupted operations, so the model has to
+/// decide what is safe to repeat.
+pub fn connection_lost_guidance(e: gh_copilot_codespace.remote.RemoteError) -> Option<str> {
+    match e {
+        gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost } => .Some(render_connection_lost(lost)),
+        _ => .None,
+    }
+}
+
+priv fn render_connection_lost(lost: gh_copilot_codespace.remote.ConnectionLost) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Remote connection lost: the daemon connection to the codespace dropped")
+    if !lost.cause.is_empty() {
+        b.push_str(" (${lost.cause})")
+    }
+    if lost.reconnected {
+        b.push_str(" and the codespace was automatically woken when needed before a new daemon connection was established")
+        if lost.new_generation != 0 {
+            b.push_str(" (generation ${lost.old_generation} -> ${lost.new_generation})")
+        }
+        b.push_str(".")
+    } else if !lost.reconnect_error.is_empty() {
+        b.push_str(" and automatic wake/reconnect failed (${lost.reconnect_error}).")
+    } else {
+        b.push_str(" and no daemon connection is available.")
+    }
+    b.push_str(" This call was not retried automatically.\nNext steps:")
+    if lost.outcome_unknown {
+        b.push_str("\n- The outcome of this call is unknown: it may have run on the codespace. Repeat read-only calls (remote_view, remote_grep, remote_glob) freely, but inspect remote state before repeating an edit, create, patch, or remote_bash command.")
+    } else {
+        b.push_str("\n- This call never reached the codespace, so repeating it as-is is safe.")
+    }
+    b.push_str("\n- After abrupt connection or daemon loss, prior process-session outcomes are unknown. Inspect remote state before acting: a missing shellId is not evidence that the process stopped or the command did not run, and neither is absence from remote_list_bash. Do not rerun merely because the shellId is missing. Cleanup of stale daemon-owned process cgroups is best-effort where cgroup delegation is supported; this guidance does not confirm cleanup succeeded.")
+    if lost.reconnected {
+        b.push_str("\n- Remote tools work again; continue on the new connection.")
+    } else {
+        b.push_str("\n- Remote tools stay unavailable until the connection is restored. Retrying the call shortly triggers another reconnect attempt; if it keeps failing, check the codespace with list_codespaces before continuing.")
+    }
+    b.finish()
+}
+
+/// Renders `e` for a tool result: connection-loss guidance, else the error's own message.
+pub fn tool_error_message(e: gh_copilot_codespace.remote.RemoteError) -> str {
+    match connection_lost_guidance(e) {
+        .Some(guidance) => guidance,
+        .None => e.message(),
+    }
+}
+
+/// Go `fmt.Errorf("prefix: %w", err)` rendered through `toolErrorMessage`: guidance alone when the
+/// connection was lost, else `prefix: message`.
+pub fn wrapped_error_message(prefix: str, e: gh_copilot_codespace.remote.RemoteError) -> str {
+    match connection_lost_guidance(e) {
+        .Some(guidance) => guidance,
+        .None => "$prefix: ${e.message()}",
+    }
+}
+
+/// Go `toolErrorFor`.
+pub fn tool_error_for(e: gh_copilot_codespace.remote.RemoteError) -> ToolResult {
+    tool_error(tool_error_message(e))
+}
+
+/// Go `toolErrorForf`: `msg` then guidance on its own line, else `msg: message`.
+pub fn tool_error_forf(e: gh_copilot_codespace.remote.RemoteError, msg: str) -> ToolResult {
+    match connection_lost_guidance(e) {
+        .Some(guidance) => tool_error("$msg\n$guidance"),
+        .None => tool_error("$msg: ${e.message()}"),
+    }
+}

@@ -1,0 +1,28 @@
+namespace gh_copilot_codespace.gh
+
+test "failure message appends trimmed stderr" {
+    assert failure_message("gh codespace list", "exit 1", "  boom\n") == "gh codespace list: exit 1\nboom"
+}
+
+test "failure message without stderr keeps the status" {
+    assert failure_message("gh api user", "exit 4", "\n") == "gh api user: exit 4"
+}
+
+test "run_program returns captured stdout" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("sh", ["-c", "printf 'hello\\n'"])? == "hello\n"
+    }
+}
+
+test "run_program reports nonzero exit with stderr" {
+    provide { std.sys.SystemProcess } {
+        let message = try {
+            run_program("sh", ["-c", "echo boom >&2; exit 3"])?
+            ""
+        } catch {
+            GhError { message } => message,
+        }
+        assert message.contains("boom")
+        assert message.starts_with("sh -c echo boom >&2; exit 3: ")
+    }
+}

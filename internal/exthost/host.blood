@@ -1,0 +1,238 @@
+namespace gh_copilot_codespace.exthost
+
+// The `extension-host` and `native-status` subcommands: Go `runExtensionHost`,
+// `runExtensionHostIO`, `newExtensionHostRuntime` (extension_host.go:64-150),
+// `runExtensionHostWithNativeStatus` and `runNativeStatus` (native_status.go:73-90, 301-307).
+
+/// Writes transport/daemon diagnostics to stderr, where Go's `fmt.Fprintf(os.Stderr, ...)` put them.
+priv layer std.Log.Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln(msg)
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Go `runExtensionHost`: serves the extension protocol on stdin/stdout until end of input.
+/// Errors print "extension-host: <err>" and exit 1.
+pub fn run_extension_host() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+} {
+    let parent = std.sync.WaitFlag.new()
+    let outcome = try {
+        provide {
+            std.Log.Stderr,
+            HostIo.Stdio,
+            CodespaceDialer.Live,
+            gh_copilot_codespace.gh.Gh.Live,
+            gh_copilot_codespace.transport.Connector.Live,
+            gh_copilot_codespace.mcp.CodespaceConnector.Transport,
+            gh_copilot_codespace.mcp.TerminalLauncher.Live,
+            StatusProbe.Live,
+        } {
+            run_host(parent)?
+        }
+        0u8
+    } catch {
+        HostSetupError { message } => {
+            std.sys.Stdio.eprintln("extension-host: $message")
+            1u8
+        },
+    }
+    parent.close()
+    outcome
+}
+
+/// Go `runExtensionHostIO` over whichever services are provided: builds the registry and
+/// runtime from the environment, then serves until end of input or `parent` is set.
+pub fn run_host(parent: view std.sync.WaitFlag) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.Log,
+    std.tasks.Tasks,
+    HostIo,
+    CodespaceDialer,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    StatusProbe,
+} fails { HostSetupError } {
+    let cfg = lifecycle_config_from_env()?
+    let reg = registry_from_env()?
+    let outcome = try {
+        serve_registry(reg, cfg, parent)?
+    }
+    close_connections(reg)
+    reg.release()
+    if outcome is .Err(e) {
+        fail e
+    }
+}
+
+priv fn serve_registry(reg: view gh_copilot_codespace.registry.Registry, cfg: gh_copilot_codespace.mcp.LifecycleConfig, parent: view std.sync.WaitFlag) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.Log,
+    std.tasks.Tasks,
+    HostIo,
+    gh_copilot_codespace.gh.Gh,
+    gh_copilot_codespace.mcp.CodespaceConnector,
+    gh_copilot_codespace.mcp.TerminalLauncher,
+    StatusProbe,
+} fails { HostSetupError } {
+    let workspace = workspace_from_env()?
+    match workspace {
+        .None => {
+            let bootstrap = legacy_bootstrap(reg, cfg.access_policy)
+            let rt = gh_copilot_codespace.mcp.ToolRuntime.new(reg, cfg)
+            let none: Option<StatusSampler> = .None
+            let served = try {
+                provide { HostRuntime.Tools(rt) } {
+                    serve_with_status(bootstrap, parent, none)?
+                }
+            }
+            release_sampler(none)
+            rt.release()
+            served_or_fail(served)?
+        },
+        .Some(ws) => {
+            let local_workdir = cfg.local_workdir.clone()
+            let w = try {
+                gh_copilot_codespace.mcp.WorkspaceRuntime.new(reg, cfg, ws)?
+            } catch {
+                e => fail HostSetupError { message: "initializing native workspace: ${e.message}" },
+            }
+            let selected = try { reg.resolve(ws.alias)? }
+            let info = match move selected {
+                .Ok(cs) => {
+                    let info = cs.info.clone()
+                    cs.release()
+                    info
+                },
+                .Err(_) => gh_copilot_codespace.registry.CodespaceInfo { alias: ws.alias.clone(), name: "" },
+            }
+            let bootstrap: Option<Bootstrap> = .Some(native_bootstrap(info, local_workdir, ws))
+            let path = std.sys.Env.var(STATUS_FILE_ENV).unwrap_or("")
+            let sampler: Option<StatusSampler> = if path.is_empty() {
+                .None
+            } else {
+                let created = try StatusSampler.new(reg, ws.alias, path)
+                match move created {
+                    .Ok(s) => .Some(s),
+                    .Err(e) => {
+                        w.release()
+                        fail HostSetupError { message: e.message }
+                    },
+                }
+            }
+            let served = try {
+                provide { HostRuntime.Workspace(w) } {
+                    serve_with_status(bootstrap, parent, sampler)?
+                }
+            }
+            release_sampler(sampler)
+            w.release()
+            served_or_fail(served)?
+        },
+    }
+}
+
+priv fn release_sampler(move sampler: Option<StatusSampler>) needs { std.sys.Process } {
+    if move sampler is .Some(s) {
+        s.release()
+    }
+}
+
+priv fn served_or_fail(served: view Result<(), ServeError>) fails { HostSetupError } {
+    if served is .Err(e) {
+        fail HostSetupError { message: e.message.clone() }
+    }
+}
+
+/// Go's deferred `cs.Cleanup()`: closes every live daemon connection still registered.
+priv fn close_connections(reg: view gh_copilot_codespace.registry.Registry) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    for alias in reg.aliases() {
+        let resolved = try reg.resolve(alias)
+        match move resolved {
+            .Ok(cs) => {
+                close_backend(cs.backend)
+                cs.release()
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn close_backend(backend: view gh_copilot_codespace.registry.Backend) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.Log, std.os.Libc } {
+    match backend {
+        .Live { conn } => conn.close(),
+        .Fake { .. } => {},
+    }
+}
+
+/// Go `runNativeStatus`: drains stdin (the status-line payload is unused), then prints the
+/// one-line status from the cache at `args[0]`. Errors print "native-status: <err>" and exit 1.
+pub fn run_native_status(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let outcome = try {
+        let path = try {
+            status_path_arg(args)?
+        } catch {
+            StatusUsageError { message } => fail HostSetupError { message },
+        }
+        drain_stdin()?
+        try {
+            std.sys.Stdio.write_out(render_status(path))?
+        } catch {
+            e => fail HostSetupError { message: "$e" },
+        }
+    }
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("native-status: ${e.message}")
+            1u8
+        },
+    }
+}
+
+priv fn drain_stdin() needs { std.sys.Stdio } fails { HostSetupError } {
+    loop {
+        let n = try {
+            let buf = std.bytes.Bytes.new()
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            e => fail HostSetupError { message: "draining status input: $e" },
+        }
+        if n == 0 {
+            return
+        }
+    }
+}

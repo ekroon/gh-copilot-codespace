@@ -1,0 +1,618 @@
+namespace gh_copilot_codespace.fsops
+
+// Shared plumbing for the filesystem operations: typed errors that keep the Go message texts,
+// cancellation, test hooks, Go-compatible OS error rendering and Go `path/filepath` helpers.
+
+/// Message of Go's `errDaemonCanceled`; the daemon maps every canceled operation to it.
+pub const canceled_message: str = "request canceled"
+/// Message prefix of Go's `daemonproto.ErrFileTransferTooLarge`.
+pub const file_transfer_too_large: str = "daemonproto: file transfer exceeds safe maximum"
+
+priv fn bad_request(message: str) -> FsError {
+    FsError { kind: .BadRequest, message: message.clone() }
+}
+
+priv fn failed(message: str) -> FsError {
+    FsError { kind: .Failed, message: message.clone() }
+}
+
+priv fn canceled() -> FsError {
+    FsError { kind: .Canceled, message: canceled_message }
+}
+
+/// Go `fmt.Errorf("prefix: %w", err)`: cancellation stays recognizable and bad requests stay bad.
+priv fn wrap(prefix: str, e: FsError) -> FsError {
+    if e.kind is .Canceled {
+        return e.clone()
+    }
+    FsError { kind: e.kind, message: "$prefix: ${e.message}" }
+}
+
+/// Go `fmt.Errorf("prefix: %v", err)`: the cause is flattened into the text.
+priv fn wrap_text(prefix: str, e: FsError) -> FsError {
+    failed("$prefix: ${e.message}")
+}
+
+priv fn from_os(e: OsErr) -> FsError {
+    failed(e.message)
+}
+
+priv fn wrap_os(prefix: str, e: OsErr) -> FsError {
+    failed("$prefix: ${e.message}")
+}
+
+/// Go-style operating-system error: `code` is the errno used for `errors.Is` checks and
+/// `message` is the rendered `*PathError`/`*LinkError` text, or a plain errno text.
+@derive(std.Eq, std.Show)
+priv struct OsErr {
+    code: i32
+    message: str
+}
+
+priv fn os_err(op: str, path: str, code: i32) -> OsErr {
+    OsErr { code, message: "$op $path: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+}
+
+priv fn link_err(op: str, from: str, to: str, code: i32) -> OsErr {
+    OsErr { code, message: "$op $from $to: ${gh_copilot_codespace.gotext.errno_code(code)}" }
+}
+
+priv fn errno_only(code: i32) -> OsErr {
+    OsErr { code, message: gh_copilot_codespace.gotext.errno_code(code) }
+}
+
+priv fn io_kind_code(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other { code } => code,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .UnexpectedEof => std.os.EIO,
+        .WouldBlock => std.os.EAGAIN,
+        .NotPermitted => std.os.EPERM,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancellation and hooks
+// ---------------------------------------------------------------------------------------------
+
+/// Per-operation cancellation state: Go's `ctx.Err() != nil`. A hook may cancel (sticky), and the
+/// enclosing task scope's cancellation is observed as well.
+priv struct Cx {
+    cancelled: bool = false
+    /// Go `context.Background()`: never cancelled, not even by the enclosing task scope.
+    background: bool = false
+}
+
+priv fn new_cx() -> Cx {
+    Cx { cancelled: false }
+}
+
+priv fn background_cx() -> Cx {
+    Cx { cancelled: false, background: true }
+}
+
+priv fn is_cancelled(cx: Cx) -> bool {
+    if cx.background {
+        return false
+    }
+    cx.cancelled || std.tasks.scope_cancelled()
+}
+
+priv fn check_cancel(cx: Cx) fails { FsError } {
+    if is_cancelled(cx) {
+        fail canceled()
+    }
+}
+
+/// Test hook points (Go `daemon*Hooks` callbacks). Production passes [[no_hook]].
+@derive(std.Eq, std.Show)
+priv enum Ev {
+    ViewRead { n: u64 },
+    GrepRead,
+    GrepBeforeFile { resolved: str, display: str, rel: str },
+    RootedParentOpened,
+    RootedRead { n: u64 },
+    RootedBeforeCommit,
+    RootedBeforeInstall,
+    RootedAfterInstall,
+    PatchAfterStage,
+    PatchActionValidated { index: u64 },
+    PatchBeforeActionInstall { index: u64 },
+    PatchAfterActionInstall { index: u64 },
+    PatchBeforeMoveOnly { source: str, target: str },
+    PatchAfterActionCommit { index: u64 },
+    PatchContentRead { n: u64 },
+}
+
+/// What a hook asks for: continue, cancel the operation context (then continue, as Go's
+/// `cancel()` inside a hook does), or fail the hook with an error message.
+@derive(std.Eq, std.Show)
+priv enum Out {
+    Continue,
+    Cancel,
+    Fail { message: str },
+}
+
+priv fn no_hook(_ev: Ev) -> Out {
+    .Continue
+}
+
+/// Runs a hook that may fail (Go hooks returning `error`).
+priv fn fire(mut cx: Cx, hook: Ev -> Out, ev: Ev) fails { FsError } {
+    match hook(ev) {
+        .Continue => {},
+        .Cancel => { cx.cancelled = true },
+        .Fail { message } => fail failed(message),
+    }
+}
+
+/// Runs a notification hook (Go hooks without a result); a failure request is ignored.
+priv fn notify(mut cx: Cx, hook: Ev -> Out, ev: Ev) {
+    if hook(ev) is .Cancel {
+        cx.cancelled = true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Low-level OS wrappers (errno-preserving, Go-formatted)
+// ---------------------------------------------------------------------------------------------
+
+priv fn stat_at(path: str, flags: i32, op: str) -> std.sys.Stat needs { std.os.Libc } fails { OsErr } {
+    let d = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let got: std.Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(d.fstatat(path, flags)?))
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = d.into_raw()
+    match got {
+        .Ok(st) => st,
+        .Err(code) => fail os_err(op, path, code),
+    }
+}
+
+/// Go `os.Lstat`.
+priv fn lstat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { OsErr } {
+    if path.is_empty() {
+        fail os_err("lstat", path, std.os.ENOENT)
+    }
+    stat_at(path, std.os.AT_SYMLINK_NOFOLLOW, "lstat")?
+}
+
+/// Go `os.Stat`.
+priv fn stat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { OsErr } {
+    if path.is_empty() {
+        fail os_err("stat", path, std.os.ENOENT)
+    }
+    stat_at(path, 0i32, "stat")?
+}
+
+priv fn open_path(path: str, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { OsErr } {
+    if path.is_empty() {
+        fail os_err("open", path, std.os.ENOENT)
+    }
+    let got: std.Result<std.os.Fd, i32> = try {
+        .Ok(std.os.open(path, flags | std.os.O_CLOEXEC, mode)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match got {
+        .Ok(fd) => fd,
+        .Err(code) => fail os_err("open", path, code),
+    }
+}
+
+/// Opens a file read-only without blocking on FIFOs and without following a final symlink.
+priv fn open_read_nofollow(path: str) -> std.os.Fd needs { std.os.Libc } fails { OsErr } {
+    open_path(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+}
+
+priv fn fstat(fd: std.os.Fd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(fd.fstat()?))
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match got {
+        .Ok(st) => st,
+        .Err(code) => fail os_err("stat", name, code),
+    }
+}
+
+/// One `read(2)` into `buf[..]`; 0 at end of file.
+priv fn read_into(fd: std.os.Fd, mut buf: [u8], name: str) -> u64 needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<u64, i32> = try {
+        .Ok(fd.read(mut buf)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match got {
+        .Ok(n) => n,
+        .Err(code) => fail os_err("read", name, code),
+    }
+}
+
+priv fn seek_start(fd: std.os.Fd, name: str) needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<u64, i32> = try {
+        .Ok(fd.lseek(0i64, std.os.SEEK_SET)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if got is .Err(code) {
+        fail os_err("seek", name, code)
+    }
+}
+
+priv fn write_fd_all(fd: std.os.Fd, bytes: [u8], name: str) needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<(), i32> = try {
+        std.os.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if got is .Err(code) {
+        fail os_err("write", name, code)
+    }
+}
+
+priv fn chmod_fd(fd: std.os.Fd, mode: u32, name: str) needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<(), i32> = try {
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if got is .Err(code) {
+        fail os_err("chmod", name, code)
+    }
+}
+
+/// Go `os.Remove`: unlink, then rmdir for directories.
+priv fn remove_path(path: str) needs { std.os.Libc } fails { OsErr } {
+    let first: i32 = try {
+        std.os.unlink(path)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if first == 0i32 {
+        return
+    }
+    let second: i32 = try {
+        std.os.rmdir(path)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if second == 0i32 {
+        return
+    }
+    let code = if second != std.os.ENOTDIR { second } else { first }
+    fail os_err("remove", path, code)
+}
+
+/// Go `_ = os.Remove(path)`: best-effort cleanup whose failure changes nothing.
+priv fn remove_quiet(path: str) needs { std.os.Libc } {
+    let _ = (try remove_path(path)).is_ok()
+}
+
+priv fn mkdir_one(path: str, mode: u32) needs { std.os.Libc } fails { OsErr } {
+    let got: i32 = try {
+        std.os.mkdir(path, mode)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if got != 0i32 {
+        fail os_err("mkdir", path, got)
+    }
+}
+
+/// Go `os.MkdirAll`.
+priv fn mkdir_all(path: str, mode: u32) needs { std.os.Libc } fails { OsErr } {
+    let existing: std.Result<std.sys.Stat, OsErr> = try {
+        .Ok(stat(path)?)
+    } catch {
+        OsErr { code, message } => .Err(OsErr { code, message }),
+    }
+    if existing is .Ok(st) {
+        if st.kind is .Dir {
+            return
+        }
+        fail os_err("mkdir", path, std.os.ENOTDIR)
+    }
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) == 47u8 {
+        i -= 1u64
+    }
+    let j = i
+    while j > 0u64 && path.byte(j - 1u64) != 47u8 {
+        j -= 1u64
+    }
+    if j > 1u64 {
+        let parent: view str = path[0u64..j - 1u64]
+        mkdir_all(parent.to_owned(), mode)?
+    }
+    let made: std.Result<(), OsErr> = try {
+        mkdir_one(path, mode)?
+        .Ok(())
+    } catch {
+        OsErr { code, message } => .Err(OsErr { code, message }),
+    }
+    if made is .Err(e) {
+        let again: bool = try {
+            let st = lstat(path)?
+            st.kind is .Dir
+        } catch {
+            OsErr { .. } => false,
+        }
+        if !again {
+            fail e
+        }
+    }
+}
+
+/// Lists a directory's entry names (unsorted).
+priv fn list_names(path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { OsErr } {
+    let got: std.Result<std.os.DirFd, i32> = try {
+        .Ok(std.os.DirFd.open_dir(path)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let dir = match got {
+        .Ok(d) => d,
+        .Err(code) => fail os_err("open", path, code),
+    }
+    let listed: std.Result<Vec<std.sys.DirEntry>, i32> = try {
+        .Ok(dir.list_dir()?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    dir.close_quiet()
+    match listed {
+        .Ok(v) => v,
+        .Err(code) => fail os_err("readdirent", path, code),
+    }
+}
+
+priv fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode
+}
+
+priv fn perm_of(st: std.sys.Stat) -> u32 {
+    st.mode.to_u32() & 0o777u32
+}
+
+priv fn is_regular(st: std.sys.Stat) -> bool {
+    st.kind is .File
+}
+
+// ---------------------------------------------------------------------------------------------
+// Go `path/filepath` helpers (Unix separators)
+// ---------------------------------------------------------------------------------------------
+
+/// Go `filepath.Join` for two elements (std `join` would let an absolute `b` replace `a`).
+priv fn join(a: str, b: str) -> str {
+    if a.is_empty() || b.is_empty() {
+        if a.is_empty() && b.is_empty() {
+            return ""
+        }
+        return std.path.normalize("$a$b")
+    }
+    std.path.normalize("$a/$b")
+}
+
+/// Go `filepath.Base`.
+priv fn base(p: str) -> str {
+    try {
+        std.path.file_name(p)?
+    } catch {
+        std.NotFound { .. } => std.path.normalize(p),
+    }
+}
+
+/// Go `filepath.Dir`.
+priv fn dir(p: str) -> str {
+    let parent = try {
+        std.path.parent(p)?
+    } catch {
+        std.NotFound { .. } => if std.path.is_abs(p) { "/" } else { "." },
+    }
+    if parent.is_empty() { "." } else { std.path.normalize(parent) }
+}
+
+/// Go `filepath.Ext` (with the dot).
+priv fn ext(p: str) -> str {
+    match std.path.extension_view(p) {
+        .Some(e) => ".$e",
+        .None => "",
+    }
+}
+
+/// Go `os.Getwd` (physical working directory).
+priv fn getwd() -> str needs { std.sys.Fs } fails { OsErr } {
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail OsErr { code: io_kind_code(kind), message: "getwd: ${gh_copilot_codespace.gotext.io_errno(kind)}" },
+    }
+}
+
+/// Go `filepath.Abs`.
+priv fn abs(p: str) -> str needs { std.sys.Fs } fails { OsErr } {
+    if std.path.is_abs(p) {
+        return std.path.normalize(p)
+    }
+    join(getwd()?, p)
+}
+
+/// Go `filepath.EvalSymlinks` (the result is absolute when `p` exists).
+priv fn eval_symlinks(p: str) -> str needs { std.sys.Fs, std.os.Libc } fails { OsErr } {
+    let got: std.Result<str, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.resolve(p)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(kind),
+    }
+    match got {
+        .Ok(r) => r,
+        .Err(kind) => {
+            let code = io_kind_code(kind)
+            // Reproduce Go's `lstat <component>` text for the first missing component.
+            let st: std.Result<std.sys.Stat, OsErr> = try {
+                .Ok(lstat(p)?)
+            } catch {
+                OsErr { code, message } => .Err(OsErr { code, message }),
+            }
+            match st {
+                .Err(e) => fail e,
+                .Ok(_) => fail os_err("lstat", p, code),
+            }
+        },
+    }
+}
+
+/// Go `daemonResolvePathSymlinks`: resolves the longest existing prefix and re-appends the
+/// missing tail components.
+priv fn resolve_path_symlinks(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { OsErr } {
+    let current = path.clone()
+    let missing: Vec<str> = []
+    loop {
+        let got: std.Result<str, OsErr> = try {
+            .Ok(eval_symlinks(current)?)
+        } catch {
+            OsErr { code, message } => .Err(OsErr { code, message }),
+        }
+        match got {
+            .Ok(resolved) => {
+                let out = resolved
+                let i = missing.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out = join(out, missing[i])
+                }
+                return out
+            },
+            .Err(e) => {
+                if e.code != std.os.ENOENT {
+                    fail e
+                }
+                let lst: std.Result<(), OsErr> = try {
+                    let _ = lstat(current)?
+                    .Ok(())
+                } catch {
+                    OsErr { code, message } => .Err(OsErr { code, message }),
+                }
+                match lst {
+                    .Ok(_) => fail e,
+                    .Err(le) => {
+                        if le.code != std.os.ENOENT {
+                            fail le
+                        }
+                    },
+                }
+                let parent = dir(current)
+                if parent == current {
+                    fail e
+                }
+                missing.push(base(current))
+                current = parent
+            },
+        }
+    }
+}
+
+/// Go `daemonResolvePath`.
+priv fn resolve_path(cwd: str, p: str) -> str {
+    let q = if p.is_empty() { "." } else { p.clone() }
+    if std.path.is_abs(q) || cwd.is_empty() {
+        return std.path.normalize(q)
+    }
+    join(cwd, q)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------------------------
+
+
+/// Standard padded base64 as `encoding/json` encodes `[]byte` fields.
+priv fn decode_base64(s: str) -> std.Result<Vec<u8>, str> {
+    try {
+        .Ok(std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Standard, .Strict)?)
+    } catch {
+        std.Malformed { at } => .Err("illegal base64 data at input byte $at"),
+    }
+}
+
+/// Length of the longest valid UTF-8 prefix of `b[..n]` (Go `for !utf8.Valid(b[:cut]) { cut-- }`).
+priv fn valid_utf8_prefix(b: [u8], n: u64) -> u64 {
+    let s = b[0u64..n]
+    try {
+        std.bytes.validate_utf8(s)?
+        n
+    } catch {
+        std.Malformed { at } => std.bytes.utf8_rewind_incomplete(s, at),
+    }
+}
+
+/// Go `daemonCompleteUTF8Prefix`: the complete-rune prefix length and whether invalid UTF-8
+/// was found (an incomplete trailing rune is invalid only when `last`).
+priv fn complete_utf8_prefix(b: [u8], n: u64, last: bool) -> (u64, bool) {
+    let s = b[0u64..n]
+    let at = try {
+        std.bytes.validate_utf8(s)?
+        return (n, false)
+    } catch {
+        std.Malformed { at } => std.bytes.utf8_rewind_incomplete(s, at),
+    }
+    let incomplete = at < n && std.bytes.utf8_safe_prefix_len(s, n) == at
+    (at, !incomplete || last)
+}
+
+/// Go `strings.Split(text, "\n")` minus a final empty element; empty text gives no lines.
+priv fn split_text_lines(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let lines: Vec<str> = []
+    for part in std.text.split(text, "\n") {
+        lines.push(part.clone())
+    }
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() {
+        let _ = lines.pop() ?? ""
+    }
+    lines
+}
+
+/// Go `daemonJoinLines`.
+priv fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Go `daemonFormatCommandFailure`.
+priv fn format_command_failure(action: str, code: i64, stderr: str) -> FsError {
+    failed(gh_copilot_codespace.gotext.command_failure(action, code, stderr))
+}
+
+/// Go `utf8.DecodeRune` on `b[off..end]`: the code point and its width; `(U+FFFD, 1)` for invalid
+/// or truncated input.
+priv fn rune_at(b: [u8], off: u64, end: u64) -> (u32, u64) {
+    try {
+        let d = std.bytes.decode_utf8_at(b[off..end], 0u64)?
+        let c: u32 = d.c
+        (c, d.len)
+    } catch {
+        std.Malformed { .. } => (0xFFFDu32, 1u64),
+    }
+}

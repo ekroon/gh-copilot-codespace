@@ -1,0 +1,253 @@
+namespace gh_copilot_codespace.launcher
+
+// Ports of the Codespace selection tests: TestParseSelectionIndices,
+// TestSelectCodespacesGumCancellationDoesNotOpenFallback, TestResolveSelectedCodespaces,
+// TestSelectedCodespaceNames (main_test.go) and the remote-native `--no-codespace` create flows of
+// remote_native_test.go.
+
+priv fn selection_failure(input: str, max: u64) -> str {
+    let result = try parse_selection_indices(input, max)
+    match move result {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "parse_selection_indices returns unique zero-based choices" {
+    assert parse_selection_indices("", 4)? == []
+    assert parse_selection_indices("2", 4)? == [1u64]
+    assert parse_selection_indices("1, 3 4", 4)? == [0u64, 2u64, 3u64]
+    assert parse_selection_indices("2,2, 2", 4)? == [1u64]
+    assert parse_selection_indices("\t3,\t1\n", 4)? == [2u64, 0u64]
+}
+
+test "parse_selection_indices rejects out-of-range and non-numeric input" {
+    for input in ["5", "0", "-1", "abc", "1,x"] {
+        std.test.assert_eq("selection $input", selection_failure(input, 4), "invalid selection")
+    }
+}
+
+priv fn alpha() -> Codespace {
+    Codespace { name: "alpha", display_name: "Alpha", repository: "owner/alpha", state: "Available" }
+}
+
+priv fn beta() -> Codespace {
+    Codespace { name: "beta", display_name: "Beta", repository: "owner/beta", state: "Available" }
+}
+
+test "picker lines show the state icon, repository and display name" {
+    assert picker_line(alpha()) == "alpha\t🟢 owner/alpha: Alpha [Available]"
+    assert picker_line(Codespace { name: "s", display_name: "S", repository: "o/r", state: "Shutdown" }) == "s\t⏸️ o/r: S [Shutdown]"
+}
+
+test "resolve_selected_codespaces maps known choices and skips blanks, unknowns and repeats" {
+    let lines: Vec<str> = [picker_line(alpha()), picker_line(beta())]
+    let all: Vec<Codespace> = [alpha(), beta()]
+    assert resolve_selected_codespaces([""], lines, all) == []
+    assert resolve_selected_codespaces([lines[0].clone(), lines[1].clone()], lines, all) == [alpha(), beta()]
+    assert resolve_selected_codespaces([lines[0].clone(), "missing", lines[0].clone()], lines, all) == [alpha()]
+}
+
+test "selected_codespace_names keeps unique non-empty names" {
+    let selected: Vec<Codespace> = [Codespace { name: "cs-1" }, Codespace { name: "cs-1" }, Codespace { name: "" }, Codespace { name: "cs-2" }]
+    assert selected_codespace_names(selected) == ["cs-1", "cs-2"]
+}
+
+priv const ONE_CODESPACE: str = r#"[{"name":"cs-test","displayName":"Test","repository":"owner/repo","state":"Available"}]"#
+
+priv fn picker_result(outcome: GumOutcome, stdin: str) -> (Result<Vec<Codespace>, LauncherError>, str) {
+    let gh = LauncherGh.new([("codespace list", ok(ONE_CODESPACE))])
+    let result = provide { gh_copilot_codespace.gh.Gh.Launcher(gh), Gum.Fixed(outcome), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin)
+        let r = try select_codespaces()
+        let shown: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        (r, shown ?? "")
+    }
+    gh.release()
+    result
+}
+
+test "a cancelled gum picker fails without the numbered fallback" {
+    let (result, shown) = picker_result(.Exited { code: 130 }, "1\n")
+    match move result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("cancel"),
+    }
+    assert shown == ""
+}
+
+test "a failing gum picker falls back to the numbered prompt" {
+    let (result, shown) = picker_result(.Exited { code: 1 }, "1\n")
+    let selected = result?
+    assert selected.len() == 1
+    assert selected[0].name == "cs-test"
+    assert shown.contains("   1) 🟢 owner/repo: Test [Available]\n")
+    assert shown.contains("Select [1-1] (comma-separated, blank for none): ")
+}
+
+test "a missing gum uses the numbered prompt and blank selects none" {
+    let (result, _) = picker_result(.Missing, "\n")
+    assert result? == []
+}
+
+test "gum selections map back to Codespaces" {
+    let (result, _) = picker_result(.Selected { stdout: "${picker_line(Codespace { name: "cs-test", display_name: "Test", repository: "owner/repo", state: "Available" })}\n" }, "")
+    let selected = result?
+    assert selected.len() == 1
+    assert selected[0].repository == "owner/repo"
+}
+
+priv const TWO_CODESPACES: str = r#"[{"name":"cs-alpha-123","displayName":"alpha","repository":"o/a","state":"Available"},{"name":"cs-beta","displayName":"beta","repository":"o/b","state":"Shutdown"}]"#
+
+priv fn lookup(name: str) -> Result<Codespace, LauncherError> {
+    let gh = LauncherGh.new([("codespace list", ok(TWO_CODESPACES))])
+    let result = provide { gh_copilot_codespace.gh.Gh.Launcher(gh) } {
+        try lookup_codespace(name)
+    }
+    gh.release()
+    result
+}
+
+test "lookup_codespace matches exact names, then name or display-name prefixes" {
+    assert lookup("cs-beta")?.name == "cs-beta"
+    assert lookup("cs-alpha")?.name == "cs-alpha-123"
+    assert lookup("bet")?.name == "cs-beta"
+    match move lookup("missing") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "codespace \"missing\" not found",
+    }
+}
+
+test "codespace_permissions_url accepts only GitHub Codespace permission review links" {
+    let cases: Vec<(str, str)> = [
+        ("You must authorize or deny additional permissions requested by this codespace before continuing. https://github.com/codespaces/test/permissions.", "https://github.com/codespaces/test/permissions"),
+        ("You must authorize or deny additional permissions https://github.com/codespaces/test/permissions?x=1", "https://github.com/codespaces/test/permissions?x=1"),
+        ("You must authorize or deny additional permissions", ""),
+        ("You must authorize or deny additional permissions https://github.com.evil.example/codespaces/test/permissions", ""),
+        ("You must authorize or deny additional permissions https://github.com/owner/repo/settings", ""),
+        ("repository not found https://github.com/codespaces/test/permissions", ""),
+    ]
+    for (stderr, want) in cases {
+        std.test.assert_eq(stderr, codespace_permissions_url(stderr), want)
+    }
+}
+
+priv const MACHINES_PREFIX: str = "api repos/owner/repo/codespaces/machines --jq "
+
+/// Runs `select_launcher_codespaces` against scripted `gh` replies.
+priv fn select_with(opts: LauncherOptions, replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)>, browser_fails: bool) -> (Result<Vec<Codespace>, LauncherError>, Vec<str>, Vec<str>) {
+    let gh = LauncherGh.new(replies)
+    let browser = BrowserRecord.new(browser_fails)
+    let none = GumOutcome.Missing
+    let result = provide { gh_copilot_codespace.gh.Gh.Launcher(gh), Gum.Fixed(none), Browser.Record(browser), std.sys.Stdio.Capture } {
+        try select_launcher_codespaces(opts)
+    }
+    let calls = gh.calls()
+    let opened = browser.opened()
+    gh.release()
+    browser.release()
+    (result, calls, opened)
+}
+
+test "remote-native --no-codespace creates a Codespace for the current repository" {
+    let opts = parse_launcher_args(["--remote-native", "--no-codespace"])?
+    let (result, calls, _) = select_with(opts, [
+        ("repo view --json nameWithOwner --jq .nameWithOwner", ok("owner/repo\n")),
+        ("api repos/owner/repo --jq .default_branch", ok("main\n")),
+        (MACHINES_PREFIX, ok("basicLinux32gb\n")),
+        ("api repos/owner/repo/codespaces/new --jq .defaults.devcontainer_path", ok(".devcontainer/devcontainer.json\n")),
+        ("codespace create -R owner/repo -b main -m basicLinux32gb --devcontainer-path .devcontainer/devcontainer.json", ok("newly-created\n")),
+    ], false)
+    let selected = result?
+    assert selected == [Codespace { name: "newly-created", display_name: "newly-created", repository: "owner/repo", state: "" }]
+    validate_remote_native_selection(opts, selected.len())?
+    assert calls.len() == 5
+    assert calls[0] == "repo view --json nameWithOwner --jq .nameWithOwner"
+    assert calls[1] == "api repos/owner/repo --jq .default_branch"
+    assert calls[2].starts_with(MACHINES_PREFIX)
+    assert calls[4] == "codespace create -R owner/repo -b main -m basicLinux32gb --devcontainer-path .devcontainer/devcontainer.json"
+}
+
+test "default --no-codespace selects nothing and calls no gh" {
+    let (result, calls, _) = select_with(LauncherOptions { no_codespace: true }, [], false)
+    assert result? == []
+    assert calls.is_empty()
+}
+
+test "remote-native --create-repo creates in the explicit repository" {
+    let opts = parse_launcher_args(["--remote-native", "--autopilot", "--no-codespace", "--create-repo", "github/github", "--prompt", "Run to completion"])?
+    let (result, calls, _) = select_with(opts, [
+        ("api repos/github/github --jq .default_branch", ok("master\n")),
+        ("api repos/github/github/codespaces/machines --jq ", ok("xLargePremiumLinux\n")),
+        ("api repos/github/github/codespaces/new --jq .defaults.devcontainer_path", ok(".devcontainer/devcontainer.json\n")),
+        ("codespace create -R github/github -b master -m xLargePremiumLinux --devcontainer-path .devcontainer/devcontainer.json", ok("newly-created\n")),
+    ], false)
+    let selected = result?
+    assert selected.len() == 1
+    assert selected[0].repository == "github/github"
+    assert calls[0] == "api repos/github/github --jq .default_branch"
+    assert calls.len() == 4
+}
+
+test "remote-native create falls back to the first listed devcontainer" {
+    for (available, flags) in [(".devcontainer/first/devcontainer.json\n", " --devcontainer-path .devcontainer/first/devcontainer.json"), ("\n", "")] {
+        let (result, calls, _) = select_with(LauncherOptions { remote_native: true, no_codespace: true, create_repo: "owner/repo" }, [
+            ("api repos/owner/repo --jq .default_branch", ok("main\n")),
+            (MACHINES_PREFIX, ok("basicLinux32gb\n")),
+            ("api repos/owner/repo/codespaces/new --jq .defaults.devcontainer_path", ok("null\n")),
+            ("api repos/owner/repo/codespaces/devcontainers --jq ", ok(available)),
+            ("codespace create -R owner/repo -b main -m basicLinux32gb", ok("newly-created\n")),
+        ], false)
+        assert result?.len() == 1
+        std.test.assert_eq("create call", calls[calls.len() - 1].clone(), "codespace create -R owner/repo -b main -m basicLinux32gb$flags")
+    }
+}
+
+test "remote-native create requires a current repository" {
+    let (result, _, _) = select_with(LauncherOptions { remote_native: true, no_codespace: true }, [("repo view", ok("\n"))], false)
+    match move result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("current GitHub repository"),
+    }
+}
+
+test "remote-native create opens a permissions review only for trusted review links" {
+    let cases: Vec<(str, bool, bool, str)> = [
+        ("You must authorize or deny additional permissions requested by this codespace before continuing. https://github.com/codespaces/test/permissions.", false, true, "review the permissions in your browser, then rerun the command"),
+        ("You must authorize or deny additional permissions https://github.com/codespaces/test/permissions", true, true, "could not open permissions review"),
+        ("You must authorize or deny additional permissions", false, false, "creating Codespace"),
+        ("You must authorize or deny additional permissions https://github.com.evil.example/codespaces/test/permissions", false, false, "creating Codespace"),
+        ("You must authorize or deny additional permissions https://github.com/owner/repo/settings", false, false, "creating Codespace"),
+        ("repository not found https://github.com/codespaces/test/permissions", false, false, "repository not found"),
+    ]
+    for (create_error, browser_fails, want_open, want_error) in cases {
+        let (result, _, opened) = select_with(LauncherOptions { remote_native: true, no_codespace: true, create_repo: "owner/repo" }, [
+            ("api repos/owner/repo --jq .default_branch", ok("main\n")),
+            (MACHINES_PREFIX, ok("basicLinux32gb\n")),
+            ("api repos/owner/repo/codespaces/new --jq .defaults.devcontainer_path", ok(".devcontainer/devcontainer.json\n")),
+            ("codespace create -R owner/repo ", gh_fails(create_error)),
+        ], browser_fails)
+        match move result {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.message.contains(want_error)
+                assert e.message.contains(create_error)
+            },
+        }
+        let want_opened: Vec<str> = if want_open { ["https://github.com/codespaces/test/permissions"] } else { [] }
+        std.test.assert_eq(create_error, opened, want_opened)
+    }
+}
+
+test "explicit Codespace names are looked up in order" {
+    let (result, _, _) = select_with(LauncherOptions { codespace_names: ["bet", "cs-alpha-123"] }, [("codespace list", ok(TWO_CODESPACES))], false)
+    let selected = result?
+    assert selected.len() == 2
+    assert selected[0].name == "cs-beta"
+    assert selected[1].name == "cs-alpha-123"
+    let (missing, _, _) = select_with(LauncherOptions { codespace_names: ["nope"] }, [("codespace list", ok(TWO_CODESPACES))], false)
+    match move missing {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "codespace \"nope\": codespace \"nope\" not found",
+    }
+}

@@ -1,0 +1,77 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/connection_error_test.go. The handler case lives in server_tests.blood.
+
+priv fn lost(l: gh_copilot_codespace.remote.ConnectionLost) -> gh_copilot_codespace.remote.RemoteError {
+    gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost: l.clone() }
+}
+
+test "connection lost guidance after a reconnect" {
+    let e = lost(gh_copilot_codespace.remote.ConnectionLost { cause: "daemon exited", reconnected: true, outcome_unknown: true, old_generation: 1, new_generation: 2 })
+    let .Some(guidance) = connection_lost_guidance(e) else {
+        assert false
+        return
+    }
+    for want in [
+        "daemon exited",
+        "automatically woken when needed before a new daemon connection was established (generation 1 -> 2)",
+        "not retried automatically",
+        "outcome of this call is unknown",
+        "inspect remote state before repeating an edit",
+        "prior process-session outcomes are unknown",
+        "missing shellId is not evidence",
+        "Cleanup of stale daemon-owned process cgroups is best-effort",
+        "remote_list_bash",
+        "Remote tools work again",
+    ] {
+        assert guidance.contains(want)
+    }
+    assert !guidance.contains("stay unavailable")
+    assert !guidance.contains("process sessions from before the reconnect are gone")
+    assert !guidance.contains("rerun the command if it is missing")
+}
+
+test "connection lost guidance when the request never reached the codespace" {
+    let e = lost(gh_copilot_codespace.remote.ConnectionLost { cause: "broken pipe", reconnected: true, old_generation: 3, new_generation: 4 })
+    let guidance = connection_lost_guidance(e) ?? ""
+    assert guidance.contains("never reached the codespace, so repeating it as-is is safe")
+    assert !guidance.contains("outcome of this call is unknown")
+}
+
+test "connection lost guidance when the reconnect failed" {
+    let e = lost(gh_copilot_codespace.remote.ConnectionLost { cause: "ssh closed", reconnect_error: "spawn failed", outcome_unknown: true, old_generation: 7 })
+    let guidance = connection_lost_guidance(e) ?? ""
+    for want in [
+        "automatic wake/reconnect failed (spawn failed)",
+        "not retried automatically",
+        "outcome of this call is unknown",
+        "Remote tools stay unavailable until the connection is restored",
+        "list_codespaces",
+    ] {
+        assert guidance.contains(want)
+    }
+    assert !guidance.contains("generation")
+}
+
+test "connection lost guidance ignores other errors" {
+    assert connection_lost_guidance(gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "boom" }) == .None
+    assert connection_lost_guidance(gh_copilot_codespace.remote.RemoteError.Unavailable { message: "down" }) == .None
+}
+
+test "tool error message leaves normal errors unchanged" {
+    let e = gh_copilot_codespace.remote.RemoteError.Failed { code: "", message: "file not found: no such file" }
+    assert tool_error_message(e) == "file not found: no such file"
+    assert tool_error_for(e).text() == "file not found: no such file"
+    assert tool_error_forf(e, "copy to codespace").text() == "copy to codespace: file not found: no such file"
+    assert wrapped_error_message("checking remote destination", e) == "checking remote destination: file not found: no such file"
+}
+
+test "tool_error_forf prefixes connection guidance" {
+    let e = lost(gh_copilot_codespace.remote.ConnectionLost { cause: "eof", reconnected: true, old_generation: 1, new_generation: 2 })
+    let result = tool_error_forf(e, "failed to change directory")
+    assert result.is_error
+    let text = result.text()
+    assert text.starts_with("failed to change directory\n")
+    assert text.contains("Remote connection lost")
+    assert wrapped_error_message("prefix", e).starts_with("Remote connection lost")
+}

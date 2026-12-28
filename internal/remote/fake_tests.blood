@@ -1,0 +1,72 @@
+namespace gh_copilot_codespace.remote
+
+priv fn fake_run(fake: view Fake, command: str) -> Result<BashOutput, RemoteError> {
+    try {
+        provide { Remote.Fake(fake) } {
+            .Ok(Remote.run_bash(command, "/workspaces/app")?)
+        }
+    } catch {
+        e => .Err(e),
+    }
+}
+
+test "fake replays scripted replies in order and repeats the last" {
+    let fake = Fake.new(FakeScript {
+        run_bash: [.Ok(BashOutput { stdout: "one" }), .Ok(BashOutput { stdout: "two", exit_code: 3 })],
+    })
+    defer fake.release()
+    assert fake_run(fake, "a") == .Ok(BashOutput { stdout: "one" })
+    assert fake_run(fake, "b") == .Ok(BashOutput { stdout: "two", exit_code: 3 })
+    assert fake_run(fake, "c") == .Ok(BashOutput { stdout: "two", exit_code: 3 })
+    assert fake.calls() == [
+        FakeCall.RunBash { command: "a", cwd: "/workspaces/app" },
+        FakeCall.RunBash { command: "b", cwd: "/workspaces/app" },
+        FakeCall.RunBash { command: "c", cwd: "/workspaces/app" },
+    ]
+}
+
+test "fake fails with scripted remote errors" {
+    let lost = RemoteError.ConnectionLost { lost: ConnectionLost { cause: "eof", outcome_unknown: true } }
+    let fake = Fake.new(FakeScript { run_bash: [.Err(lost.clone())] })
+    defer fake.release()
+    assert fake_run(fake, "x") == .Err(lost)
+}
+
+test "fake defaults ops without replies and serves files by path" {
+    let files = Map.new<str, str>()
+    files.insert("/workspaces/app/a.txt", "hello")
+    let fake = Fake.new(FakeScript { files, process_sessions: true })
+    defer fake.release()
+    let got: Result<(str, ViewResult, bool), RemoteError> = try {
+        provide { Remote.Fake(fake) } {
+            let bytes = Remote.read_file_rooted(RootedReadRequest { path: "/workspaces/app/a.txt", root: "/workspaces/app" })?
+            .Ok((bytes.to_str() ?? "", Remote.view(ViewRequest { path: "/x" })?, Remote.supports_process_sessions()))
+        }
+    } catch {
+        e => .Err(e),
+    }
+    assert got == .Ok(("hello", ViewResult {}, true))
+    let missing: bool = try {
+        provide { Remote.Fake(fake) } {
+            let _ = Remote.read_file_rooted(RootedReadRequest { path: "/nope", root: "/" })?
+            false
+        }
+    } catch {
+        RemoteError.Failed { message, .. } => message.contains("no such file"),
+        RemoteError.Unavailable { .. } => false,
+        RemoteError.ConnectionLost { .. } => false,
+    }
+    assert missing
+}
+
+test "fake shares state between handles" {
+    let fake = Fake.new(FakeScript {})
+    let other = fake.share()
+    let _ = fake_run(other, "x")
+    other.release()
+    assert fake.calls().len() == 1
+    fake.set_script(FakeScript { run_bash: [.Ok(BashOutput { stdout: "new" })] })
+    assert fake_run(fake, "y") == .Ok(BashOutput { stdout: "new" })
+    assert fake.calls().len() == 2
+    fake.release()
+}

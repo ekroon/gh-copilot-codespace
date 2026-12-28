@@ -1,0 +1,68 @@
+namespace gh_copilot_codespace.fsops
+
+// The per-call helper CLI (Go `runFilesystemOperation`): one JSON request in, one JSON response
+// out, sharing the daemon's implementations.
+
+/// Tool names for the search fast paths; tests pass empty names to force the native fallbacks.
+priv struct SearchTools {
+    rg: str
+    fd: str
+}
+
+priv fn default_search_tools() -> SearchTools {
+    SearchTools { rg: "rg", fd: "fd" }
+}
+
+priv fn run_cli_with(op: str, input: str, mut cx: Cx, tools: SearchTools) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { FsError } {
+    let bytes = std.bytes.of_str(input)
+    if op == "view" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.ViewRequest>(op, bytes)?
+        return std.json.encode(view_with(req, mut cx, no_hook)?)
+    }
+    if op == "read" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.RootedReadRequest>(op, bytes)?
+        let data = read_file_with(req.path, req.root, mut cx, no_hook)?
+        return std.json.encode(gh_copilot_codespace.daemonproto.ReadFileResult { data: std.enc.base64_str(data.view_of(), .Standard) })
+    }
+    if op == "edit" {
+        let req = decode_cli_request<gh_copilot_codespace.daemonproto.EditFileParams>(op, bytes)?
+        edit_file_with(req.path, req.old_str, req.new_str, mut cx, no_hook)?
+        return ""
+    }
+    if op == "create" {
+        let req = decode_cli_request<gh_copilot_codespace.daemonproto.CreateFileParams>(op, bytes)?
+        create_file_with(req.path, req.content, req.allow_overwrite ?? false, mut cx)?
+        return ""
+    }
+    if op == "write" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.RootedWriteRequest>(op, bytes)?
+        let data = match decode_base64(req.data) {
+            .Ok(d) => d,
+            .Err(message) => fail failed("$op: decode request: $message"),
+        }
+        write_file_with(req.path, data.view_of(), req.overwrite, req.root, mut cx, no_hook)?
+        return ""
+    }
+    if op == "grep" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.GrepRequest>(op, bytes)?
+        return std.json.encode(grep_with(req, mut cx, no_hook, tools.rg)?)
+    }
+    if op == "glob" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.GlobRequest>(op, bytes)?
+        return std.json.encode(glob_with(req, cx, tools.fd)?)
+    }
+    if op == "apply_patch" {
+        let req = decode_cli_request<gh_copilot_codespace.remote.ApplyPatchRequest>(op, bytes)?
+        return std.json.encode(apply_patch_with(req, mut cx, no_hook)?)
+    }
+    fail failed("unknown filesystem operation ${gh_copilot_codespace.gotext.quote(op)}")
+}
+
+/// Go `decodeFilesystemRequest`: exactly one JSON document (surrounding whitespace allowed).
+priv fn decode_cli_request<T: std.Json>(op: str, bytes: [u8]) -> T fails { FsError } {
+    try {
+        std.json.decode_bytes<T>(bytes)?
+    } catch {
+        e => fail failed("$op: decode request: ${e.format()}"),
+    }
+}

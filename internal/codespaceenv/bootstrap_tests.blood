@@ -1,0 +1,160 @@
+namespace gh_copilot_codespace.codespaceenv
+
+priv fn secrets_file(entries: Vec<(str, str)>) -> str {
+    let lines: Vec<str> = []
+    for (key, value) in entries {
+        lines.push("$key=${std.enc.base64_str(value, .Standard)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn write_mem_secrets(path: str, entries: Vec<(str, str)>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, secrets_file(entries))?
+    } catch {
+        _ => assert false,
+    }
+}
+
+priv fn env_of(pairs: Vec<(str, str)>) -> std.OrderedMap<str, str> {
+    let env = std.OrderedMap.new<str, str>()
+    for (key, value) in pairs {
+        let _ = env.replace(key.clone(), value.clone())
+    }
+    env
+}
+
+priv fn bootstrapped(pairs: Vec<(str, str)>, path: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let env = env_of(pairs)
+    apply_bootstrap(mut env, load_secrets(path))
+    env
+}
+
+/// Runs the bootstrap in `sh` with a minimal environment and returns the printed values.
+priv fn run_shell_bootstrap(secrets: str, env: Vec<str>, report: str) -> Map<str, str> needs { std.sys.Process } {
+    let script = std.text.join([build_shell_bootstrap_from_path(secrets), report.clone()], "\n")
+    let cmd = std.sys.argv_command(["sh", "-c", script])
+    let child_env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for e in env {
+        child_env.push(e.clone())
+    }
+    cmd.env = .Some(child_env)
+    cmd.stdout = .Capture
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            assert output.stderr == ""
+            return Map.new()
+        },
+        std.sys.IoError { .. } => {
+            assert false
+            return Map.new()
+        },
+    }
+    let values: Map<str, str> = Map.new()
+    for line in std.text.split(out.stdout.trim(), "\n") {
+        let pair = try { line.split_once("=")? } catch { std.NotFound {} => continue }
+        values.insert(pair.before, pair.after)
+    }
+    values
+}
+
+test "shell bootstrap refreshes the GitHub token" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("codespaceenv")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join(".env-secrets")?
+        std.sys.write_text(path, secrets_file([("GITHUB_TOKEN", "fresh-token"), ("OTHER_SECRET", "from-file")]))?
+        let values = run_shell_bootstrap(
+            path,
+            ["GITHUB_TOKEN=stale-token", "GITHUB_SERVER_URL=", "OTHER_SECRET=preserved"],
+            r#"printf 'GITHUB_TOKEN=%s\nGH_TOKEN=%s\nGITHUB_SERVER_URL=%s\nOTHER_SECRET=%s\n' "$GITHUB_TOKEN" "$GH_TOKEN" "$GITHUB_SERVER_URL" "$OTHER_SECRET""#,
+        )
+        assert values.lookup_str("GITHUB_TOKEN") == .Some("fresh-token")
+        assert values.lookup_str("GH_TOKEN") == .Some("fresh-token")
+        assert values.lookup_str("GITHUB_SERVER_URL") == .Some("https://github.com")
+        assert values.lookup_str("OTHER_SECRET") == .Some("preserved")
+    }
+}
+
+test "shell bootstrap derives an enterprise server URL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("codespaceenv")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let values = run_shell_bootstrap(
+            dir.join("missing")?,
+            ["GITHUB_API_URL=https://ghe.example.com/api/v3", "GITHUB_SERVER_URL="],
+            r#"printf 'GITHUB_SERVER_URL=%s\n' "$GITHUB_SERVER_URL""#,
+        )
+        assert values.lookup_str("GITHUB_SERVER_URL") == .Some("https://ghe.example.com")
+    }
+}
+
+test "shell bootstrap quotes the secrets path" {
+    let script = build_shell_bootstrap_from_path("/tmp/it's here")
+    assert script.starts_with("if [ -f '/tmp/it'\\''s here' ]; then\n")
+    assert script.contains("\ndone < '/tmp/it'\\''s here'\ntrue\nfi\n")
+    assert script.contains("elif [ \"$$api_url\" = 'https://api.github.com' ]; then\nexport GITHUB_SERVER_URL='https://github.com'\n")
+}
+
+test "process bootstrap refreshes tokens but keeps other existing values" {
+    provide { std.sys.MemFs } {
+        write_mem_secrets("/secrets/.env-secrets", [("GITHUB_TOKEN", "fresh-token"), ("OTHER_SECRET", "from-file"), ("NEW_SECRET", "added")])
+        let env = bootstrapped([
+            ("GITHUB_TOKEN", "stale-token"),
+            ("OTHER_SECRET", "preserved"),
+            ("GITHUB_API_URL", "https://api.github.com"),
+            ("GITHUB_SERVER_URL", ""),
+            ("GH_TOKEN", ""),
+        ], "/secrets/.env-secrets")
+        assert env.get_cloned("GITHUB_TOKEN") == .Some("fresh-token")
+        assert env.get_cloned("GH_TOKEN") == .Some("fresh-token")
+        assert env.get_cloned("OTHER_SECRET") == .Some("preserved")
+        assert env.get_cloned("NEW_SECRET") == .Some("added")
+        assert env.get_cloned("GITHUB_SERVER_URL") == .Some("https://github.com")
+    }
+}
+
+test "process bootstrap backfills GITHUB_TOKEN from GH_TOKEN and appends in order" {
+    provide { std.sys.MemFs } {
+        let env = bootstrapped([("GH_TOKEN", "gh-only-token"), ("GITHUB_API_URL", "https://ghe.example/api/v3/")], "/missing/.env-secrets")
+        let entries: Vec<str> = []
+        env.for_each { key, value => entries.push("$key=$value") }
+        assert entries == [
+            "GH_TOKEN=gh-only-token",
+            "GITHUB_API_URL=https://ghe.example/api/v3/",
+            "GITHUB_TOKEN=gh-only-token",
+            "GITHUB_SERVER_URL=https://ghe.example",
+        ]
+    }
+}
+
+test "process bootstrap derives server URLs from the API URL" {
+    provide { std.sys.MemFs } {
+        write_mem_secrets("/s/.env-secrets", [("GITHUB_API_URL", "https://ghe.example.com/api/v3//")])
+        let env = bootstrapped([], "/s/.env-secrets")
+        assert env.get_cloned("GITHUB_SERVER_URL") == .Some("https://ghe.example.com")
+        assert env.get_cloned("GITHUB_TOKEN") == .None
+    }
+    assert github_server_url("") == "https://github.com"
+    assert github_server_url("https://api.github.com/") == "https://github.com"
+    assert github_server_url("https://tenant.ghe.com") == "https://tenant.ghe.com"
+}
+
+test "process bootstrap keys include secrets and derived auth" {
+    provide { std.sys.MemFs } {
+        write_mem_secrets("/s/.env-secrets", [("Z_SECRET", "z"), ("GH_TOKEN", "t"), ("OTHER_SECRET", "other")])
+        assert bootstrap_keys("/s/.env-secrets") == [
+            "GH_TOKEN", "GITHUB_API_URL", "GITHUB_SERVER_URL", "GITHUB_TOKEN", "OTHER_SECRET", "Z_SECRET",
+        ]
+        assert bootstrap_keys("/missing") == ["GH_TOKEN", "GITHUB_API_URL", "GITHUB_SERVER_URL", "GITHUB_TOKEN"]
+    }
+}
+
+test "secret parsing skips keyless and invalid lines and keeps the last duplicate" {
+    let secrets = parse_secrets("=Zm9v\nGOOD=Zm9v\r\nBAD=***\nNOEQUALS\nEMPTY=\nGOOD=YmFy\nRAW=/w==\n")
+    assert secrets.lookup_str("GOOD") == .Some("bar")
+    assert secrets.lookup_str("EMPTY") == .Some("")
+    assert secrets.lookup_str("RAW") == .Some("\u{FFFD}")
+    assert secrets.len() == 3
+}

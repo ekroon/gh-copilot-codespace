@@ -1,0 +1,105 @@
+namespace gh_copilot_codespace.launcher
+
+priv const VALID_LOCK: str = r#"{"socketPath":"/s","scheme":"unix","headers":{},"pid":1,"ideName":"vscode","timestamp":0,"workspaceFolders":["/w"],"isTrusted":true}"#
+
+priv fn block(name: str, json: str) -> str {
+    "$IDE_LOCK_BOUNDARY\n$name\n$json\n"
+}
+
+test "an IDE lock file decodes every Go field" {
+    let raw = r#"{
+        "socketPath": "/tmp/mcp-abc/mcp.sock",
+        "scheme": "unix",
+        "headers": {"Authorization": "Nonce test-nonce"},
+        "pid": 12345,
+        "ideName": "Visual Studio Code",
+        "timestamp": 1700000000000,
+        "workspaceFolders": ["/workspaces/my-repo"],
+        "isTrusted": true
+    }"#
+    let lf = std.json.decode<IdeLockFile>(raw)?
+    assert lf.socket_path == "/tmp/mcp-abc/mcp.sock"
+    assert lf.ide_name == "Visual Studio Code"
+    assert lf.pid == 12345
+    assert lf.timestamp == 1700000000000
+    assert lf.workspace_folders == .Some(["/workspaces/my-repo"])
+    assert lf.is_trusted
+    let .Some(headers) = lf.headers else {
+        assert false
+        return
+    }
+    assert headers.get("Authorization")? == "Nonce test-nonce"
+}
+
+test "parse_ide_lock_blocks keeps only complete lock files" {
+    let missing_socket = r#"{"scheme":"unix","headers":{},"pid":1,"ideName":"vscode","timestamp":0,"workspaceFolders":["/w"]}"#
+    let missing_ide = r#"{"socketPath":"/s","scheme":"unix","headers":{},"pid":1,"timestamp":0,"workspaceFolders":["/w"]}"#
+    let empty_folders = r#"{"socketPath":"/s","scheme":"unix","headers":{},"pid":1,"ideName":"vscode","timestamp":0,"workspaceFolders":[]}"#
+    let output = "${block("valid.lock", VALID_LOCK)}${block("nosocket.lock", missing_socket)}${block("noide.lock", missing_ide)}${block("nofolders.lock", empty_folders)}${block("garbage.lock", "{not json")}$IDE_LOCK_BOUNDARY\n"
+    let locks = parse_ide_lock_blocks(output)
+    assert locks.len() == 1
+    assert locks[0].name == "valid.lock"
+    assert locks[0].lock.socket_path == "/s"
+    assert parse_ide_lock_blocks("").is_empty()
+}
+
+test "short_hash is a stable 16-character digest" {
+    let h1 = short_hash("test-codespace:file1.lock")
+    let h2 = short_hash("test-codespace:file2.lock")
+    assert h1 != h2
+    assert h1 == short_hash("test-codespace:file1.lock")
+    assert h1.len() == 16
+    // First eight bytes of SHA-256("abc").
+    assert short_hash("abc") == "ba7816bf8f01cfea"
+}
+
+test "forwarded_lock points Copilot at the local socket and the remote workdir" {
+    let remote = std.json.decode<IdeLockFile>(r#"{"socketPath":"/remote.sock","scheme":"unix","headers":{"Authorization":"Nonce abc-123"},"pid":7,"ideName":"Visual Studio Code - Insiders","timestamp":1,"workspaceFolders":["/workspaces/x"],"isTrusted":true}"#)?
+    let local = forwarded_lock(remote, "/tmp/local.sock", 99999, 1700000000000, "/workspaces/repo")
+    assert local.socket_path == "/tmp/local.sock"
+    assert local.pid == 99999
+    assert local.timestamp == 1700000000000
+    assert local.ide_name == "Visual Studio Code - Insiders"
+    assert local.workspace_folders == .Some(["/workspaces/repo"])
+    assert local.headers == remote.headers
+    assert local.is_trusted
+    let parsed = std.json.decode<IdeLockFile>(std.json.encode_pretty(local))?
+    assert parsed == local
+}
+
+test "is_local_pid_running recognises only live positive pids" {
+    provide { std.sys.Host } {
+        assert is_local_pid_running(std.os.current_pid().to_i64())
+        assert !is_local_pid_running(0)
+        assert !is_local_pid_running(-1)
+        assert !is_local_pid_running(999999999)
+    }
+}
+
+test "clean_stale_ide_forwards removes only dead forwarded locks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let stale_socket = std.path.join(root, "stale.sock")
+        std.sys.write_text(stale_socket, "")?
+        let stale = IdeLockFile { socket_path: stale_socket.clone(), scheme: "unix", pid: 999999999, ide_name: "VSCode", timestamp: 1700000000000, workspace_folders: .Some(["/tmp/test"]), is_trusted: true }
+        let live = IdeLockFile { pid: std.os.current_pid().to_i64(), ..stale.clone() }
+        let stale_path = std.path.join(root, "${FORWARDED_LOCK_PREFIX}dead.lock")
+        let live_path = std.path.join(root, "${FORWARDED_LOCK_PREFIX}live.lock")
+        let corrupt_path = std.path.join(root, "${FORWARDED_LOCK_PREFIX}corrupt.lock")
+        let other_path = std.path.join(root, "other-ide.lock")
+        std.sys.write_text(stale_path, std.json.encode(stale))?
+        std.sys.write_text(live_path, std.json.encode(live))?
+        std.sys.write_text(corrupt_path, "{")?
+        std.sys.write_text(other_path, std.json.encode(stale))?
+
+        clean_stale_ide_forwards(root)
+
+        assert !std.sys.Fs.exists(stale_path)?
+        assert !std.sys.Fs.exists(stale_socket)?
+        assert !std.sys.Fs.exists(corrupt_path)?
+        assert std.sys.Fs.exists(live_path)?
+        assert std.sys.Fs.exists(other_path)?
+    }
+}

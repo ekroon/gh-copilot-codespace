@@ -1,0 +1,183 @@
+namespace gh_copilot_codespace.launcher
+
+// Ports of TestParseLauncherArgs, TestValidateSelectedOnlySelection, TestLauncherCopilotArgs
+// (main_test.go) and TestRemoteNativeArgs / AutopilotPrompt / ForwardsPermissionFlags
+// (remote_native_test.go).
+
+/// The parse failure message, or "" when `args` parse.
+priv fn parse_failure(args: Vec<str>) -> str {
+    let result = try parse_launcher_args(args)
+    match move result {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn set_bool(value: bool) -> OptionalBool {
+    OptionalBool { set: true, value }
+}
+
+test "parse_launcher_args keeps launcher flags and forwards the rest" {
+    let cases: Vec<(Vec<str>, LauncherOptions)> = [
+        (
+            ["--no-codespace", "--selected-only=false", "--model", "claude-sonnet-4.5"],
+            LauncherOptions { no_codespace: true, selected_only: set_bool(false), copilot_args: ["--model", "claude-sonnet-4.5"] },
+        ),
+        (["-c", "cs-1", "--codespace", "cs-2,cs-3"], LauncherOptions { codespace_names: ["cs-1", "cs-2", "cs-3"] }),
+        (
+            ["-c", "cs-1", "--resume", "copilot-session", "--model", "claude-sonnet-4.5"],
+            LauncherOptions { codespace_names: ["cs-1"], copilot_args: ["--resume", "copilot-session", "--model", "claude-sonnet-4.5"] },
+        ),
+        (["--no-codespace", "--", "--resume", "copilot-session"], LauncherOptions { no_codespace: true, copilot_args: ["--resume", "copilot-session"] }),
+        (
+            ["--no-codespace", "--autopilot", "--prompt", "Inspect the workspace"],
+            LauncherOptions { no_codespace: true, autopilot: true, prompt: "Inspect the workspace" },
+        ),
+        (["-c", "cs-1", "--prompt=Check the remote repository"], LauncherOptions { codespace_names: ["cs-1"], prompt: "Check the remote repository" }),
+        (["--no-codespace", "--", "-p", "one-shot"], LauncherOptions { no_codespace: true, copilot_args: ["-p", "one-shot"] }),
+    ]
+    for (args, want) in cases {
+        let got = parse_launcher_args(args)?
+        std.test.assert_eq("parse_launcher_args($args)", got, want)
+    }
+}
+
+test "parse_launcher_args reports invalid and removed flags" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--no-codespace", "--prompt"], "--prompt requires a non-empty prompt"),
+        (["--prompt=  "], "--prompt requires a non-empty prompt"),
+        (["--prompt", "one", "--prompt", "two"], "--prompt may only be specified once"),
+        (["--prompt", "interactive", "--", "-p", "one-shot"], "launcher --prompt cannot be combined with a forwarded Copilot prompt"),
+        (["--no-codespace", "--codespace", "cs-1"], "--no-codespace and --codespace are mutually exclusive"),
+        (["--here"], "--here is no longer supported"),
+        (["--workdir", "/workspaces/repo"], "--workdir is no longer supported"),
+        (["-w", "/workspaces/repo"], "-w is no longer supported"),
+        (["--local-tools=false"], "--local-tools is no longer supported"),
+        (["--extension-tools"], "--extension-tools is no longer supported"),
+        (["--name", "saved-session"], "--name is no longer supported"),
+        (["--selected-only=maybe"], "parsing --selected-only: invalid boolean value \"maybe\""),
+    ]
+    for (args, want) in cases {
+        std.test.assert_eq("parse_launcher_args($args) error", parse_failure(args), want)
+    }
+}
+
+test "selected-only requires a Codespace selected at startup" {
+    let required = LauncherOptions { selected_only: set_bool(true) }
+    let result = try validate_selected_only_selection(required, 0)
+    match move result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "--selected-only requires at least one codespace selected at startup",
+    }
+    validate_selected_only_selection(required, 1)?
+    validate_selected_only_selection(LauncherOptions { selected_only: set_bool(false) }, 0)?
+    validate_selected_only_selection(LauncherOptions {}, 0)?
+}
+
+test "launcher_copilot_args appends autopilot and the interactive prompt" {
+    let cases: Vec<(LauncherOptions, Vec<str>)> = [
+        (
+            LauncherOptions { copilot_args: ["--model", "auto"], prompt: "Check remote tools", autopilot: true },
+            ["--model", "auto", "--autopilot", "--interactive=Check remote tools"],
+        ),
+        (LauncherOptions { prompt: "Check remote tools" }, ["--interactive=Check remote tools"]),
+        (LauncherOptions { autopilot: true }, ["--autopilot"]),
+        (LauncherOptions { copilot_args: ["--resume", "session"] }, ["--resume", "session"]),
+    ]
+    for (opts, want) in cases {
+        assert launcher_copilot_args(opts) == want
+    }
+}
+
+test "unique_strings drops blanks and repeats in order" {
+    assert unique_strings(["cs-1", "cs-1", "", "cs-2"]) == ["cs-1", "cs-2"]
+}
+
+test "remote-native parses skill roots and the artifact directory" {
+    let opts = parse_launcher_args(["--remote-native", "-c", "one", "--skill-root", "/skills/team", "--skill-root=/skills/repo", "--artifact-dir=/tmp/artifacts", "--", "--model", "gpt-6.1-sol", "--reasoning-effort=high"])?
+    assert opts.remote_native
+    assert opts.skill_roots == ["/skills/team", "/skills/repo"]
+    assert opts.artifact_dir == "/tmp/artifacts"
+    assert opts.copilot_args == ["--model", "gpt-6.1-sol", "--reasoning-effort=high"]
+}
+
+test "remote-native rejects unsafe or invalid arguments" {
+    let rejected: Vec<Vec<str>> = [
+        ["--skill-root", "/skills"],
+        ["--artifact-dir", "/tmp/artifacts"],
+        ["--create-repo", "github/graph-hopper"],
+        ["--remote-native", "--create-repo", "github/graph-hopper"],
+        ["--remote-native", "-c", "one", "--create-repo", "github/graph-hopper"],
+        ["--remote-native", "--no-codespace", "--create-repo", "invalid"],
+        ["--remote-native", "--no-codespace", "--create-repo"],
+        ["--remote-native", "--skill-root", "relative"],
+        ["--remote-native", "--artifact-dir", "relative"],
+        ["--remote-native", "--skill-root"],
+        ["--remote-native", "--artifact-dir"],
+        ["--remote-native", "-c", "one,two"],
+        ["--remote-native", "--", "-C", "/source"],
+        ["--remote-native", "--", "-C/source"],
+        ["--remote-native", "--", "--resume=old"],
+        ["--remote-native", "--", "--continue"],
+        ["--remote-native", "--", "--session-id", "old"],
+        ["--remote-native", "--", "--add-dir=/source"],
+        ["--remote-native", "--", "--available-tools", "builtin:*"],
+        ["--remote-native", "--", "--allow-all=false"],
+        ["--remote-native", "--", "--yolo=true"],
+        ["--remote-native", "--", "--allow-tool", "shell"],
+        ["--remote-native", "--", "--allow-url=github.com"],
+        ["--remote-native", "--", "-p", "run"],
+        ["--remote-native", "--", "--agent=local"],
+        ["--remote-native", "--", "--plugin-dir=/local"],
+        ["--remote-native", "--", "--model"],
+    ]
+    for args in rejected {
+        assert !parse_failure(args).is_empty()
+    }
+}
+
+test "remote-native requires exactly one initial Codespace" {
+    let native = LauncherOptions { remote_native: true }
+    for n in [0u64, 2u64] {
+        let result = try validate_remote_native_selection(native, n)
+        assert result is .Err(_)
+    }
+    validate_remote_native_selection(native, 1)?
+    let without = try validate_remote_native_selection(LauncherOptions { remote_native: true, no_codespace: true }, 0)
+    assert without is .Err(_)
+}
+
+priv const NATIVE_PREFIX: [str; 7] = ["--available-tools", "custom:*", "mcp:*", "builtin:task", "builtin:ask_user", "builtin:task_complete", "--no-custom-instructions"]
+
+priv fn native_args(rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in NATIVE_PREFIX {
+        out.push(a.clone())
+    }
+    for a in rest {
+        out.push(a.clone())
+    }
+    out
+}
+
+test "remote-native startup restricts tools and keeps the model" {
+    assert remote_native_copilot_args(["--model", "test"]) == native_args(["--model", "test"])
+}
+
+test "remote-native autopilot prompt follows the forwarded arguments" {
+    let opts = parse_launcher_args(["--remote-native", "-c", "one", "--prompt", "Inspect the remote workspace", "--autopilot", "--model", "auto"])?
+    assert remote_native_copilot_args(launcher_copilot_args(opts)) == native_args(["--model", "auto", "--autopilot", "--interactive=Inspect the remote workspace"])
+}
+
+test "remote-native forwards explicit permission flags" {
+    for flag in ["--allow-all", "--yolo", "--allow-all-tools", "--allow-all-paths", "--allow-all-urls"] {
+        let forms: Vec<Vec<str>> = [
+            ["--remote-native", "-c", "one", flag.clone(), "--model", "auto"],
+            ["--remote-native", "-c", "one", "--", flag.clone(), "--model", "auto"],
+        ]
+        for args in forms {
+            let opts = parse_launcher_args(args)?
+            assert remote_native_copilot_args(launcher_copilot_args(opts)) == native_args([flag.clone(), "--model", "auto"])
+        }
+    }
+}

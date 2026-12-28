@@ -1,0 +1,355 @@
+namespace gh_copilot_codespace.fsops
+
+// MIME classification used by view and the fallback grep: a port of Go's
+// `http.DetectContentType` sniffer, Go's built-in extension table and the daemon's
+// binary/text heuristics.
+
+/// Go `http.DetectContentType` (WHATWG MIME sniffing over the first 512 bytes).
+priv fn detect_content_type(sample: [u8]) -> str {
+    let n = std.num.min(sample.len(), 512u64)
+    let ws = 0u64
+    while ws < n && is_sniff_ws(sample[ws]) {
+        ws += 1u64
+    }
+    for sig in html_signatures() {
+        if html_sig(sample, n, ws, sig) {
+            return "text/html; charset=utf-8"
+        }
+    }
+    if prefix_at(sample, n, ws, "<?xml") {
+        return "text/xml; charset=utf-8"
+    }
+    if prefix_at(sample, n, 0u64, "%PDF-") {
+        return "application/pdf"
+    }
+    if prefix_at(sample, n, 0u64, "%!PS-Adobe-") {
+        return "application/postscript"
+    }
+    if n >= 4u64 && sample[0] == 0xFEu8 && sample[1] == 0xFFu8 {
+        return "text/plain; charset=utf-16be"
+    }
+    if n >= 4u64 && sample[0] == 0xFFu8 && sample[1] == 0xFEu8 {
+        return "text/plain; charset=utf-16le"
+    }
+    if n >= 4u64 && sample[0] == 0xEFu8 && sample[1] == 0xBBu8 && sample[2] == 0xBFu8 {
+        return "text/plain; charset=utf-8"
+    }
+    if bytes_at(sample, n, 0u64, [0u8, 0u8, 1u8, 0u8]) || bytes_at(sample, n, 0u64, [0u8, 0u8, 2u8, 0u8]) {
+        return "image/x-icon"
+    }
+    if prefix_at(sample, n, 0u64, "BM") {
+        return "image/bmp"
+    }
+    if prefix_at(sample, n, 0u64, "GIF87a") || prefix_at(sample, n, 0u64, "GIF89a") {
+        return "image/gif"
+    }
+    if riff(sample, n, "WEBPVP") {
+        return "image/webp"
+    }
+    if bytes_at(sample, n, 0u64, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) {
+        return "image/png"
+    }
+    if bytes_at(sample, n, 0u64, [0xFFu8, 0xD8u8, 0xFFu8]) {
+        return "image/jpeg"
+    }
+    if n >= 12u64 && prefix_at(sample, n, 0u64, "FORM") && prefix_at(sample, n, 8u64, "AIFF") {
+        return "audio/aiff"
+    }
+    if prefix_at(sample, n, 0u64, "ID3") {
+        return "audio/mpeg"
+    }
+    if bytes_at(sample, n, 0u64, [0x4Fu8, 0x67u8, 0x67u8, 0x53u8, 0u8]) {
+        return "application/ogg"
+    }
+    if bytes_at(sample, n, 0u64, [0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0u8, 0u8, 0u8, 6u8]) {
+        return "audio/midi"
+    }
+    if riff(sample, n, "AVI ") {
+        return "video/avi"
+    }
+    if riff(sample, n, "WAVE") {
+        return "audio/wave"
+    }
+    if mp4_sig(sample, n) {
+        return "video/mp4"
+    }
+    if bytes_at(sample, n, 0u64, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]) {
+        return "video/webm"
+    }
+    if n >= 36u64 && sample[34] == 0x4Cu8 && sample[35] == 0x50u8 {
+        return "application/vnd.ms-fontobject"
+    }
+    if bytes_at(sample, n, 0u64, [0u8, 1u8, 0u8, 0u8]) {
+        return "font/ttf"
+    }
+    if prefix_at(sample, n, 0u64, "OTTO") {
+        return "font/otf"
+    }
+    if prefix_at(sample, n, 0u64, "ttcf") {
+        return "font/collection"
+    }
+    if prefix_at(sample, n, 0u64, "wOFF") {
+        return "font/woff"
+    }
+    if prefix_at(sample, n, 0u64, "wOF2") {
+        return "font/woff2"
+    }
+    if bytes_at(sample, n, 0u64, [0x1Fu8, 0x8Bu8, 0x08u8]) {
+        return "application/x-gzip"
+    }
+    if bytes_at(sample, n, 0u64, [0x50u8, 0x4Bu8, 3u8, 4u8]) {
+        return "application/zip"
+    }
+    if bytes_at(sample, n, 0u64, [0x52u8, 0x61u8, 0x72u8, 0x21u8, 0x1Au8, 7u8, 0u8])
+        || bytes_at(sample, n, 0u64, [0x52u8, 0x61u8, 0x72u8, 0x21u8, 0x1Au8, 7u8, 1u8, 0u8]) {
+        return "application/x-rar-compressed"
+    }
+    if bytes_at(sample, n, 0u64, [0u8, 0x61u8, 0x73u8, 0x6Du8]) {
+        return "application/wasm"
+    }
+    let i = ws
+    while i < n {
+        let b = sample[i]
+        if b <= 8u8 || b == 0x0Bu8 || (b >= 0x0Eu8 && b <= 0x1Au8) || (b >= 0x1Cu8 && b <= 0x1Fu8) {
+            return "application/octet-stream"
+        }
+        i += 1u64
+    }
+    "text/plain; charset=utf-8"
+}
+
+priv fn is_sniff_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn html_signatures() -> Vec<str> {
+    [
+        "<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<H1", "<DIV", "<FONT", "<TABLE",
+        "<A", "<STYLE", "<TITLE", "<B", "<BODY", "<BR", "<P", "<!--",
+    ]
+}
+
+priv fn html_sig(data: [u8], n: u64, ws: u64, sig: str) -> bool {
+    if n - ws < sig.len() + 1u64 {
+        return false
+    }
+    let i = 0u64
+    while i < sig.len() {
+        let b = sig.byte(i)
+        let db = data[ws + i]
+        if b >= 65u8 && b <= 90u8 {
+            db = db & 0xDFu8
+        }
+        if b != db {
+            return false
+        }
+        i += 1u64
+    }
+    let tt = data[ws + sig.len()]
+    tt == 32u8 || tt == 62u8
+}
+
+priv fn prefix_at(data: [u8], n: u64, at: u64, pat: str) -> bool {
+    if n < at || n - at < pat.len() {
+        return false
+    }
+    let i = 0u64
+    while i < pat.len() {
+        if data[at + i] != pat.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_at(data: [u8], n: u64, at: u64, pat: Vec<u8>) -> bool {
+    if n < at || n - at < pat.len() {
+        return false
+    }
+    let i = 0u64
+    while i < pat.len() {
+        if data[at + i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn riff(data: [u8], n: u64, tag: str) -> bool {
+    n >= 8u64 + tag.len() && prefix_at(data, n, 0u64, "RIFF") && prefix_at(data, n, 8u64, tag)
+}
+
+priv fn mp4_sig(data: [u8], n: u64) -> bool {
+    if n < 12u64 {
+        return false
+    }
+    let box_size = (data[0].to_u64() << 24u64) | (data[1].to_u64() << 16u64) | (data[2].to_u64() << 8u64) | data[3].to_u64()
+    if n < box_size || box_size % 4u64 != 0u64 {
+        return false
+    }
+    if !prefix_at(data, n, 4u64, "ftyp") {
+        return false
+    }
+    let st = 8u64
+    while st < box_size {
+        if st != 12u64 && prefix_at(data, n, st, "mp4") {
+            return true
+        }
+        st += 4u64
+    }
+    false
+}
+
+/// Go `mime.TypeByExtension` over the built-in table (`ext` is lowercase, with the dot).
+priv fn type_by_extension(ext: str) -> str {
+    match ext {
+        ".ai" => "application/postscript",
+        ".apk" => "application/vnd.android.package-archive",
+        ".apng" => "image/apng",
+        ".avif" => "image/avif",
+        ".bin" => "application/octet-stream",
+        ".bmp" => "image/bmp",
+        ".com" => "application/octet-stream",
+        ".css" => "text/css; charset=utf-8",
+        ".csv" => "text/csv; charset=utf-8",
+        ".doc" => "application/msword",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".ehtml" => "text/html; charset=utf-8",
+        ".eml" => "message/rfc822",
+        ".eps" => "application/postscript",
+        ".exe" => "application/octet-stream",
+        ".flac" => "audio/flac",
+        ".gif" => "image/gif",
+        ".gz" => "application/gzip",
+        ".htm" => "text/html; charset=utf-8",
+        ".html" => "text/html; charset=utf-8",
+        ".ico" => "image/vnd.microsoft.icon",
+        ".ics" => "text/calendar; charset=utf-8",
+        ".jfif" => "image/jpeg",
+        ".jpeg" => "image/jpeg",
+        ".jpg" => "image/jpeg",
+        ".js" => "text/javascript; charset=utf-8",
+        ".json" => "application/json",
+        ".m4a" => "audio/mp4",
+        ".mjs" => "text/javascript; charset=utf-8",
+        ".mp3" => "audio/mpeg",
+        ".mp4" => "video/mp4",
+        ".oga" => "audio/ogg",
+        ".ogg" => "audio/ogg",
+        ".ogv" => "video/ogg",
+        ".opus" => "audio/ogg",
+        ".pdf" => "application/pdf",
+        ".pjp" => "image/jpeg",
+        ".pjpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".ps" => "application/postscript",
+        ".rdf" => "application/rdf+xml",
+        ".rtf" => "application/rtf",
+        ".shtml" => "text/html; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".text" => "text/plain; charset=utf-8",
+        ".tif" => "image/tiff",
+        ".tiff" => "image/tiff",
+        ".txt" => "text/plain; charset=utf-8",
+        ".vtt" => "text/vtt; charset=utf-8",
+        ".wasm" => "application/wasm",
+        ".wav" => "audio/wav",
+        ".weba" => "audio/webm",
+        ".webm" => "video/webm",
+        ".webp" => "image/webp",
+        ".xbl" => "text/xml; charset=utf-8",
+        ".xbm" => "image/x-xbitmap",
+        ".xht" => "application/xhtml+xml",
+        ".xhtml" => "application/xhtml+xml",
+        ".xls" => "application/vnd.ms-excel",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xml" => "text/xml; charset=utf-8",
+        ".xsl" => "text/xml; charset=utf-8",
+        ".zip" => "application/zip",
+        _ => "",
+    }
+}
+
+/// `strings.TrimSpace(strings.SplitN(v, ";", 2)[0])`.
+priv fn media_type(v: str) -> str {
+    let head: str = try {
+        let i = std.text.find(v, ";")?
+        let h: view str = v[0u64..i]
+        h.to_owned()
+    } catch {
+        NotFound { .. } => v.clone(),
+    }
+    std.text.trim(head)
+}
+
+/// Go `daemonDetectMimeType`.
+priv fn detect_mime(path: str, sample: [u8]) -> str {
+    let detected = media_type(detect_content_type(sample))
+    if std.text.starts_with(detected, "image/") {
+        return detected
+    }
+    let by_ext = type_by_extension(std.text.lower(ext(path)))
+    if !by_ext.is_empty() {
+        return media_type(by_ext)
+    }
+    detected
+}
+
+/// Go `daemonLooksBinary`.
+priv fn looks_binary(sample: [u8], mime_type: str) -> bool {
+    let n = sample.len()
+    if n == 0u64 {
+        return false
+    }
+    if std.text.starts_with(mime_type, "image/") {
+        return true
+    }
+    let i = 0u64
+    while i < n {
+        if sample[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    let (_, invalid) = complete_utf8_prefix(sample, n, false)
+    if invalid {
+        return true
+    }
+    if mime_looks_text(mime_type) {
+        return false
+    }
+    let control = 0u64
+    let j = 0u64
+    while j < n {
+        let b = sample[j]
+        if b < 32u8 && b != 10u8 && b != 13u8 && b != 9u8 && b != 12u8 {
+            control += 1u64
+        }
+        j += 1u64
+    }
+    control > n / 10u64
+}
+
+/// Go `daemonMimeLooksText`.
+priv fn mime_looks_text(mime_type: str) -> bool {
+    if std.text.starts_with(mime_type, "text/") {
+        return true
+    }
+    mime_type == "application/json"
+        || mime_type == "application/xml"
+        || mime_type == "application/javascript"
+        || mime_type == "application/x-sh"
+        || mime_type == "application/x-yaml"
+        || mime_type == "application/yaml"
+        || std.text.ends_with(mime_type, "+json")
+        || std.text.ends_with(mime_type, "+xml")
+}
+
+/// Go `daemonBinarySummary`.
+priv fn binary_summary(kind: str, mime_type: str, size: u64) -> str {
+    "$kind ($mime_type), $size bytes\n"
+}

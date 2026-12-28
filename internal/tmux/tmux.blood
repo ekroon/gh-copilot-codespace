@@ -1,0 +1,122 @@
+namespace gh_copilot_codespace.tmux
+
+// tmux conventions shared by the SSH client (`internal/ssh/client.go`) and the sandbox daemon
+// (`daemon.go` `daemonTmux*`), which Go kept as two copies.
+
+/// Prefix of every tmux session the tools create.
+pub const session_prefix: str = "copilot-"
+
+/// Prepended to commands that need mise-installed tools such as tmux.
+pub const mise_path: str = r#"PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH""#
+
+/// Distinguishes a PATH problem from a missing shim after `mise use -g tmux`.
+pub const verify_command: str = r#"command -v tmux >/dev/null 2>&1 || { if [ -x "$HOME/.local/share/mise/shims/tmux" ]; then echo 'tmux shim exists but is not on PATH' >&2; else echo 'tmux shim not found after install' >&2; fi; exit 1; }"#
+
+pub fn session_name(session_id: str) -> str {
+    "$session_prefix$session_id"
+}
+
+/// Installs mise when it is missing, then tmux through it.
+pub fn install_command() -> str {
+    "$mise_path && (command -v mise >/dev/null 2>&1 || curl -fsSL https://mise.jdx.dev/install.sh | sh) && mise use -g tmux"
+}
+
+/// The actionable explanation for a failed `verify_command`.
+pub fn summarize_verification_failure(stderr: str) -> str {
+    let lower = stderr.lower()
+    if lower.contains("shim exists but is not on path") {
+        "the tmux shim exists, but `$$HOME/.local/share/mise/shims` is not on PATH"
+    } else if lower.contains("shim not found after install") {
+        "mise did not create a tmux shim in `$$HOME/.local/share/mise/shims`"
+    } else {
+        "verify that `mise use -g tmux` succeeds and that tmux is on PATH in the codespace"
+    }
+}
+
+/// One `tmux send-keys` argument: literal text or a named key.
+@derive(std.Eq, std.Show)
+pub enum InputSegment {
+    Text { text: str },
+    Key { name: str },
+}
+
+/// Splits `input` on the earliest special key token: `{enter}`, `{up}`, `{down}`, `{left}`,
+/// `{right}` and `{backspace}` become their tmux key names; anything else stays literal text.
+pub fn parse_input(input: str) -> Vec<InputSegment> {
+    let keys = [
+        ("{enter}", "Enter"),
+        ("{up}", "Up"),
+        ("{down}", "Down"),
+        ("{left}", "Left"),
+        ("{right}", "Right"),
+        ("{backspace}", "BSpace"),
+    ]
+    let segments: Vec<InputSegment> = []
+    let rest = input.clone()
+    while !rest.is_empty() {
+        let best: Option<(u64, u64, str)> = .None
+        for (pattern, key) in keys {
+            let found: Option<u64> = try { .Some(std.text.find(rest, pattern)?) } catch { std.NotFound {} => .None }
+            if found is .Some(at) {
+                let earlier = match best {
+                    .None => true,
+                    .Some((best_at, _, _)) => at < best_at,
+                }
+                if earlier {
+                    best = .Some((at, pattern.len(), key.clone()))
+                }
+            }
+        }
+        let .Some((at, len, key)) = best else {
+            segments.push(InputSegment.Text { text: rest.clone() })
+            break
+        }
+        if at > 0 {
+            segments.push(InputSegment.Text { text: rest[..at].clone() })
+        }
+        segments.push(InputSegment.Key { name: key.clone() })
+        rest = rest[at + len..].clone()
+    }
+    segments
+}
+
+/// Blanks tmux's `Pane is dead ...` decoration lines and trims trailing newlines and spaces.
+pub fn clean_pane_output(s: str) -> str {
+    let kept: Vec<str> = []
+    for line in s.split("\n") {
+        kept.push(if line.starts_with("Pane is dead") { "" } else { line.clone() })
+    }
+    let joined = std.text.join(kept, "\n")
+    let end = joined.len()
+    while end > 0 && (joined.byte(end - 1) == 10u8 || joined.byte(end - 1) == 32u8) {
+        end = end - 1
+    }
+    joined[..end].clone()
+}
+
+/// A `#{pane_dead} #{pane_dead_status}` line that does not parse; `message` is Go's error text.
+@derive(std.Eq, std.Show)
+pub struct PaneStatusError {
+    pub message: str
+}
+
+/// Parses `#{pane_dead} #{pane_dead_status}` into (dead, exit code). Go's SSH client requires
+/// both fields (`parsePaneStatus`); the daemon reads a missing status as exit 0
+/// (`daemonParsePaneStatus`), so `require_exit_status` keeps that difference explicit.
+pub fn parse_pane_status(status: str, require_exit_status: bool) -> (bool, i64) fails { PaneStatusError } {
+    let fields = status.trim().split_whitespace()
+    let minimum: u64 = if require_exit_status { 2 } else { 1 }
+    if fields.len() < minimum {
+        fail PaneStatusError { message: "invalid pane status" }
+    }
+    let dead = fields[0] == "1"
+    if fields.len() == 1 {
+        return (dead, 0)
+    }
+    let code = try {
+        std.text.parse_i64(fields[1])?
+    } catch {
+        _ => fail PaneStatusError { message: "parse pane exit code: strconv.Atoi: parsing ${gh_copilot_codespace.gotext.quote(fields[1])}: invalid syntax" },
+    }
+    (dead, code)
+}

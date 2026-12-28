@@ -1,0 +1,72 @@
+namespace gh_copilot_codespace.fsops
+
+// Native filesystem operations. Every operation is a plain function so both the daemon verbs and
+// the per-call helper CLI (`<helper> filesystem <op>`, JSON on stdin) share one implementation.
+// Operations observe the enclosing task scope's cancellation (Go's request context).
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FsErrorKind {
+    /// Malformed or invalid request (daemon code BAD_REQUEST).
+    BadRequest,
+    /// The enclosing task scope was cancelled (daemon code CANCELED).
+    Canceled,
+    /// The operation failed (daemon code EXEC_FAILED).
+    Failed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FsError {
+    pub kind: FsErrorKind
+    pub message: str
+}
+
+pub fn view(req: gh_copilot_codespace.remote.ViewRequest) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    view_with(req, mut new_cx(), no_hook)?
+}
+
+/// Reads `req.path` confined to `req.root` (empty root: unconfined).
+pub fn read_file_rooted(req: gh_copilot_codespace.remote.RootedReadRequest) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    read_file_with(req.path, req.root, mut new_cx(), no_hook)?
+}
+
+/// Writes base64 `req.data`; returns bytes written. Invalid base64 is a bad request worded like
+/// the Go daemon's parameter decoding error.
+pub fn write_file_rooted(req: gh_copilot_codespace.remote.RootedWriteRequest) -> u64 needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    let data = match decode_base64(req.data) {
+        .Ok(d) => d,
+        .Err(message) => fail bad_request("bad params for ${gh_copilot_codespace.daemonproto.verb_write_file}: $message"),
+    }
+    write_file_with(req.path, data.view_of(), req.overwrite, req.root, mut new_cx(), no_hook)?
+    data.len()
+}
+
+/// Replaces exactly one occurrence; returns the replacement count.
+pub fn edit_file(path: str, old_str: str, new_str: str) -> u64 needs { std.os.Libc } fails { FsError } {
+    edit_file_with(path, old_str, new_str, mut new_cx(), no_hook)?
+    1u64
+}
+
+/// Creates the file and its parents; returns bytes written.
+pub fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    create_file_with(path, content, allow_overwrite, mut new_cx())?
+    content.len()
+}
+
+pub fn grep(req: gh_copilot_codespace.remote.GrepRequest) -> gh_copilot_codespace.remote.GrepResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    grep_with(req, mut new_cx(), no_hook, default_search_tools().rg)?
+}
+
+pub fn glob(req: gh_copilot_codespace.remote.GlobRequest) -> gh_copilot_codespace.remote.GlobResult needs { std.sys.Process, std.os.Libc } fails { FsError } {
+    glob_with(req, new_cx(), default_search_tools().fd)?
+}
+
+pub fn apply_patch(req: gh_copilot_codespace.remote.ApplyPatchRequest) -> gh_copilot_codespace.remote.ApplyPatchResult needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    apply_patch_with(req, mut new_cx(), no_hook)?
+}
+
+/// Helper CLI entry: `op` is view|read|edit|create|write|grep|glob|apply_patch; `input` is exactly
+/// one JSON request document. Returns the JSON response line (without newline; empty for edit and
+/// create, which have no response body), matching the Go helper.
+pub fn run_cli(op: str, input: str) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { FsError } {
+    run_cli_with(op, input, mut new_cx(), default_search_tools())?
+}

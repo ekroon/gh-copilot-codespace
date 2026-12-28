@@ -1,0 +1,431 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/lifecycle_test.go. The Go tests install fake `gh`/`ssh` scripts on PATH;
+// here gh is a scripted `Gh` layer and connecting hands out a `remote.Fake` whose first
+// `run_bash` reply is the workdir listing.
+
+/// A connector fake whose workdir listing finds /workspaces/repo/.
+priv fn workdir_fake() -> gh_copilot_codespace.remote.Fake {
+    gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("/workspaces/repo/\n", 0)] })
+}
+
+priv fn created_replies(name: str) -> Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)> {
+    [("codespace create", .Ok(name.clone())), ("codespace ssh", .Ok("ready"))]
+}
+
+priv fn listed_replies(json: str) -> Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)> {
+    [("codespace list", .Ok(json.clone()))]
+}
+
+/// Registers fake-backed Codespaces `(alias, name)` into a fresh registry.
+priv fn registry_with(entries: Vec<(str, str)>, fake: view gh_copilot_codespace.remote.Fake) -> gh_copilot_codespace.registry.Registry needs { std.sys.Process } {
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    for (alias, name) in entries {
+        try {
+            reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(test_info(alias, name, ""), fake))?
+        } catch {
+            _ => assert false,
+        }
+    }
+    reg
+}
+
+priv fn unrestricted() -> CodespaceAccessPolicy {
+    CodespaceAccessPolicy {}
+}
+
+priv fn selected(names: Vec<str>) -> CodespaceAccessPolicy {
+    CodespaceAccessPolicy { selected_only: true, allowed_codespace_names: names.clone() }
+}
+
+// --- create_codespace ---
+
+test "create_codespace requires a repository" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, _) = lifecycle_call(reg, [], unrestricted(), fake, .Create, no_args())
+        assert res.is_error
+        assert result_text(res).contains("missing required parameter")
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace refuses an alias already in use" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("github", "cs-old")], fake)
+        let (res, _, calls, _) = lifecycle_call(reg, [], unrestricted(), fake, .Create, args_of([("repository", json_str("github/github")), ("alias", json_str("github"))]))
+        assert res.is_error
+        assert result_text(res).contains("already in use")
+        assert calls.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace reports a failed gh create" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, _) = lifecycle_call(reg, [("codespace create", gh_err("quota exceeded"))], unrestricted(), fake, .Create, args_of([("repository", json_str("github/github"))]))
+        assert res.is_error
+        assert result_text(res).contains("quota exceeded")
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace adds the created codespace to the selected-only allowlist" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, names, _, _) = lifecycle_call(reg, created_replies("cs-created"), selected(["cs-selected"]), fake, .Create, args_of([("repository", json_str("owner/repo"))]))
+        assert !res.is_error
+        assert names == ["cs-selected", "cs-created"]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace cleans up when it loses a registration race" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("preexisting-alias", "created-cs-name")], fake)
+        let (res, _, _, requests) = lifecycle_call(reg, created_replies("created-cs-name"), unrestricted(), fake, .Create, args_of([("repository", json_str("owner/repo"))]))
+        assert res.is_error
+        assert result_text(res).contains("registration failed")
+        assert requests.len() == 1
+        assert reg.len() == 1
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace explains a permissions error with its authorization URL" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let replies: Vec<(str, Result<str, gh_copilot_codespace.gh.GhError>)> = [("codespace create", gh_err("exit status 1\nYou must authorize or deny additional permissions https://github.com/codespaces/test/permissions"))]
+        let (res, _, _, _) = lifecycle_call(reg, replies, unrestricted(), fake, .Create, args_of([("repository", json_str("github/github"))]))
+        assert res.is_error
+        let text = result_text(res)
+        assert text.contains("https://github.com/codespaces/test/permissions")
+        assert text.contains("default_permissions=true")
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace passes --default-permissions when requested" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let args = args_of([("repository", json_str("github/github")), ("default_permissions", json_bool(true))])
+        let (_, _, calls, _) = lifecycle_call(reg, created_replies("test-cs-name"), unrestricted(), fake, .Create, args)
+        let first = calls.get(0) ?? []
+        assert first == ["codespace", "create", "-R", "github/github", "--default-permissions"]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "create_codespace registers the connected backend with the detected workdir" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, calls, requests) = lifecycle_call(reg, created_replies("cs-created"), unrestricted(), fake, .Create, args_of([("repository", json_str("owner/repo"))]))
+        assert !res.is_error
+        assert result_text(res) == "Created and connected codespace \"cs-created\" (alias: repo)\nRepository: owner/repo\nWorkdir: /workspaces/repo"
+        assert reg.len() == 1
+        assert requests == [gh_copilot_codespace.transport.ConnectRequest { codespace_name: "cs-created", repository: "owner/repo" }]
+        assert (calls.get(1) ?? []) == ["codespace", "ssh", "-c", "cs-created", "--", "echo ready"]
+        let cs = reg.resolve("repo") ?? return assert false
+        assert cs.info.workdir == "/workspaces/repo"
+        assert cs.info.helper_path == ""
+        cs.release()
+        let listing = first_call(fake.calls())
+        assert listing == .Some(gh_copilot_codespace.remote.FakeCall.RunBash { command: "ls -d /workspaces/*/ 2>/dev/null", cwd: "/workspaces" })
+        reg.release()
+        fake.release()
+    }
+}
+
+// --- delete_codespace ---
+
+test "delete_codespace disconnects without deleting by default" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("github", "cs-abc")], fake)
+        let (res, _, calls, _) = lifecycle_call(reg, [], unrestricted(), fake, .Delete, args_of([("codespace", json_str("github"))]))
+        assert !res.is_error
+        assert result_text(res).contains("Disconnected")
+        assert result_text(res).contains("still running")
+        assert reg.len() == 0
+        assert calls.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "delete_codespace deletes the codespace from GitHub when asked" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("github", "cs-abc")], fake)
+        let args = args_of([("codespace", json_str("github")), ("delete", json_bool(true))])
+        let (res, _, calls, _) = lifecycle_call(reg, [("codespace delete", .Ok("deleted"))], unrestricted(), fake, .Delete, args)
+        assert !res.is_error
+        assert result_text(res).contains("deleted")
+        assert calls == [["codespace", "delete", "-c", "cs-abc", "--force"]]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "delete_codespace keeps the allowlist on disconnect" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("repo", "cs-created")], fake)
+        let (res, names, _, _) = lifecycle_call(reg, [], selected(["cs-created"]), fake, .Delete, args_of([("codespace", json_str("repo"))]))
+        assert !res.is_error
+        assert names == ["cs-created"]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "delete_codespace removes the allowlist entry after deleting" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("repo", "cs-created")], fake)
+        let args = args_of([("codespace", json_str("repo")), ("delete", json_bool(true))])
+        let (res, names, _, _) = lifecycle_call(reg, [("codespace delete", .Ok("deleted"))], selected(["cs-created"]), fake, .Delete, args)
+        assert !res.is_error
+        assert names.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "delete_codespace keeps the allowlist entry when deleting fails" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("repo", "cs-created")], fake)
+        let args = args_of([("codespace", json_str("repo")), ("delete", json_bool(true))])
+        let (res, names, _, _) = lifecycle_call(reg, [("codespace delete", gh_err("GitHub unavailable"))], selected(["cs-created"]), fake, .Delete, args)
+        assert res.is_error
+        assert names == ["cs-created"]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "delete_codespace reports an unknown alias" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, _) = lifecycle_call(reg, [], unrestricted(), fake, .Delete, args_of([("codespace", json_str("nonexistent"))]))
+        assert res.is_error
+        reg.release()
+        fake.release()
+    }
+}
+
+// --- connect_codespace ---
+
+test "connect_codespace requires a name" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, requests) = lifecycle_call(reg, [], unrestricted(), fake, .Connect, no_args())
+        assert res.is_error
+        assert requests.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "connect_codespace refuses a codespace that is already connected" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([("graph-hopper", "graph-hopper-pre-prod-97pxr4rj4cpg79")], fake)
+        let (res, _, _, requests) = lifecycle_call(reg, [], unrestricted(), fake, .Connect, args_of([("name", json_str("graph-hopper-pre-prod-97pxr4rj4cpg79"))]))
+        assert res.is_error
+        assert result_text(res).contains("already connected as alias \"graph-hopper\"")
+        assert requests.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "connect_codespace keeps the selected-only allowlist unchanged" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let replies = listed_replies(r#"[{"name":"cs-selected","repository":"owner/repo"}]"#)
+        let (res, names, _, requests) = lifecycle_call(reg, replies, selected(["cs-selected"]), fake, .Connect, args_of([("name", json_str("cs-selected"))]))
+        assert !res.is_error
+        assert names == ["cs-selected"]
+        assert requests == [gh_copilot_codespace.transport.ConnectRequest { codespace_name: "cs-selected", repository: "owner/repo" }]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "connect_codespace registers the connector backend without a helper path" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let replies = listed_replies(r#"[{"name":"cs-selected","repository":"owner/repo"}]"#)
+        let (res, _, _, _) = lifecycle_call(reg, replies, unrestricted(), fake, .Connect, args_of([("name", json_str("cs-selected"))]))
+        assert !res.is_error
+        assert result_text(res) == "Connected to codespace \"cs-selected\" (alias: cs-selected)\nWorkdir: /workspaces/repo"
+        let cs = reg.resolve("cs-selected") ?? return assert false
+        assert cs.info.repository == "owner/repo"
+        assert cs.info.helper_path == ""
+        cs.release()
+        assert count_calls(fake.calls(), "run_bash") == 1
+        reg.release()
+        fake.release()
+    }
+}
+
+test "connect_codespace reports connector failures" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, requests) = lifecycle_call_with(reg, [], unrestricted(), fake, .Some(fake_failed("deploy failed")), .Connect, args_of([("name", json_str("cs-x"))]))
+        assert res.is_error
+        assert result_text(res).starts_with("SSH setup failed: ")
+        assert requests.len() == 1
+        assert reg.len() == 0
+        reg.release()
+        fake.release()
+    }
+}
+
+test "selected-only connect_codespace rejects an unlisted codespace" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, requests) = lifecycle_call(reg, [], selected([]), fake, .Connect, args_of([("name", json_str("graph-hopper-pre-prod-97pxr4rj4cpg79"))]))
+        assert res.is_error
+        let text = result_text(res)
+        assert text.contains("no existing codespaces were selected at startup")
+        assert text.contains("create_codespace")
+        assert requests.is_empty()
+        reg.release()
+        fake.release()
+    }
+}
+
+test "selected-only connect_codespace points at the allowlist when one exists" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, _, _) = lifecycle_call(reg, [], selected(["cs-selected", "cs-created"]), fake, .Connect, args_of([("name", json_str("cs-blocked"))]))
+        assert res.is_error
+        let text = result_text(res)
+        assert text.contains("wasn't selected at startup for this selected-only session")
+        assert text.contains("list_available_codespaces")
+        assert text.contains("create_codespace")
+        reg.release()
+        fake.release()
+    }
+}
+
+// --- access policy and serialized config ---
+
+test "access policy allows existing codespaces per selection" {
+    assert unrestricted().allows_existing("cs-any")
+    assert selected(["cs-allowed"]).allows_existing("cs-allowed")
+    assert !selected(["cs-allowed"]).allows_existing("cs-blocked")
+}
+
+test "lifecycle config data round-trips a normalized policy" {
+    let data = marshal_lifecycle_config_data(LifecycleConfig { access_policy: selected(["cs-2", "cs-1", "cs-2", ""]) })
+    assert data == r#"{"accessPolicy":{"selectedOnly":true,"allowedCodespaceNames":["cs-2","cs-1"]}}"#
+    let cfg = parse_lifecycle_config_data(data)?
+    assert cfg.access_policy == selected(["cs-2", "cs-1"])
+}
+
+test "lifecycle config data is empty by default and ignores the legacy workspace" {
+    assert marshal_lifecycle_config_data(LifecycleConfig {}) == ""
+    let cfg = parse_lifecycle_config_data(r#"{"workspace":{"name":"removed","dir":"/removed"}}"#)?
+    assert cfg.access_policy == unrestricted()
+    let blank = parse_lifecycle_config_data("  ")?
+    assert blank.access_policy == unrestricted()
+}
+
+test "lifecycle config data rejects malformed JSON" {
+    let failed = try {
+        let _ = parse_lifecycle_config_data("{")?
+        ""
+    } catch {
+        e => e.message,
+    }
+    assert failed.starts_with("parsing lifecycle config: ")
+}
+
+// --- list_available_codespaces / get_codespace_options ---
+
+test "list_available_codespaces hides codespaces outside the selected-only allowlist" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let replies = listed_replies(r#"[{"name":"cs-allowed","displayName":"Allowed","repository":"owner/repo","state":"Available"},{"name":"cs-blocked","displayName":"Blocked","repository":"owner/repo","state":"Shutdown"}]"#)
+        let (res, _, calls, _) = lifecycle_call(reg, replies, selected(["cs-allowed"]), fake, .ListAvailable, no_args())
+        assert !res.is_error
+        let text = result_text(res)
+        assert text.contains("cs-allowed")
+        assert !text.contains("cs-blocked")
+        assert text.contains("connect_codespace(name=\"<codespace-name>\")")
+        assert calls == [["codespace", "list", "--json", "name,displayName,repository,state", "--limit", "50"]]
+        reg.release()
+        fake.release()
+    }
+}
+
+test "list_available_codespaces suggests create when no selected codespace is available" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let replies = listed_replies(r#"[{"name":"cs-blocked","displayName":"Blocked","repository":"owner/repo","state":"Available"}]"#)
+        let (res, _, _, _) = lifecycle_call(reg, replies, selected([]), fake, .ListAvailable, no_args())
+        assert !res.is_error
+        let text = result_text(res)
+        assert text.contains("No codespaces selected at startup are available to connect in this selected-only session.")
+        assert text.contains("create_codespace")
+        assert !text.contains("connect_codespace")
+        reg.release()
+        fake.release()
+    }
+}
+
+test "extract_url finds the first GitHub URL without trailing punctuation" {
+    let cases: Vec<(str, str)> = [
+        (
+            "You must authorize or deny additional permissions requested by this codespace before continuing. https://github.com/codespaces/some-codespace/permissions",
+            "https://github.com/codespaces/some-codespace/permissions",
+        ),
+        ("You must authorize or deny additional permissions", ""),
+        ("Visit https://github.com/settings/codespaces.", "https://github.com/settings/codespaces"),
+        ("", ""),
+    ]
+    for (input, want) in cases {
+        assert extract_url(input) == want
+    }
+}
+
+test "get_codespace_options requires a repository" {
+    provide { std.sys.Process.Test, std.os.Libc, std.sys.MemFs, std.Log.Null } {
+        let fake = workdir_fake()
+        let reg = registry_with([], fake)
+        let (res, _, calls, _) = lifecycle_call(reg, [], unrestricted(), fake, .Options, no_args())
+        assert res.is_error
+        assert calls.is_empty()
+        reg.release()
+        fake.release()
+    }
+}

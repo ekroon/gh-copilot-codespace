@@ -1,0 +1,377 @@
+namespace gh_copilot_codespace.fsops
+
+// Go `daemonView`: directory listings, bounded text views, and image/binary metadata.
+
+priv const view_classification_max: u64 = 8u64 * 1024u64
+priv const directory_list_max_depth: u64 = 2u64
+priv const directory_read_batch: u64 = 128u64
+priv const view_buffer_size: u64 = 4096u64
+
+priv fn view_with(req: gh_copilot_codespace.remote.ViewRequest, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    let r = req.normalize()
+    check_cancel(cx)?
+    if r.path.is_empty() {
+        fail failed("view path: path is required")
+    }
+    let info = try {
+        lstat(r.path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view path", OsErr { code, message }),
+    }
+    if info.kind is .Dir {
+        return view_directory(mut cx, r.path)?
+    }
+    if !is_regular(info) {
+        fail failed("view path: ${r.path} is not a regular file")
+    }
+    view_regular_file(r.path, r.view_range, r.force_read_large_files, mut cx, hook)?
+}
+
+priv struct DirCollector {
+    entries: Vec<str>
+    content: std.bytes.Bytes
+    truncated: bool = false
+}
+
+priv fn DirCollector.add(mut c: DirCollector, entry: str) -> bool {
+    let entry_bytes = entry.len() + 1u64
+    if c.entries.len() >= gh_copilot_codespace.remote.max_directory_entries || c.content.len() + entry_bytes > gh_copilot_codespace.remote.max_view_bytes {
+        c.truncated = true
+        return false
+    }
+    c.entries.push(entry.clone())
+    c.content.push_str(entry)
+    c.content.push_byte('\n')
+    true
+}
+
+priv fn view_directory(mut cx: Cx, root: str) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    let collector = DirCollector { entries: [], content: std.bytes.Bytes.new(), truncated: false }
+    let _ = collect_directory_entries(mut cx, root, "", 1u64, mut collector)?
+    gh_copilot_codespace.remote.ViewResult {
+        kind: gh_copilot_codespace.remote.view_kind_directory,
+        content: collector.content.into_str_lossy(),
+        entries: collector.entries,
+        truncated: collector.truncated,
+        limit: .Some(gh_copilot_codespace.remote.max_directory_entries.to_i64()),
+        byte_limit: .Some(gh_copilot_codespace.remote.max_view_bytes.to_i64()),
+    }
+}
+
+/// Directory entries in Go `ReadDir(128)` order: each batch of the kernel order sorted by name.
+priv fn sorted_batches(items: Vec<std.sys.DirEntry>) -> Vec<std.sys.DirEntry> {
+    let out: Vec<std.sys.DirEntry> = []
+    let start = 0u64
+    while start < items.len() {
+        let end = std.num.min(start + directory_read_batch, items.len())
+        let names: Vec<str> = []
+        for i in start..end {
+            names.push(items[i].name.clone())
+        }
+        names.sort()
+        for name in names {
+            for i in start..end {
+                if items[i].name == name {
+                    out.push(items[i].clone())
+                    break
+                }
+            }
+        }
+        start = end
+    }
+    out
+}
+
+priv fn collect_directory_entries(mut cx: Cx, root: str, rel: str, depth: u64, mut collector: DirCollector) -> bool needs { std.os.Libc } fails { FsError } {
+    if depth > directory_list_max_depth {
+        return false
+    }
+    check_cancel(cx)?
+    let path = if rel.is_empty() { root.clone() } else { join(root, rel) }
+    let listed = try {
+        list_names(path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view directory", OsErr { code, message }),
+    }
+    for item in sorted_batches(listed) {
+        check_cancel(cx)?
+        if is_hidden_search_entry(item.name) {
+            continue
+        }
+        let child_rel = if rel.is_empty() { item.name.clone() } else { join(rel, item.name) }
+        if item.kind is .Dir {
+            if !collector.add("$child_rel/") {
+                return true
+            }
+            if depth < directory_list_max_depth {
+                if collect_directory_entries(mut cx, root, child_rel, depth + 1u64, mut collector)? {
+                    return true
+                }
+            }
+            continue
+        }
+        if !collector.add(child_rel) {
+            return true
+        }
+    }
+    false
+}
+
+/// Go `daemonIsHiddenSearchEntry`.
+priv fn is_hidden_search_entry(name: str) -> bool {
+    name.starts_with(".")
+}
+
+priv fn view_regular_file(path: str, view_range: Vec<i64>, force: bool, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    let before = try {
+        lstat(path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view file", OsErr { code, message }),
+    }
+    if !is_regular(before) {
+        fail failed("view file: $path is not a regular file")
+    }
+    let fd = try {
+        open_read_nofollow(path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view file", OsErr { code, message }),
+    }
+    defer std.os.close_quiet(move fd)
+    let info = try {
+        fstat(fd, path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view file", OsErr { code, message }),
+    }
+    if !is_regular(info) {
+        fail failed("view file: $path is not a regular file")
+    }
+    if !same_file(before, info) {
+        fail failed("view file: $path changed while opening")
+    }
+
+    let sample = std.bytes.Bytes.with_capacity(view_classification_max)
+    check_cancel(cx)?
+    let got = read_some(mut sample, fd, view_classification_max)
+    if got is .Err(code) {
+        fail wrap_os("view file", os_err("read", path, code))
+    }
+    if sample.len() > 0u64 {
+        notify(mut cx, hook, .ViewRead { n: sample.len() })
+    }
+    check_cancel(cx)?
+
+    let mime_type = detect_mime(path, sample.view_of())
+    if mime_type.starts_with("image/") {
+        let result = gh_copilot_codespace.remote.ViewResult {
+            kind: gh_copilot_codespace.remote.view_kind_image,
+            content: binary_summary("Image file", mime_type, info.len),
+            mime_type: mime_type.clone(),
+        }
+        if !force && info.len > gh_copilot_codespace.remote.max_view_bytes {
+            result.truncated = true
+            return result
+        }
+        seek_or_fail(fd, path)?
+        let limit = if force { std.u64.MAX } else { gh_copilot_codespace.remote.max_view_bytes + 1u64 }
+        let data = view_read_all(fd, path, limit, mut cx, hook)?
+        if !force && data.len() > gh_copilot_codespace.remote.max_view_bytes {
+            result.truncated = true
+            return result
+        }
+        result.base64_data = std.enc.base64_str(data.view_of(), .Standard)
+        return result
+    }
+    if looks_binary(sample.view_of(), mime_type) {
+        return binary_view_result(mime_type, info.len)
+    }
+    seek_or_fail(fd, path)?
+    view_text_file(fd, path, view_range, force, mime_type, info.len, mut cx, hook)?
+}
+
+priv fn seek_or_fail(fd: std.os.Fd, path: str) needs { std.os.Libc } fails { FsError } {
+    try {
+        seek_start(fd, path)?
+    } catch {
+        OsErr { code, message } => fail wrap_os("view file", OsErr { code, message }),
+    }
+}
+
+/// `io.ReadAll` over the cancellable view reader, bounded like `io.LimitReader(limit)`.
+priv fn view_read_all(fd: std.os.Fd, path: str, limit: u64, mut cx: Cx, hook: Ev -> Out) -> std.bytes.Bytes needs { std.os.Libc } fails { FsError } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        if data.len() >= limit {
+            return data
+        }
+        check_cancel(cx)?
+        let chunk = std.num.min(limit - data.len(), 64u64 * 1024u64)
+        let got = read_some(mut data, fd, chunk)
+        let n = match got {
+            .Ok(n) => n,
+            .Err(code) => fail wrap_os("view file", os_err("read", path, code)),
+        }
+        if n > 0u64 {
+            notify(mut cx, hook, .ViewRead { n })
+        }
+        check_cancel(cx)?
+        if n == 0u64 {
+            return data
+        }
+    }
+}
+
+/// The view reader's fill step (Go `daemonViewReader.Read` under `bufio`).
+priv fn view_fill(mut b: LineBuf, fd: std.os.Fd, path: str, mut cx: Cx, hook: Ev -> Out) needs { std.os.Libc } {
+    if is_cancelled(cx) {
+        b.err = .Canceled
+        return
+    }
+    match read_some(mut b.data, fd, spare(b)) {
+        .Err(code) => {
+            b.err = .Io { message: os_err("read", path, code).message }
+        },
+        .Ok(n) => {
+            if n > 0u64 {
+                notify(mut cx, hook, .ViewRead { n })
+            }
+            if is_cancelled(cx) {
+                b.err = .Canceled
+            } else if n == 0u64 {
+                b.err = .Eof
+            }
+        },
+    }
+}
+
+priv fn view_read_slice(mut b: LineBuf, fd: std.os.Fd, path: str, mut cx: Cx, hook: Ev -> Out) -> Frag needs { std.os.Libc } {
+    loop {
+        if take_slice(mut b) is .Some(frag) {
+            return frag
+        }
+        view_fill(mut b, fd, path, mut cx, hook)
+    }
+}
+
+priv fn view_text_file(fd: std.os.Fd, path: str, view_range: Vec<i64>, force: bool, mime_type: str, size: u64, mut cx: Cx, hook: Ev -> Out) -> gh_copilot_codespace.remote.ViewResult needs { std.os.Libc } fails { FsError } {
+    check_cancel(cx)?
+    let reader = line_buf(view_buffer_size)
+    let out = std.bytes.Bytes.new()
+    let truncated = false
+    let line_no = 1i64
+    let line_started = false
+    let pending = std.bytes.Bytes.new()
+    let collect = true
+
+    loop {
+        check_cancel(cx)?
+        let frag = view_read_slice(mut reader, fd, path, mut cx, hook)
+        match frag.err {
+            .Canceled => fail canceled(),
+            .Io { message } => fail failed("view file: $message"),
+            _ => {},
+        }
+        let eof = frag.err is .Eof
+        let flen = frag.bytes.len()
+        if flen == 0u64 && eof {
+            break
+        }
+        let line_ended = flen > 0u64 && frag.bytes.byte(flen - 1u64) == '\n'
+        let body_len = if line_ended { flen - 1u64 } else { flen }
+        let final_fragment = line_ended || eof
+
+        if collect && line_in_range(line_no, view_range) {
+            if std.bytes.find_byte(frag.bytes.view_of(), 0u64, body_len, 0u8) < body_len {
+                return binary_view_result(mime_type, size)
+            }
+            if !line_started {
+                let prefix = "$line_no. "
+                if !force && out.len() + prefix.len() + 1u64 > gh_copilot_codespace.remote.max_view_bytes {
+                    truncated = true
+                    collect = false
+                } else {
+                    out.push_str(prefix)
+                    line_started = true
+                }
+            }
+            if collect {
+                pending.push_bytes(frag.bytes.view_range(0u64, body_len))
+                let (complete, invalid) = complete_utf8_prefix(pending.view_of(), pending.len(), final_fragment)
+                if invalid {
+                    return binary_view_result(mime_type, size)
+                }
+                if append_view_content(mut out, pending.view_range(0u64, complete), force) {
+                    truncated = true
+                    collect = false
+                    pending.clear()
+                } else {
+                    pending.consume(complete)
+                }
+                if final_fragment && collect {
+                    out.push_byte('\n')
+                    line_started = false
+                    pending.clear()
+                }
+            }
+        }
+
+        if final_fragment {
+            line_no += 1i64
+            if view_range.len() == 2u64 && view_range[1] != -1i64 && line_no > view_range[1] {
+                break
+            }
+        }
+        if !collect || eof {
+            break
+        }
+    }
+
+    gh_copilot_codespace.remote.ViewResult {
+        kind: gh_copilot_codespace.remote.view_kind_file,
+        content: out.into_str_lossy(),
+        truncated,
+        mime_type: mime_type.clone(),
+    }
+}
+
+priv fn binary_view_result(mime_type: str, size: u64) -> gh_copilot_codespace.remote.ViewResult {
+    gh_copilot_codespace.remote.ViewResult {
+        kind: gh_copilot_codespace.remote.view_kind_file,
+        content: binary_summary("Binary file", mime_type, size),
+        mime_type: mime_type.clone(),
+        truncated: true,
+    }
+}
+
+/// Go `daemonAppendViewContent`: appends within the result cap, cutting at a rune boundary.
+/// Returns true when the content was cut.
+priv fn append_view_content(mut out: std.bytes.Bytes, content: [u8], force: bool) -> bool {
+    if force {
+        out.push_bytes(content)
+        return false
+    }
+    let max = gh_copilot_codespace.remote.max_view_bytes
+    let available = if out.len() + 1u64 >= max { 0u64 } else { max - out.len() - 1u64 }
+    if content.len() <= available {
+        out.push_bytes(content)
+        return false
+    }
+    let cut = valid_utf8_prefix(content, available)
+    out.push_bytes(content[0u64..cut])
+    if out.len() < max {
+        out.push_byte('\n')
+    }
+    true
+}
+
+/// Go `daemonLineInRange`.
+priv fn line_in_range(line_no: i64, view_range: Vec<i64>) -> bool {
+    if view_range.len() != 2u64 {
+        return true
+    }
+    let start = view_range[0]
+    let end = view_range[1]
+    if line_no < start {
+        return false
+    }
+    end == -1i64 || line_no <= end
+}

@@ -1,0 +1,412 @@
+namespace gh_copilot_codespace.ssh
+
+priv const test_helper: str = "/remote/gh-copilot-codespace"
+
+/// A scripted client whose verified helper is `test_helper`.
+priv fn helper_client(replies: Vec<ExecReply>) -> Client {
+    let c = Client.scripted("demo", replies)
+    try {
+        c.select_filesystem_helper(test_helper, gh_copilot_codespace.helperinfo.current())?
+    } catch {
+        _ => assert false,
+    }
+    c
+}
+
+/// The `gh codespace ssh` argv that runs `<helper> filesystem <op>` (no multiplexing).
+priv fn helper_argv(op: str) -> Vec<str> {
+    ["gh", "codespace", "ssh", "-c", "demo", "--", wrap_with_bootstrap("'$test_helper' filesystem $op")]
+}
+
+/// The stdin of the `index`th launch, or empty when none was attached.
+priv fn stdin_of(c: view Client, index: u64) -> str {
+    match c.exec_calls()[index].stdin {
+        .Some(input) => input.clone(),
+        .None => "",
+    }
+}
+
+priv fn remote_message(e: gh_copilot_codespace.remote.RemoteError) -> str {
+    e.message()
+}
+
+test "selecting a helper requires an absolute path and verified metadata" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = Client.new("demo")
+        defer c.release()
+        assert c.helper_path() == ""
+
+        c.select_filesystem_helper("/remote/helper", gh_copilot_codespace.helperinfo.current())?
+        assert c.helper_path() == "/remote/helper"
+
+        let relative = try { c.select_filesystem_helper("remote/helper", gh_copilot_codespace.helperinfo.current())?; "" } catch { SshError { message } => message.clone() }
+        assert relative == "filesystem helper path \"remote/helper\" is not absolute"
+
+        let info = gh_copilot_codespace.helperinfo.current()
+        info.filesystem_protocol = "0"
+        let incompatible = try { c.select_filesystem_helper("/remote/other", info)?; "" } catch { SshError { message } => message.clone() }
+        assert incompatible.starts_with("select filesystem helper: ")
+        assert incompatible.contains("filesystem protocol")
+        assert c.helper_path() == "/remote/helper"
+    }
+}
+
+test "filesystem operations without a verified helper are unavailable and never launch" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = Client.scripted("demo", [])
+        defer c.release()
+        let unavailable = try {
+            let _ = c.view(gh_copilot_codespace.remote.ViewRequest { path: "/workspaces/repo/sample.txt" })?
+            ""
+        } catch {
+            gh_copilot_codespace.remote.RemoteError.Unavailable { message } => message.clone(),
+            gh_copilot_codespace.remote.RemoteError.Failed { message, .. } => "failed: $message",
+            gh_copilot_codespace.remote.RemoteError.ConnectionLost { lost } => "connection lost: ${lost.summary()}",
+        }
+        assert unavailable == "view: compatible deployed filesystem helper is unavailable"
+        assert c.exec_calls().is_empty()
+    }
+}
+
+test "view sends the normalized request to the helper on stdin" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stdout: "{\"kind\":\"file\",\"content\":\"2. beta\\n\",\"truncated\":false}\n" }])
+        defer c.release()
+        let got = c.view(gh_copilot_codespace.remote.ViewRequest { path: "/workspaces/repo/sample.txt", view_range: [2, 2] })?
+        assert got.kind == gh_copilot_codespace.remote.view_kind_file
+        assert got.content == "2. beta\n"
+
+        let want: Vec<Vec<str>> = [helper_argv("view")]
+        assert c.exec_argvs() == want
+        let payload = std.json.decode<gh_copilot_codespace.remote.ViewRequest>(stdin_of(c, 0))?
+        assert payload.path == "/workspaces/repo/sample.txt"
+        assert payload.view_range == [2, 2]
+        assert !std.text.join(c.exec_argvs()[0], " ").contains("python")
+    }
+}
+
+test "relative paths resolve against the current workdir" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([
+            ExecReply { stdout: "{\"kind\":\"file\",\"content\":\"1. before\\n\"}\n" },
+            ExecReply {},
+            ExecReply {},
+        ])
+        defer c.release()
+        c.set_workdir("/workspaces/repo/after-cd")
+        let _ = c.view(gh_copilot_codespace.remote.ViewRequest { path: "view.txt" })?
+        assert c.edit_file("edit.txt", "before", "after")? == 1
+        assert c.create_file("create.txt", "created\n", false)? == 8
+
+        assert std.json.decode<gh_copilot_codespace.remote.ViewRequest>(stdin_of(c, 0))?.path == "/workspaces/repo/after-cd/view.txt"
+        let edit = std.json.decode<gh_copilot_codespace.daemonproto.EditFileParams>(stdin_of(c, 1))?
+        assert edit == gh_copilot_codespace.daemonproto.EditFileParams { path: "/workspaces/repo/after-cd/edit.txt", old_str: "before", new_str: "after" }
+        let create = std.json.decode<gh_copilot_codespace.daemonproto.CreateFileParams>(stdin_of(c, 2))?
+        assert create.path == "/workspaces/repo/after-cd/create.txt"
+        assert create.allow_overwrite == .None
+        let want: Vec<Vec<str>> = [helper_argv("view"), helper_argv("edit"), helper_argv("create")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "create transfers content over stdin, never inline" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply {}, ExecReply {}])
+        defer c.release()
+        assert c.create_file("/workspaces/repo/new.txt", "hello\nworld\n", false)? == 12
+        let payload = std.json.decode<gh_copilot_codespace.daemonproto.CreateFileParams>(stdin_of(c, 0))?
+        assert payload.path == "/workspaces/repo/new.txt"
+        assert payload.content == "hello\nworld\n"
+        assert !std.text.join(c.exec_argvs()[0], " ").contains("hello")
+
+        let _ = c.create_file("/workspaces/repo/new.txt", "again", true)?
+        assert std.json.decode<gh_copilot_codespace.daemonproto.CreateFileParams>(stdin_of(c, 1))?.allow_overwrite == .Some(true)
+    }
+}
+
+test "grep sends the resolved cwd and keeps the requested paths and mode" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stdout: "{\"output\":\"src/main.go:7:Needle\\n\",\"truncated\":true,\"skipped_files\":2,\"input_byte_limit\":16777216}\n" }])
+        defer c.release()
+        c.set_workdir("/workspaces/repo")
+        let got = c.grep(gh_copilot_codespace.remote.GrepRequest {
+            pattern: "Needle",
+            paths: ["src", "pkg"],
+            glob: "*.go",
+            output_mode: gh_copilot_codespace.remote.grep_mode_content,
+            file_type: "go",
+            case_insensitive: true,
+            context: .Some(3),
+            line_numbers: .Some(false),
+            head_limit: .Some(5),
+            multiline: true,
+        })?
+        assert got.output == "src/main.go:7:Needle\n"
+        assert got.output_mode == gh_copilot_codespace.remote.grep_mode_content
+        assert got.truncated
+        assert got.skipped_files == .Some(2)
+        assert got.input_byte_limit == .Some(gh_copilot_codespace.remote.max_file_transfer_bytes.to_i64())
+        assert got.paths == ["src", "pkg"]
+
+        let payload = std.json.decode<gh_copilot_codespace.remote.GrepRequest>(stdin_of(c, 0))?
+        assert payload.cwd == "/workspaces/repo"
+        assert payload.head_limit == .Some(5)
+        assert payload.paths == ["src", "pkg"]
+        assert !stdin_of(c, 0).contains("\"args\"")
+        let want: Vec<Vec<str>> = [helper_argv("grep")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "grep rejects an unsupported output mode before launching" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([])
+        defer c.release()
+        let message = try {
+            let _ = c.grep(gh_copilot_codespace.remote.GrepRequest { pattern: "x", output_mode: "lines", cwd: "/w" })?
+            ""
+        } catch {
+            e => remote_message(e),
+        }
+        assert message == "grep: unsupported output mode \"lines\""
+        assert c.exec_calls().is_empty()
+    }
+}
+
+test "glob supports multiple roots" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stdout: "{\"output\":\"pkg/foo.go\\nsrc/bar.go\\n\"}\n" }])
+        defer c.release()
+        let got = c.glob(gh_copilot_codespace.remote.GlobRequest { pattern: "**/*.go", paths: ["pkg", "src"], cwd: "/workspaces/repo" })?
+        assert got.output == "pkg/foo.go\nsrc/bar.go\n"
+        assert got.paths == ["pkg", "src"]
+        let payload = std.json.decode<gh_copilot_codespace.remote.GlobRequest>(stdin_of(c, 0))?
+        assert payload.pattern == "**/*.go"
+        assert payload.cwd == "/workspaces/repo"
+        assert payload.paths == ["pkg", "src"]
+        let want: Vec<Vec<str>> = [helper_argv("glob")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "apply_patch transfers the patch over stdin and defaults cwd to the workdir" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([
+            ExecReply { stdout: "{\"output\":\"Patch applied.\",\"files_changed\":1}\n" },
+            ExecReply { stdout: "{\"output\":\"ok\"}" },
+        ])
+        defer c.release()
+        let got = c.apply_patch(gh_copilot_codespace.remote.ApplyPatchRequest { patch: "*** Begin Patch\n*** End Patch\n", cwd: "/workspaces/repo" })?
+        assert got.output == "Patch applied."
+        assert got.files_changed == .Some(1)
+        let payload = std.json.decode<gh_copilot_codespace.remote.ApplyPatchRequest>(stdin_of(c, 0))?
+        assert payload == gh_copilot_codespace.remote.ApplyPatchRequest { patch: "*** Begin Patch\n*** End Patch\n", cwd: "/workspaces/repo" }
+
+        c.set_workdir("/workspaces/other")
+        let _ = c.apply_patch(gh_copilot_codespace.remote.ApplyPatchRequest { patch: "p" })?
+        assert std.json.decode<gh_copilot_codespace.remote.ApplyPatchRequest>(stdin_of(c, 1))?.cwd == "/workspaces/other"
+        let want: Vec<Vec<str>> = [helper_argv("apply_patch"), helper_argv("apply_patch")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "rooted reads and writes keep their root regardless of the workdir" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stdout: "{\"data\":\"AP94\"}\n" }, ExecReply {}])
+        defer c.release()
+        c.set_workdir("/workspaces/repo/internal/ssh")
+        let read = c.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest { path: "/workspaces/repo/root.bin", root: "/workspaces/repo" })?
+        let content: Vec<u8> = [0u8, 255u8, 120u8]
+        assert read.into_vec() == content
+
+        let written = c.write_file_rooted(gh_copilot_codespace.remote.RootedWriteRequest {
+            path: "/workspaces/repo/root.bin",
+            root: "/workspaces/repo",
+            data: std.enc.base64_str(content, .Standard),
+            overwrite: true,
+        })?
+        assert written == 3
+        let read_payload = std.json.decode<gh_copilot_codespace.remote.RootedReadRequest>(stdin_of(c, 0))?
+        assert read_payload == gh_copilot_codespace.remote.RootedReadRequest { path: "/workspaces/repo/root.bin", root: "/workspaces/repo" }
+        let write_payload = std.json.decode<gh_copilot_codespace.remote.RootedWriteRequest>(stdin_of(c, 1))?
+        assert write_payload.path == "/workspaces/repo/root.bin"
+        assert write_payload.root == "/workspaces/repo"
+        assert write_payload.data == "AP94"
+        assert write_payload.overwrite
+        let want: Vec<Vec<str>> = [helper_argv("read"), helper_argv("write")]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "rooted relative paths resolve against the root" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stdout: "{\"data\":\"\"}" }])
+        defer c.release()
+        let _ = c.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest { path: "blob.bin", root: "/workspaces/repo" })?
+        assert std.json.decode<gh_copilot_codespace.remote.RootedReadRequest>(stdin_of(c, 0))?.path == "/workspaces/repo/blob.bin"
+    }
+}
+
+test "writes reject invalid base64 and oversized data before launching" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([])
+        defer c.release()
+        let bad = try {
+            let _ = c.write_file_rooted(gh_copilot_codespace.remote.RootedWriteRequest { path: "/w/f", root: "/w", data: "%%%", overwrite: false })?
+            ""
+        } catch {
+            e => remote_message(e),
+        }
+        assert bad == "write file: illegal base64 data"
+
+        let limit = gh_copilot_codespace.remote.max_file_transfer_bytes
+        let huge: Vec<u8> = []
+        for _ in 0..limit + 1 {
+            huge.push(0u8)
+        }
+        let too_large = try {
+            let _ = c.write_file_rooted(gh_copilot_codespace.remote.RootedWriteRequest { path: "/w/f", root: "/w", data: std.enc.base64_str(huge, .Standard), overwrite: false })?
+            ""
+        } catch {
+            e => remote_message(e),
+        }
+        assert too_large == "ssh: file transfer exceeds safe maximum: ${limit + 1} bytes exceeds $limit"
+        assert c.exec_calls().is_empty()
+    }
+}
+
+test "helper failures carry the action, exit code and stderr" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([
+            ExecReply { stderr: "no such file\n", exit_code: 1 },
+            ExecReply { stdout: "not json" },
+            ExecReply { launch_error: "exec gh: not found" },
+            ExecReply { stdout: "{\"data\":\"!!\"}" },
+        ])
+        defer c.release()
+        let failed = try { c.edit_file("/w/a", "x", "y")?; "" } catch { e => remote_message(e) }
+        assert failed == "edit file failed (exit 1): no such file"
+        let undecodable = try { let _ = c.glob(gh_copilot_codespace.remote.GlobRequest { pattern: "*", cwd: "/w" })?; "" } catch { e => remote_message(e) }
+        assert undecodable.starts_with("glob: decode response: ")
+        let unlaunched = try { let _ = c.create_file("/w/b", "", false)?; "" } catch { e => remote_message(e) }
+        assert unlaunched == "create file: failed to execute command: exec gh: not found"
+        let bad_data = try { let _ = c.read_file_rooted(gh_copilot_codespace.remote.RootedReadRequest { path: "/w/c", root: "/w" })?; "" } catch { e => remote_message(e) }
+        assert bad_data == "read file: decode response: illegal base64 data"
+    }
+}
+
+test "read-only helper calls retry once without multiplexing after a transport failure" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let socket = "/sockets/control.sock"
+        std.sys.Fs.make_dir_all("/sockets")?
+        std.sys.Fs.write(socket, std.bytes.of_str("socket"))?
+        let c = helper_client([
+            ExecReply { exit_code: 255 },
+            ExecReply { exit_code: 255 },
+            ExecReply { stdout: "{\"kind\":\"file\",\"content\":\"1. hello\\n\"}" },
+        ])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", socket)
+
+        let got = c.view(gh_copilot_codespace.remote.ViewRequest { path: "/tmp/file.txt" })?
+        assert got.content == "1. hello\n"
+        assert c.ssh_config_path() == ""
+        assert !std.sys.Fs.exists(socket)?
+
+        let command = wrap_with_bootstrap("'$test_helper' filesystem view")
+        let want: Vec<Vec<str>> = [
+            ["ssh", "-F", "/tmp/ssh-config", "cs.demo", command.clone()],
+            ["ssh", "-F", "/tmp/ssh-config", "-o", "ConnectTimeout=5", "cs.demo", "echo ok"],
+            ["gh", "codespace", "ssh", "-c", "demo", "--", command],
+        ]
+        assert c.exec_argvs() == want
+        // The replayed read carries the same request.
+        assert stdin_of(c, 0) == stdin_of(c, 2)
+    }
+}
+
+test "read-only helper calls do not retry when the tunnel still answers" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { exit_code: 255 }, ExecReply { stdout: "ok\n" }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let message = try { let _ = c.view(gh_copilot_codespace.remote.ViewRequest { path: "/tmp/file.txt" })?; "" } catch { e => remote_message(e) }
+        assert message == "view failed (exit 255)"
+        assert c.exec_calls().len() == 2
+        assert c.ssh_config_path() == "/tmp/ssh-config"
+    }
+}
+
+test "read-only helper calls do not retry an application exit 255" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stderr: "application failure\n", exit_code: 255 }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let message = try { let _ = c.view(gh_copilot_codespace.remote.ViewRequest { path: "/tmp/file.txt" })?; "" } catch { e => remote_message(e) }
+        assert message == "view failed (exit 255): application failure"
+        assert c.exec_calls().len() == 1
+        assert c.ssh_config_path() == "/tmp/ssh-config"
+    }
+}
+
+test "mutating helper calls never replay after a transport failure" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([ExecReply { stderr: "mux_client_request_session: broken pipe", exit_code: 255 }])
+        defer c.release()
+        set_ssh_state(c, "/tmp/ssh-config", "cs.demo", "")
+        let message = try { let _ = c.edit_file("/w/a", "x", "y")?; "" } catch { e => remote_message(e) }
+        assert message == "edit file failed (exit 255): mux_client_request_session: broken pipe"
+        assert c.exec_calls().len() == 1
+    }
+}
+
+test "the HelperSsh layer serves Remote through the client" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([
+            ExecReply { stdout: "{\"kind\":\"file\",\"content\":\"1. x\\n\"}" },
+            ExecReply { stdout: "out\n", stderr: "err\n", exit_code: 3 },
+        ])
+        defer c.release()
+        provide { gh_copilot_codespace.remote.Remote.HelperSsh(c) } {
+            assert !gh_copilot_codespace.remote.Remote.supports_process_sessions()
+            let viewed = gh_copilot_codespace.remote.Remote.view(gh_copilot_codespace.remote.ViewRequest { path: "/w/x" })?
+            assert viewed.content == "1. x\n"
+            let bash = gh_copilot_codespace.remote.Remote.run_bash("make", "/w/app")?
+            assert bash == gh_copilot_codespace.remote.BashOutput { stdout: "out\n", stderr: "err\n", exit_code: 3 }
+
+            let process = try {
+                gh_copilot_codespace.remote.Remote.start_session("s1", "sleep 1", "/w", .Process)?
+                ""
+            } catch {
+                e => remote_message(e),
+            }
+            assert process == process_sessions_unsupported
+            let waited = try {
+                let _ = gh_copilot_codespace.remote.Remote.wait_session("s1", 10)?
+                ""
+            } catch {
+                e => remote_message(e),
+            }
+            assert waited == process_sessions_unsupported
+        }
+        let want: Vec<Vec<str>> = [helper_argv("view"), ["gh", "codespace", "ssh", "-c", "demo", "--", wrap_with_bootstrap("cd '/w/app' && make")]]
+        assert c.exec_argvs() == want
+    }
+}
+
+test "the HelperSsh layer runs terminal sessions in tmux and maps failures" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let c = helper_client([
+            ExecReply { stdout: "/usr/bin/tmux\n" },
+            ExecReply {},
+            ExecReply { exit_code: 1 },
+        ])
+        defer c.release()
+        provide { gh_copilot_codespace.remote.Remote.HelperSsh(c) } {
+            gh_copilot_codespace.remote.Remote.start_session("s1", "htop", "/w", .Terminal)?
+            let missing = try { let _ = gh_copilot_codespace.remote.Remote.read_session("s2")?; "" } catch { e => remote_message(e) }
+            assert missing == "session \"s2\" does not exist (command may have exited and been cleaned up)"
+        }
+        assert c.exec_calls().len() == 3
+    }
+}

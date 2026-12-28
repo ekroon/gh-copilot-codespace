@@ -1,0 +1,323 @@
+namespace gh_copilot_codespace.fsops
+
+// External search tools (Go `daemonRunProcessWithLimits` and `daemonReadOutputUnits`): the child
+// runs in its own process group, stdout is read in line units against the caller's limits, and a
+// producer that would exceed them is stopped with SIGTERM and, after two seconds, SIGKILL.
+
+priv const process_stderr_max: u64 = 64u64 * 1024u64
+priv const process_read_buffer: u64 = 32u64 * 1024u64
+priv const process_poll_ns: u64 = 100_000_000u64
+priv const process_stop_grace_ns: u64 = 2_000_000_000u64
+
+priv struct ProcOut {
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: i64 = 0
+    truncated: bool = false
+}
+
+/// `Missing` stands in for Go's `exec.LookPath` reporting `exec.ErrNotFound`: the tool is not
+/// installed, so the caller uses its native fallback.
+priv enum ProcRun {
+    Missing,
+    Ran { out: ProcOut },
+}
+
+priv enum Pull {
+    Data,
+    Eof,
+    Cancelled,
+    Error { message: str },
+}
+
+priv enum UnitsEnd {
+    Done,
+    LimitReached,
+    Cancelled,
+    Error { message: str },
+}
+
+/// Runs `name args...` in `cwd`; see the file comment. `unit_limit`/`byte_limit` of zero or less
+/// are unlimited.
+priv fn run_process_with_limits(cx: Cx, cwd: str, unit_limit: i64, byte_limit: i64, name: str, args: Vec<str>) -> ProcRun needs { std.sys.Process } fails { FsError } {
+    check_cancel(cx)?
+    let cmd = std.sys.command(name)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .Denied {
+                return .Missing
+            }
+            if is_cancelled(cx) {
+                fail canceled()
+            }
+            fail failed("failed to execute command: fork/exec ${e.path}: ${gh_copilot_codespace.gotext.errno_code(io_kind_code(e.kind))}")
+        },
+    }
+
+    let out = std.bytes.Bytes.new()
+    let ended = read_output_units(mut child, cx, unit_limit, byte_limit, mut out)
+    match ended {
+        .LimitReached => {
+            stop_process(move child)
+            return .Ran { out: ProcOut { stdout: std.text.from_utf8_lossy(out.view_of()), exit_code: 0i64, truncated: true } }
+        },
+        .Cancelled => {
+            stop_process(move child)
+            fail canceled()
+        },
+        .Error { message } => {
+            stop_process(move child)
+            if is_cancelled(cx) {
+                fail canceled()
+            }
+            fail failed("read stdout: $message")
+        },
+        .Done => {},
+    }
+
+    // Output is complete; wait for the exit while honouring cancellation.
+    loop {
+        let waited: std.Result<bool, str> = try {
+            .Ok(child.wait_within(process_poll_ns)?.is_some())
+        } catch {
+            std.sys.IoError { kind, path: _ } => .Err(gh_copilot_codespace.gotext.errno_code(io_kind_code(kind))),
+        }
+        match waited {
+            .Ok(true) => break,
+            .Ok(false) => {
+                if is_cancelled(cx) {
+                    stop_process(move child)
+                    fail canceled()
+                }
+            },
+            .Err(message) => {
+                child.abort()
+                fail failed("failed to execute command: $message")
+            },
+        }
+    }
+    let closed: std.Result<std.sys.Output, str> = try {
+        .Ok(child.close()?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(gh_copilot_codespace.gotext.errno_code(io_kind_code(kind))),
+    }
+    let output = match closed {
+        .Ok(o) => o,
+        .Err(message) => fail failed("failed to execute command: $message"),
+    }
+    if is_cancelled(cx) {
+        fail canceled()
+    }
+    let exit_code = match output.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number: _ } => -1i64,
+        .Unknown => -1i64,
+    }
+    .Ran { out: ProcOut { stdout: std.text.from_utf8_lossy(out.view_of()), stderr: bounded_text(output.stderr, process_stderr_max), exit_code, truncated: false } }
+}
+
+/// Go `daemonBoundedBuffer`: keeps the first `max` bytes (on a character boundary).
+priv fn bounded_text(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let bytes = std.bytes.of_str(text)
+    let keep = valid_utf8_prefix(bytes, max)
+    std.bytes.Bytes.from_vec(bytes[0..keep].to_vec()).into_str_lossy()
+}
+
+/// Asks the process group to stop, discards its remaining output for up to two seconds, then
+/// kills whatever is left and reaps the child.
+priv fn stop_process(move child: std.sys.IoChild) needs { std.sys.Process } {
+    signal_group(child.pid(), "TERM")
+    let deadline = std.perf.now_ns() + process_stop_grace_ns
+    let scratch = std.bytes.Bytes.with_capacity(process_read_buffer)
+    let stdout_open = true
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let left = deadline - now
+        if stdout_open {
+            scratch.clear()
+            let got: i32 = try {
+                if child.read_stdout_within(mut scratch, std.num.min(left, process_poll_ns))? == 0u64 { 1i32 } else { 0i32 }
+            } catch {
+                std.sys.IoError { kind, path: _ } => if kind is .TimedOut { 0i32 } else { 1i32 },
+            }
+            if got == 1i32 {
+                stdout_open = false
+            }
+            continue
+        }
+        let exited = try {
+            child.wait_within(left)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if exited {
+            break
+        }
+    }
+    // `abort` closes the pipes, SIGKILLs the group (also when the leader already exited and
+    // descendants remain) and reaps the child.
+    child.abort()
+}
+
+/// Go `syscall.Kill(-pgid, sig)`. `std.sys.Process.kill` refuses process-group targets, so the
+/// signal goes through kill(1); when that is unavailable only the group leader is signalled.
+priv fn signal_group(pid: u32, sig: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-$sig")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    let delivered = try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !delivered {
+        let number = if sig == "KILL" { 9i32 } else { std.os.SIGTERM }
+        let _ = (try std.sys.Process.kill(pid.to_u64(), number)).is_ok()
+    }
+}
+
+/// Appends one read of the child's stdout to `into`.
+priv fn pull_stdout(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, cx: Cx) -> Pull {
+    loop {
+        if is_cancelled(cx) {
+            return .Cancelled
+        }
+        let got: std.Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut into, process_poll_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Eof
+                }
+                return .Data
+            },
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    continue
+                }
+                if is_cancelled(cx) {
+                    return .Cancelled
+                }
+                return .Error { message: gh_copilot_codespace.gotext.errno_code(io_kind_code(e.kind)) }
+            },
+        }
+    }
+}
+
+/// Go `daemonReadOutputUnits` over a `bufio.Reader` of 32 KiB: fragments end at a newline or
+/// when the buffer is full, units are newline-terminated fragments, and reaching a limit probes
+/// for one more byte to tell an exact fit from an overflow.
+priv fn read_output_units(mut child: std.sys.IoChild, cx: Cx, unit_limit: i64, byte_limit: i64, mut out: std.bytes.Bytes) -> UnitsEnd {
+    if unit_limit <= 0i64 && byte_limit <= 0i64 {
+        loop {
+            match pull_stdout(mut child, mut out, cx) {
+                .Data => {},
+                .Eof => return .Done,
+                .Cancelled => return .Cancelled,
+                .Error { message } => return .Error { message },
+            }
+        }
+    }
+    let pending = std.bytes.Bytes.with_capacity(process_read_buffer)
+    let eof = false
+    let units = 0i64
+    loop {
+        let window = std.num.min(pending.len(), process_read_buffer)
+        let nl = std.bytes.find_byte(pending.view_of(), 0u64, window, '\n')
+        let frag_len = 0u64
+        let newline = false
+        let at_eof = false
+        if nl < window {
+            frag_len = nl + 1u64
+            newline = true
+        } else if pending.len() >= process_read_buffer {
+            frag_len = process_read_buffer
+        } else if eof {
+            frag_len = pending.len()
+            at_eof = true
+        } else {
+            match pull_stdout(mut child, mut pending, cx) {
+                .Data => {},
+                .Eof => { eof = true },
+                .Cancelled => return .Cancelled,
+                .Error { message } => return .Error { message },
+            }
+            continue
+        }
+        if frag_len > 0u64 {
+            if byte_limit > 0i64 {
+                let used = out.len().to_i64()
+                if used >= byte_limit {
+                    return .LimitReached
+                }
+                let remaining = (byte_limit - used).to_u64()
+                if frag_len > remaining {
+                    out.push_bytes(pending.view_range(0u64, remaining))
+                    trim_bytes_to_valid_utf8(mut out)
+                    return .LimitReached
+                }
+            }
+            out.push_bytes(pending.view_range(0u64, frag_len))
+            pending.consume(frag_len)
+            let reached = false
+            if newline {
+                units += 1i64
+                reached = (unit_limit > 0i64 && units >= unit_limit) || (byte_limit > 0i64 && out.len().to_i64() >= byte_limit)
+            } else {
+                reached = byte_limit > 0i64 && out.len().to_i64() >= byte_limit
+            }
+            if reached {
+                return probe_more_output(mut child, cx, mut pending, eof)
+            }
+        }
+        if at_eof {
+            return .Done
+        }
+    }
+}
+
+/// Go `daemonProbeMoreOutput`: one more byte means the output overflowed the limit.
+priv fn probe_more_output(mut child: std.sys.IoChild, cx: Cx, mut pending: std.bytes.Bytes, eof: bool) -> UnitsEnd {
+    if pending.len() > 0u64 {
+        return .LimitReached
+    }
+    if eof {
+        return .Done
+    }
+    match pull_stdout(mut child, mut pending, cx) {
+        .Data => .LimitReached,
+        .Eof => .Done,
+        .Cancelled => .Cancelled,
+        .Error { message } => .Error { message },
+    }
+}
+
+/// Go `daemonTrimBuilderToValidUTF8`: drops trailing bytes until the whole text is valid UTF-8.
+priv fn trim_bytes_to_valid_utf8(mut out: std.bytes.Bytes) {
+    let keep = valid_utf8_prefix(out.view_of(), out.len())
+    out.truncate(keep)
+}

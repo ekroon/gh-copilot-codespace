@@ -1,0 +1,187 @@
+namespace gh_copilot_codespace.daemonproto
+
+pub const protocol_version: str = "2"
+pub const max_file_transfer_bytes: u64 = 16 * 1024 * 1024
+
+pub const type_request: str = "req"
+pub const type_response: str = "resp"
+pub const type_cancel: str = "cancel"
+pub const type_hello: str = "hello"
+
+pub const verb_view_file: str = "view_file"
+pub const verb_read_file: str = "read_file"
+pub const verb_edit_file: str = "edit_file"
+pub const verb_create_file: str = "create_file"
+pub const verb_write_file: str = "write_file"
+pub const verb_run_bash: str = "run_bash"
+pub const verb_grep: str = "grep"
+pub const verb_glob: str = "glob"
+pub const verb_apply_patch: str = "apply_patch"
+pub const verb_start_session: str = "start_session"
+pub const verb_start_process_session: str = "start_process_session"
+pub const verb_write_session: str = "write_session"
+pub const verb_read_session: str = "read_session"
+pub const verb_wait_session: str = "wait_session"
+pub const verb_stop_session: str = "stop_session"
+pub const verb_list_sessions: str = "list_sessions"
+pub const verb_ping: str = "ping"
+
+pub const err_code_bad_request: str = "BAD_REQUEST"
+pub const err_code_unknown_verb: str = "UNKNOWN_VERB"
+pub const err_code_canceled: str = "CANCELED"
+pub const err_code_exec_failed: str = "EXEC_FAILED"
+pub const err_code_internal: str = "INTERNAL"
+pub const err_code_unsupported_version: str = "UNSUPPORTED_VERSION"
+
+pub enum ProtocolError {
+    InvalidParams,
+    InvalidResult
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case")
+pub struct ErrorPayload {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case")
+pub struct Frame {
+    @std.Json(rename: "type")
+    pub frame_type: str
+    @std.Json(omit_empty)
+    pub id: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub verb: str = ""
+    @std.Json(omit_empty, raw)
+    pub params: str = ""
+    @std.Json(omit_empty)
+    pub idempotency_key: str = ""
+    @std.Json(omit_empty)
+    pub deadline_ms: Option<i64> = .None
+    @std.Json(omit_empty, raw)
+    pub result: str = ""
+    @std.Json(omit_empty)
+    pub error: Option<ErrorPayload> = .None
+    @std.Json(omit_empty)
+    pub version: str = ""
+    @std.Json(omit_empty)
+    pub verbs: Vec<str> = []
+}
+
+pub fn Frame.request(id: u64, verb: str, params_json: str, idempotency_key: str) -> Frame fails { ProtocolError } {
+    let params = ""
+    if !params_json.is_empty() {
+        if !is_object_json(params_json) {
+            fail .InvalidParams
+        }
+        params = params_json.clone()
+    }
+
+    Frame {
+        frame_type: type_request,
+        id: .Some(id),
+        verb: verb.clone(),
+        params: params,
+        idempotency_key: idempotency_key.clone()
+    }
+}
+
+pub fn Frame.response(id: u64, result_json: str) -> Frame fails { ProtocolError } {
+    if !result_json.is_empty() && json_value_kind(result_json).is_none() {
+        fail .InvalidResult
+    }
+
+    Frame {
+        frame_type: type_response,
+        id: .Some(id),
+        result: result_json.clone()
+    }
+}
+
+pub fn Frame.error_response(id: u64, code: str, message: str) -> Frame {
+    Frame {
+        frame_type: type_response,
+        id: .Some(id),
+        error: .Some(ErrorPayload { code: code.clone(), message: message.clone() })
+    }
+}
+
+pub fn Frame.cancel(id: u64) -> Frame {
+    Frame { frame_type: type_cancel, id: .Some(id) }
+}
+
+pub fn Frame.hello(version: str, verbs: Vec<str>) -> Frame {
+    Frame {
+        frame_type: type_hello,
+        version: version.clone(),
+        verbs: verbs.clone()
+    }
+}
+
+pub fn encode_line(frame: Frame) -> str {
+    let line = std.json.encode(frame)
+    line.push("\n")
+    line
+}
+
+pub fn decode_frames(input: str) -> Vec<Frame> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(input)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let frames = Vec.new<Frame>()
+    loop {
+        let .Some(doc) = cursor.next_doc()? else { break }
+        frames.push(doc.decode<Frame>()?)
+    }
+    frames
+}
+
+pub fn all_verbs() -> Vec<str> {
+    [
+        verb_view_file,
+        verb_read_file,
+        verb_edit_file,
+        verb_create_file,
+        verb_write_file,
+        verb_run_bash,
+        verb_grep,
+        verb_glob,
+        verb_apply_patch,
+        verb_start_session,
+        verb_start_process_session,
+        verb_write_session,
+        verb_read_session,
+        verb_wait_session,
+        verb_stop_session,
+        verb_list_sessions,
+        verb_ping
+    ]
+}
+
+pub fn filesystem_verbs() -> Vec<str> {
+    [
+        verb_view_file,
+        verb_read_file,
+        verb_write_file,
+        verb_grep,
+        verb_glob,
+        verb_apply_patch
+    ]
+}
+
+fn json_value_kind(input: str) -> Option<std.json.Kind> {
+    let bytes = std.bytes.of_str(input)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    try {
+        let kind = cursor.kind()?
+        cursor.skip_value()?
+        if cursor.at_end() { .Some(kind) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn is_object_json(input: str) -> bool {
+    json_value_kind(input) == .Some(.Object)
+}

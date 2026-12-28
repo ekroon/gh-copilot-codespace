@@ -1,0 +1,86 @@
+namespace gh_copilot_codespace.daemon
+
+pub const session_exit_marker: str = "[session exited]"
+pub const completion_option: str = "@copilot_completion_channel"
+pub const exit_status_option: str = "@copilot_exit_status"
+pub const canceled_message: str = "request canceled"
+
+/// A daemon operation failure. `Canceled` is Go's `errDaemonCanceled`/`context.Canceled`: it
+/// survives wrapping, exactly as `errors.Is` sees through `%w`, and always surfaces as
+/// `CANCELED "request canceled"`.
+@derive(std.Eq, std.Show)
+pub enum DaemonError {
+    Canceled,
+    Failed { message: str },
+}
+
+pub fn failed(message: str) -> DaemonError {
+    DaemonError.Failed { message: message.clone() }
+}
+
+pub fn DaemonError.message(e: DaemonError) -> str {
+    match e {
+        .Canceled => canceled_message,
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// `fmt.Errorf("<prefix>: %w", err)`.
+pub fn wrap(prefix: str, e: DaemonError) -> DaemonError {
+    match e {
+        .Canceled => DaemonError.Canceled,
+        .Failed { message } => failed("$prefix: $message"),
+    }
+}
+
+
+
+/// `daemonFormatCommandFailure`.
+pub fn format_command_failure(action: str, exit_code: i64, stderr: str) -> DaemonError {
+    failed(gh_copilot_codespace.gotext.command_failure(action, exit_code, stderr))
+}
+
+/// `daemonWrapCommandInWorkdir`.
+pub fn wrap_command_in_workdir(command: str, cwd: str) -> str {
+    if cwd.is_empty() {
+        return command.clone()
+    }
+    "cd ${std.os.shell_quote(cwd)} && $command"
+}
+
+/// Go's `strings.TrimRight(s, cutset)`.
+pub fn trim_right_set(s: str, cutset: str) -> str {
+    let end = s.len()
+    while end > 0 && std.text.contains(cutset, s[end - 1..end]) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Go's `strconv.Atoi` for the decimal values tmux and `/proc` report.
+pub fn parse_int(text: str) -> Option<i64> {
+    try {
+        Option.Some(std.text.parse_i64(text)?)
+    } catch {
+        std.Malformed {} => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// `strings.Index` as an option.
+pub fn find_text(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => Option.None<u64>,
+    }
+}
+
+/// `strings.LastIndex` as an option.
+pub fn rfind_text(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(std.text.rfind(s, needle)?)
+    } catch {
+        std.NotFound { .. } => Option.None<u64>,
+    }
+}

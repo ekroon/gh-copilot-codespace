@@ -1,0 +1,1039 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports the handler tests of internal/mcp/server_test.go and filesystem_surface_test.go. Every
+// handler runs against a `remote.Fake` through the same backend dispatch the runtime uses, with
+// virtual time from `Clock.Test`.
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+/// Runs remote tool `name` against a Codespace backed by `fake` (Go `handler(ctx, makeReq(args))`).
+priv fn run_tool(info: gh_copilot_codespace.registry.CodespaceInfo, fake: view gh_copilot_codespace.remote.Fake, name: str, args: str) -> ToolResult needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    let cs = gh_copilot_codespace.registry.ManagedCodespace.fake(info, fake)
+    let seq = std.sync.Shared.new_atomic<u64>(0u64)
+    let r = provide { std.sys.Clock.Test } { run_remote_tool(cs, name, j(args), seq) }
+    seq.release_atomic()
+    cs.release()
+    r ?? tool_error("unknown remote tool $name")
+}
+
+/// Go `testReg(mock)`: alias "test", no workdir.
+priv fn run_test_tool(script: gh_copilot_codespace.remote.FakeScript, name: str, args: str) -> (ToolResult, Vec<gh_copilot_codespace.remote.FakeCall>) needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    let fake = gh_copilot_codespace.remote.Fake.new(script)
+    let r = run_tool(test_info("test", "test-cs", ""), fake, name, args)
+    let calls = fake.calls()
+    fake.release()
+    (r, calls)
+}
+
+/// Runs a bash-family tool and reports the result with the virtual time it took.
+priv fn run_timed(script: gh_copilot_codespace.remote.FakeScript, name: str, args: str) -> (ToolResult, Vec<gh_copilot_codespace.remote.FakeCall>, u64) needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.Log } {
+    let fake = gh_copilot_codespace.remote.Fake.new(script)
+    let cs = gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("test", "test-cs", ""), fake)
+    let seq = std.sync.Shared.new_atomic<u64>(0u64)
+    let (r, elapsed) = provide { std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        let out = run_remote_tool(cs, name, j(args), seq)
+        (out, std.sys.Clock.now() - start)
+    }
+    seq.release_atomic()
+    cs.release()
+    let calls = fake.calls()
+    fake.release()
+    (r ?? tool_error("unknown remote tool $name"), calls, elapsed)
+}
+
+priv fn no_rt_services_call(rt: view ToolRuntime, name: str, args: str) -> Result<RuntimeCallResult, UnknownTool> needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    call_runtime(rt, name, j(args))
+}
+
+/// Calls `name` on a runtime over one fake-backed Codespace (Go `testRegWithExecutor`).
+priv fn runtime_call(script: gh_copilot_codespace.remote.FakeScript, name: str, args: str) -> (RuntimeCallResult, Vec<gh_copilot_codespace.remote.FakeCall>) needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+    std.Log,
+} {
+    let fake = gh_copilot_codespace.remote.Fake.new(script)
+    let reg = test_registry(fake) ?? gh_copilot_codespace.registry.Registry.new()
+    let rt = ToolRuntime.new(reg, LifecycleConfig {})
+    let r = no_rt_services_call(rt, name, args)
+    rt.release()
+    reg.release()
+    let calls = fake.calls()
+    fake.release()
+    let result = match r {
+        .Ok(v) => v,
+        .Err(e) => RuntimeCallResult { text_result_for_llm: "protocol error: ${e.message()}", result_type: "protocol" },
+    }
+    (result, calls)
+}
+
+priv fn first_call(calls: view Vec<gh_copilot_codespace.remote.FakeCall>) -> Option<gh_copilot_codespace.remote.FakeCall> {
+    if calls.is_empty() { .None } else { .Some(calls[0].clone()) }
+}
+
+priv fn structured_keys(r: view RuntimeCallResult) -> Vec<str> {
+    let .Some(s) = r.structured_content else { return [] }
+    match s {
+        std.json.Value.Object { keys, .. } => {
+            let out: Vec<str> = []
+            for k in keys.view_of() {
+                out.push(k.clone())
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn bash_out(stdout: str, exit_code: i64) -> Result<gh_copilot_codespace.remote.BashOutput, gh_copilot_codespace.remote.RemoteError> {
+    .Ok(gh_copilot_codespace.remote.BashOutput { stdout: stdout.clone(), stderr: "", exit_code })
+}
+
+// --- argument helpers ---
+
+test "required_string reads a string and rejects missing or mistyped values" {
+    let args = j(r#"{"name":"hello","num":42}"#)
+    assert required_string(args, "name")? == "hello"
+    let missing = try { required_string(args, "missing")? } catch { e => e.message }
+    assert missing.contains("missing required parameter")
+    let wrong = try { required_string(args, "num")? } catch { e => e.message }
+    assert wrong.contains("must be a string")
+}
+
+test "optional_string and optional_float fall back to defaults" {
+    let args = j(r#"{"name":"hello","wait":3.14}"#)
+    assert optional_string(args, "name") == "hello"
+    assert optional_string(args, "missing") == ""
+    assert optional_float(args, "wait", 1.0) == 3.14
+    assert optional_float(args, "missing", 1.0) == 1.0
+}
+
+test "to_int converts JSON numbers only" {
+    assert to_int(j("42.0")) == .Some(42)
+    assert to_int(j("42")) == .Some(42)
+    assert to_int(j(r#""42""#)) == .None
+}
+
+// --- runtime ---
+
+test "runtime definitions and call" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.Log.Null } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        let reg = fake_registry(test_info("github", "cs-abc", "/workspaces/repo"), fake) ?? gh_copilot_codespace.registry.Registry.new()
+        let rt = ToolRuntime.new(reg, LifecycleConfig {})
+        let defs = rt.definitions()
+        let found = false
+        for d in defs {
+            if d.name == "remote_cwd" {
+                found = true
+                assert !d.description.is_empty()
+                assert d.parameters.get_view("type").and_then { move t => t.as_str() } == .Some("object")
+            }
+        }
+        assert found
+        let cwd = no_rt_services_call(rt, "remote_cwd", r#"{"codespace":"github"}"#)
+        let missing = no_rt_services_call(rt, "remote_view", "{}")
+        rt.release()
+        reg.release()
+        fake.release()
+        let .Ok(cwd) = cwd else {
+            assert false
+            return
+        }
+        assert cwd.result_type == "success"
+        assert cwd.text_result_for_llm == "/workspaces/repo"
+        let .Ok(missing) = missing else {
+            assert false
+            return
+        }
+        assert missing.result_type == "failure"
+        assert missing.text_result_for_llm.contains("missing required parameter")
+    }
+}
+
+test "selected-only runtime omits lifecycle tools" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.MemFs, std.Log.Null, std.sys.Process.Test } {
+        let lifecycle_tools = ["list_available_codespaces", "get_codespace_options", "create_codespace", "connect_codespace", "delete_codespace"]
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let unrestricted = ToolRuntime.new(reg, LifecycleConfig {})
+        let selected = ToolRuntime.new(reg, LifecycleConfig { access_policy: CodespaceAccessPolicy { selected_only: true } })
+        let unrestricted_names: Vec<str> = []
+        for d in unrestricted.definitions() {
+            unrestricted_names.push(d.name.clone())
+        }
+        let selected_names: Vec<str> = []
+        for d in selected.definitions() {
+            selected_names.push(d.name.clone())
+        }
+        for name in lifecycle_tools {
+            assert unrestricted_names.contains(name)
+            assert !selected_names.contains(name)
+        }
+        for name in ["remote_bash", "remote_view", "list_codespaces"] {
+            assert selected_names.contains(name)
+        }
+        let errors: Vec<str> = []
+        for name in lifecycle_tools {
+            match no_rt_services_call(selected, name, "{}") {
+                .Ok(_) => errors.push("$name: no error"),
+                .Err(e) => errors.push(e.message()),
+            }
+        }
+        unrestricted.release()
+        selected.release()
+        reg.release()
+        for e in errors {
+            assert e.contains("unknown tool")
+        }
+    }
+}
+
+test "unknown tool is a protocol error" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let (r, _) = runtime_call(gh_copilot_codespace.remote.FakeScript {}, "no_such_tool", "{}")
+        assert r.result_type == "protocol"
+        assert r.text_result_for_llm.contains("unknown tool \"no_such_tool\"")
+    }
+}
+
+// --- remote_view ---
+
+test "view returns file content" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { view: [.Ok(gh_copilot_codespace.remote.ViewResult { kind: "file", content: "1. hello\n2. world\n" })] },
+            "remote_view",
+            r#"{"path":"/tmp/test.txt"}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "1. hello\n2. world\n"
+        assert calls == [gh_copilot_codespace.remote.FakeCall.View { req: gh_copilot_codespace.remote.ViewRequest { path: "/tmp/test.txt" } }]
+    }
+}
+
+test "view reports remote errors and missing arguments" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { view: [.Err(fake_failed("no such file"))] },
+            "remote_view",
+            r#"{"path":"/tmp/missing.txt"}"#,
+        )
+        assert r.is_error && result_text(r).contains("no such file")
+        let (missing, calls) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_view", "{}")
+        assert missing.is_error && result_text(missing).contains("missing required parameter")
+        assert calls.is_empty()
+    }
+}
+
+test "view validates view_range" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_view", r#"{"path":"internal/mcp/server.go","view_range":[7]}"#)
+        assert r.is_error
+        assert result_text(r).contains("view_range must contain exactly 2 integers")
+        assert calls.is_empty()
+    }
+}
+
+test "view passes structured directory requests and results" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript {
+                view: [.Ok(gh_copilot_codespace.remote.ViewResult {
+                    kind: "directory",
+                    content: "internal/\ninternal/mcp/\n",
+                    entries: ["internal/mcp/server.go"],
+                    truncated: true,
+                })],
+            },
+            "remote_view",
+            r#"{"path":"internal","view_range":[1,-1],"forceReadLargeFiles":true}"#,
+        )
+        assert !r.is_error
+        assert result_text(r).contains("internal/mcp/")
+        // Relative paths resolve against the default directory before reaching Remote.
+        assert calls == [gh_copilot_codespace.remote.FakeCall.View {
+            req: gh_copilot_codespace.remote.ViewRequest { path: "/workspaces/internal", view_range: [1, -1], force_read_large_files: true },
+        }]
+        let .Some(s) = r.structured else {
+            assert false
+            return
+        }
+        let decoded = std.json.decode<gh_copilot_codespace.remote.ViewResult>(s.encode())?
+        assert decoded.kind == "directory" && decoded.entries.len() == 1
+    }
+}
+
+test "view returns image content with redacted structured metadata" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript {
+                view: [.Ok(gh_copilot_codespace.remote.ViewResult {
+                    kind: "image",
+                    content: "assets/logo.png",
+                    mime_type: "image/png",
+                    base64_data: "aGVsbG8=",
+                    truncated: true,
+                })],
+            },
+            "remote_view",
+            r#"{"path":"assets/logo.png"}"#,
+        )
+        assert !r.is_error
+        assert r.content.contains(Content.Image { data: "aGVsbG8=", mime_type: "image/png" })
+        let .Some(s) = r.structured else {
+            assert false
+            return
+        }
+        let metadata = std.json.decode<gh_copilot_codespace.remote.ViewResult>(s.encode())?
+        assert metadata.base64_data == "" && metadata.kind == "image" && metadata.mime_type == "image/png" && metadata.truncated
+    }
+}
+
+test "runtime call serializes an image once with small metadata" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let image_data = std.text.repeat("QUJD", 256 * 1024)
+        let (r, calls) = runtime_call(
+            gh_copilot_codespace.remote.FakeScript {
+                view: [.Ok(gh_copilot_codespace.remote.ViewResult { kind: "image", content: "assets/logo.png", mime_type: "image/png", base64_data: image_data.clone() })],
+            },
+            "remote_view",
+            r#"{"path":"assets/logo.png","forceReadLargeFiles":true}"#,
+        )
+        assert r.result_type == "success"
+        assert calls == [gh_copilot_codespace.remote.FakeCall.View {
+            req: gh_copilot_codespace.remote.ViewRequest { path: "/workspaces/assets/logo.png", force_read_large_files: true },
+        }]
+        let serialized = std.json.encode(r)
+        assert std.text.count(serialized, image_data) == 1
+        assert !serialized.contains(r#""contents""#)
+        assert r.binary_results_for_llm == [RuntimeBinaryResult { data: image_data.clone(), mime_type: "image/png", result_type: "image" }]
+        assert r.text_result_for_llm == "assets/logo.png"
+        assert !r.text_result_for_llm.contains("base64_data")
+        assert structured_keys(r) == ["kind", "mime_type"]
+    }
+}
+
+test "runtime call rejects a truncated view image" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let (r, _) = runtime_call(
+            gh_copilot_codespace.remote.FakeScript {
+                view: [.Ok(gh_copilot_codespace.remote.ViewResult {
+                    kind: "image",
+                    content: "assets/logo.png",
+                    mime_type: "image/png",
+                    base64_data: "aW5jb21wbGV0ZQ==",
+                    truncated: true,
+                })],
+            },
+            "remote_view",
+            r#"{"path":"assets/logo.png"}"#,
+        )
+        assert r.result_type == "failure"
+        assert r.binary_results_for_llm.is_empty()
+        for want in ["assets/logo.png", "truncated", "forceReadLargeFiles", "narrower"] {
+            assert r.text_result_for_llm.contains(want)
+        }
+    }
+}
+
+priv fn truncated_surface_script() -> gh_copilot_codespace.remote.FakeScript {
+    gh_copilot_codespace.remote.FakeScript {
+        view: [.Ok(gh_copilot_codespace.remote.ViewResult {
+            kind: "directory",
+            content: "internal/\ninternal/mcp/\n",
+            entries: ["internal", "internal/mcp"],
+            truncated: true,
+        })],
+        grep: [.Ok(gh_copilot_codespace.remote.GrepResult { output: "one.go:1:match\n", output_mode: "content", paths: ["."], truncated: true })],
+        glob: [.Ok(gh_copilot_codespace.remote.GlobResult { output: "one.go\ntwo.go\n", paths: ["."], truncated: true, limit: .Some(2) })],
+    }
+}
+
+test "runtime call warns on truncated filesystem text" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let cases = [
+            ("remote_view", r#"{"path":"internal"}"#, "internal/mcp/"),
+            ("remote_glob", r#"{"pattern":"*.go"}"#, "two.go"),
+            ("remote_grep", r#"{"pattern":"match"}"#, "one.go:1:match"),
+        ]
+        for (tool, args, want_content) in cases {
+            let (r, _) = runtime_call(truncated_surface_script(), tool, args)
+            assert r.result_type == "success"
+            for want in [want_content.clone(), "WARNING", "truncated", "narrower"] {
+                assert r.text_result_for_llm.contains(want)
+            }
+        }
+    }
+}
+
+test "runtime call preserves legacy text and separates structured metadata" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let script = gh_copilot_codespace.remote.FakeScript {
+            view: [.Ok(gh_copilot_codespace.remote.ViewResult { kind: "file", content: "1. one\n2. two\n", mime_type: "text/plain" })],
+            grep: [.Ok(gh_copilot_codespace.remote.GrepResult { output: "one.go:1:match\n", output_mode: "content", paths: ["."] })],
+            glob: [.Ok(gh_copilot_codespace.remote.GlobResult { output: "one.go\ntwo.go\n", paths: ["."] })],
+        }
+        let cases = [
+            ("remote_view", r#"{"path":"notes.txt"}"#, "1. one\n2. two\n"),
+            ("remote_grep", r#"{"pattern":"match"}"#, "one.go:1:match\n"),
+            ("remote_glob", r#"{"pattern":"*.go"}"#, "one.go\ntwo.go\n"),
+        ]
+        for (tool, args, want_text) in cases {
+            let (r, _) = runtime_call(script, tool, args)
+            assert r.text_result_for_llm == want_text
+            assert r.structured_content.is_some()
+            let keys = structured_keys(r)
+            for payload in ["content", "output", "entries", "base64_data"] {
+                assert !keys.contains(payload)
+            }
+        }
+    }
+}
+
+// --- remote_edit / remote_create ---
+
+test "edit succeeds, reports remote errors and validates arguments" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (ok, calls) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_edit", r#"{"path":"/tmp/f.txt","old_str":"a","new_str":"b"}"#)
+        assert !ok.is_error && result_text(ok).contains("Successfully edited")
+        assert calls == [gh_copilot_codespace.remote.FakeCall.EditFile { path: "/tmp/f.txt", old_str: "a", new_str: "b" }]
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { edit_file: [.Err(fake_failed("old_str not found"))] },
+            "remote_edit",
+            r#"{"path":"/tmp/f.txt","old_str":"x","new_str":"y"}"#,
+        )
+        assert failed.is_error && result_text(failed).contains("old_str not found")
+        let (missing, none) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_edit", r#"{"path":"/tmp/f.txt","new_str":"b"}"#)
+        assert missing.is_error && result_text(missing).contains("missing required parameter")
+        assert none.is_empty()
+    }
+}
+
+test "create succeeds and reports remote errors" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (ok, calls) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_create", r#"{"path":"/tmp/new.txt","file_text":"content"}"#)
+        assert !ok.is_error && result_text(ok).contains("Created /tmp/new.txt")
+        assert calls == [gh_copilot_codespace.remote.FakeCall.CreateFile { path: "/tmp/new.txt", content: "content", allow_overwrite: false }]
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { create_file: [.Err(fake_failed("permission denied"))] },
+            "remote_create",
+            r#"{"path":"/root/f.txt","file_text":"x"}"#,
+        )
+        assert failed.is_error && result_text(failed).contains("permission denied")
+    }
+}
+
+// --- remote_bash ---
+
+test "bash returns completed session output" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("hello world\n[session exited]")] },
+            "remote_bash",
+            r#"{"command":"echo hello world","shellId":"s1","initial_wait":0.001}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "hello world"
+        assert count_calls(calls, "start_session") == 1
+        assert count_calls(calls, "stop_session") == 1
+        assert count_calls(calls, "run_bash") == 0
+        // Go passes "" and lets the executor default it; Blood resolves the default directory first.
+        assert calls[0] == gh_copilot_codespace.remote.FakeCall.StartSession { session_id: "s1", command: "echo hello world", cwd: "/workspaces", kind: .Terminal }
+    }
+}
+
+test "bash returns as soon as the session completes" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, elapsed) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("starting"), .Ok("done\n[session exited]")] },
+            "remote_bash",
+            r#"{"command":"echo done","shellId":"s-fast","initial_wait":1.0}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "done"
+        assert elapsed < 500000000u64
+        assert count_calls(calls, "read_session") >= 2
+    }
+}
+
+test "bash uses the daemon session waiter" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, elapsed) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "done\n[session exited]", completed: true })],
+            },
+            "remote_bash",
+            r#"{"command":"echo done","shellId":"s-waiter","initial_wait":30.0}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "done"
+        assert elapsed < 100000000u64
+        assert count_calls(calls, "wait_session") == 1
+        assert count_calls(calls, "read_session") == 0
+        assert calls.contains(gh_copilot_codespace.remote.FakeCall.WaitSession { session_id: "s-waiter", timeout_ms: 30000 })
+    }
+}
+
+test "bash waits through the daemon for tmux sessions when process sessions are unsupported" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "done\n[session exited]", completed: true })],
+            },
+            "remote_bash",
+            r#"{"command":"echo done","shellId":"tmux-waiter","initial_wait":30.0}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "done"
+        assert calls[0] == gh_copilot_codespace.remote.FakeCall.StartSession { session_id: "tmux-waiter", command: "echo done", cwd: "/workspaces", kind: .Terminal }
+        assert count_calls(calls, "wait_session") == 1
+        assert count_calls(calls, "read_session") == 0
+    }
+}
+
+test "bash starts a direct process session for sync commands" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "done\n[session exited]", completed: true })],
+            },
+            "remote_bash",
+            r#"{"command":"echo done","shellId":"process-1","initial_wait":1}"#,
+        )
+        assert !r.is_error
+        assert calls[0] == gh_copilot_codespace.remote.FakeCall.StartSession { session_id: "process-1", command: "echo done", cwd: "/workspaces", kind: .Process }
+        assert count_calls(calls, "start_session") == 1
+        assert count_calls(calls, "run_bash") == 0
+    }
+}
+
+test "bash does not fall back after a process session start error" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                start_session: [.Err(fake_failed("duplicate session"))],
+                run_bash: [bash_out("must not run", 0)],
+            },
+            "remote_bash",
+            r#"{"command":"echo duplicate","shellId":"process-duplicate"}"#,
+        )
+        assert r.is_error
+        assert result_text(r).contains("duplicate session")
+        assert count_calls(calls, "run_bash") == 0
+    }
+}
+
+test "bash daemon waiter does not trust the output marker" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "[session exited]\nstill running", completed: false })],
+            },
+            "remote_bash",
+            r#"{"command":"printf '[session exited]\\n'; sleep 30","shellId":"s-marker","initial_wait":0.01}"#,
+        )
+        assert !r.is_error
+        assert result_text(r).contains("[shellId: s-marker")
+        assert count_calls(calls, "stop_session") == 0
+    }
+}
+
+test "trim_session_exit_marker preserves a user marker" {
+    let output = "[session exited]\nactual output\n[session exited]\n[exit code: 1]"
+    assert trim_session_exit_marker(output) == "[session exited]\nactual output\n[exit code: 1]"
+}
+
+test "bash returns the shell id for a running command" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("still running")] },
+            "remote_bash",
+            r#"{"command":"go test ./...","shellId":"s2","initial_wait":0.001}"#,
+        )
+        assert !r.is_error
+        let text = result_text(r)
+        assert text.contains("still running") && text.contains("[shellId: s2")
+        assert count_calls(calls, "stop_session") == 0
+    }
+}
+
+test "bash preserves output when cleanup fails" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, _, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                read_session: [.Ok("done\n[session exited]")],
+                stop_session: [.Err(fake_failed("session not found"))],
+            },
+            "remote_bash",
+            r#"{"command":"echo done","shellId":"s2b","initial_wait":0.001}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "done\n[cleanup warning: failed to stop completed session s2b: session not found]"
+    }
+}
+
+test "bash falls back to run_bash when the session start fails" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                start_session: [.Err(fake_failed("tmux unavailable"))],
+                run_bash: [bash_out("fallback output\n", 0)],
+            },
+            "remote_bash",
+            r#"{"command":"echo hi","shellId":"s3"}"#,
+        )
+        assert !r.is_error
+        assert result_text(r).contains("fallback output")
+        assert count_calls(calls, "run_bash") == 1
+    }
+}
+
+test "bash does not fall back after a connection loss starting a session" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                start_session: [.Err(gh_copilot_codespace.remote.RemoteError.ConnectionLost {
+                    lost: gh_copilot_codespace.remote.ConnectionLost {
+                        cause: "daemon exited",
+                        reconnected: true,
+                        outcome_unknown: true,
+                        old_generation: 1,
+                        new_generation: 2,
+                    },
+                })],
+                run_bash: [bash_out("must not run", 0)],
+            },
+            "remote_bash",
+            r#"{"command":"touch side-effect","shellId":"connection-lost"}"#,
+        )
+        assert r.is_error
+        assert count_calls(calls, "run_bash") == 0
+        let text = result_text(r)
+        assert text.contains("Remote connection lost")
+        assert text.contains("outcome of this call is unknown")
+        assert text.contains("inspect remote state before repeating")
+    }
+}
+
+test "bash async starts a session" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("server booting")] },
+            "remote_bash",
+            r#"{"command":"npm run dev","mode":"async","shellId":"s4","cwd":"/workspaces/repo/web"}"#,
+        )
+        assert !r.is_error
+        let text = result_text(r)
+        assert text.contains("Started async session: s4") && text.contains("server booting")
+        assert count_calls(calls, "stop_session") == 0
+        assert calls[0] == gh_copilot_codespace.remote.FakeCall.StartSession { session_id: "s4", command: "npm run dev", cwd: "/workspaces/repo/web", kind: .Terminal }
+    }
+}
+
+test "bash generates a shell id when none is given" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("ok\n[session exited]")] },
+            "remote_bash",
+            r#"{"command":"true"}"#,
+        )
+        assert !r.is_error
+        let .Some(gh_copilot_codespace.remote.FakeCall.StartSession { session_id, .. }) = first_call(calls) else {
+            assert false
+            return
+        }
+        assert session_id.starts_with("sh-") && session_id.ends_with("-1")
+    }
+}
+
+// --- remote_read_bash / remote_write_bash ---
+
+test "read_bash returns when the daemon session completes" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "session-output\n[session exited]", completed: true })],
+            },
+            "remote_read_bash",
+            r#"{"shellId":"s1","delay":60}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "session-output\n[session exited]"
+        assert calls == [gh_copilot_codespace.remote.FakeCall.WaitSession { session_id: "s1", timeout_ms: 60000 }]
+    }
+}
+
+test "read_bash fallback polling returns when the session completes" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript { read_session: [.Ok("running"), .Ok("session-output\n[session exited]")] },
+            "remote_read_bash",
+            r#"{"shellId":"s1","delay":60}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "session-output\n[session exited]"
+        assert count_calls(calls, "read_session") == 2
+    }
+}
+
+test "write_bash returns when the daemon session completes" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls, _) = run_timed(
+            gh_copilot_codespace.remote.FakeScript {
+                process_sessions: true,
+                wait_sessions: true,
+                wait_session: [.Ok(gh_copilot_codespace.remote.SessionWait { output: "command-output\n[session exited]", completed: true })],
+            },
+            "remote_write_bash",
+            r#"{"shellId":"s1","input":"{enter}","delay":60}"#,
+        )
+        assert !r.is_error
+        assert result_text(r) == "command-output\n[session exited]"
+        assert calls == [
+            gh_copilot_codespace.remote.FakeCall.WriteSession { session_id: "s1", input: "{enter}" },
+            gh_copilot_codespace.remote.FakeCall.WaitSession { session_id: "s1", timeout_ms: 60000 },
+        ]
+    }
+}
+
+// --- remote_grep / remote_glob ---
+
+test "grep returns results, no-match text and errors" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (found, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { grep: [.Ok(gh_copilot_codespace.remote.GrepResult { output: "file.go:10:match\n" })] },
+            "remote_grep",
+            r#"{"pattern":"match"}"#,
+        )
+        assert !found.is_error && result_text(found).contains("file.go:10:match")
+        let (none, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_grep", r#"{"pattern":"nope"}"#)
+        assert !none.is_error && result_text(none) == "No matches found."
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { grep: [.Err(fake_failed("grep failed with exit code 2"))] },
+            "remote_grep",
+            r#"{"pattern":"bad["}"#,
+        )
+        assert failed.is_error && result_text(failed).contains("grep failed")
+    }
+}
+
+test "grep passes explicit path, glob and cwd" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { grep: [.Ok(gh_copilot_codespace.remote.GrepResult { output: "cmd/main.go:12:match\n" })] },
+            "remote_grep",
+            r#"{"pattern":"match","path":"cmd","glob":"*.go","cwd":"/workspaces/repo"}"#,
+        )
+        assert !r.is_error
+        let .Some(gh_copilot_codespace.remote.FakeCall.Grep { req }) = first_call(calls) else {
+            assert false
+            return
+        }
+        assert req.pattern == "match" && req.path == "cmd" && req.glob == "*.go" && req.cwd == "/workspaces/repo"
+    }
+}
+
+test "grep supports local-style options" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript {
+                grep: [.Ok(gh_copilot_codespace.remote.GrepResult {
+                    output: "cmd/main.go\ninternal/mcp/server.go\n",
+                    output_mode: "files_with_matches",
+                    paths: ["cmd", "internal"],
+                })],
+            },
+            "remote_grep",
+            r#"{"pattern":"match","paths":["cmd","internal"],"output_mode":"files_with_matches","glob":"*.go","type":"go","-i":true,"-A":2,"-B":1,"-C":3,"-n":false,"head_limit":5,"multiline":true,"cwd":"/workspaces/repo"}"#,
+        )
+        assert !r.is_error
+        assert result_text(r).contains("cmd/main.go")
+        let .Some(gh_copilot_codespace.remote.FakeCall.Grep { req }) = first_call(calls) else {
+            assert false
+            return
+        }
+        assert req.pattern == "match" && req.glob == "*.go" && req.file_type == "go" && req.case_insensitive && req.cwd == "/workspaces/repo"
+        assert req.paths == ["cmd", "internal"]
+        assert req.output_mode == "files_with_matches"
+        assert req.after_context == .Some(2) && req.before_context == .Some(1) && req.context == .Some(3)
+        assert req.head_limit == .Some(5) && req.multiline
+        assert req.line_numbers == .Some(false)
+    }
+}
+
+test "glob returns results, no-match text and errors" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (found, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { glob: [.Ok(gh_copilot_codespace.remote.GlobResult { output: "src/main.go\nsrc/util.go\n" })] },
+            "remote_glob",
+            r#"{"pattern":"**/*.go"}"#,
+        )
+        assert !found.is_error && result_text(found).contains("src/main.go")
+        let (none, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_glob", r#"{"pattern":"**/*.xyz"}"#)
+        assert !none.is_error && result_text(none) == "No matches found."
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { glob: [.Err(fake_failed("glob failed with exit code 2"))] },
+            "remote_glob",
+            r#"{"pattern":"**/*"}"#,
+        )
+        assert failed.is_error && result_text(failed).contains("glob failed")
+    }
+}
+
+test "glob passes explicit path and cwd" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { glob: [.Ok(gh_copilot_codespace.remote.GlobResult { output: "pkg/foo.go\n" })] },
+            "remote_glob",
+            r#"{"pattern":"**/*.go","path":"pkg","cwd":"/workspaces/repo"}"#,
+        )
+        assert !r.is_error
+        let .Some(gh_copilot_codespace.remote.FakeCall.Glob { req }) = first_call(calls) else {
+            assert false
+            return
+        }
+        assert req.pattern == "**/*.go" && req.path == "pkg" && req.cwd == "/workspaces/repo"
+    }
+}
+
+test "glob supports local-style paths and limit" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (r, calls) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript {
+                glob: [.Ok(gh_copilot_codespace.remote.GlobResult { output: "pkg/foo.go\ninternal/mcp/server.go\n", paths: ["pkg", "internal"] })],
+            },
+            "remote_glob",
+            r#"{"pattern":"**/*.go","paths":["pkg","internal"],"cwd":"/workspaces/repo","limit":25}"#,
+        )
+        assert !r.is_error
+        assert result_text(r).contains("pkg/foo.go")
+        let .Some(gh_copilot_codespace.remote.FakeCall.Glob { req }) = first_call(calls) else {
+            assert false
+            return
+        }
+        assert req.pattern == "**/*.go" && req.cwd == "/workspaces/repo" && req.limit == .Some(25)
+        assert req.paths == ["pkg", "internal"]
+    }
+}
+
+// --- remote_apply_patch ---
+
+test "runtime apply_patch supports structured results" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let (r, calls) = runtime_call(
+            gh_copilot_codespace.remote.FakeScript { apply_patch: [.Ok(gh_copilot_codespace.remote.ApplyPatchResult { output: "applied", files_changed: .Some(2) })] },
+            "remote_apply_patch",
+            r#"{"patch":"*** Begin Patch\n*** End Patch\n","cwd":"/workspaces/repo"}"#,
+        )
+        assert r.result_type == "success" && r.text_result_for_llm == "applied"
+        let .Some(s) = r.structured_content else {
+            assert false
+            return
+        }
+        assert s.encode() == r#"{"files_changed":2}"#
+        assert calls == [gh_copilot_codespace.remote.FakeCall.ApplyPatch {
+            req: gh_copilot_codespace.remote.ApplyPatchRequest { patch: "*** Begin Patch\n*** End Patch\n", cwd: "/workspaces/repo" },
+        }]
+        assert !std.json.encode(r).contains(r#""contents""#)
+    }
+}
+
+test "apply_patch result text summarizes empty output" {
+    assert apply_patch_result_text(gh_copilot_codespace.remote.ApplyPatchResult { files_changed: .Some(1) }) == "Applied patch to 1 file."
+    assert apply_patch_result_text(gh_copilot_codespace.remote.ApplyPatchResult { files_changed: .Some(3) }) == "Applied patch to 3 files."
+    assert apply_patch_result_text(gh_copilot_codespace.remote.ApplyPatchResult {}) == "Patch applied."
+}
+
+// --- session listing and stopping ---
+
+test "stop_bash stops a session and reports errors" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (ok, calls) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_stop_bash", r#"{"shellId":"s1"}"#)
+        assert !ok.is_error && result_text(ok).contains("stopped")
+        assert calls == [gh_copilot_codespace.remote.FakeCall.StopSession { session_id: "s1" }]
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { stop_session: [.Err(fake_failed("session not found"))] },
+            "remote_stop_bash",
+            r#"{"shellId":"bad"}"#,
+        )
+        assert failed.is_error && result_text(failed).contains("session not found")
+    }
+}
+
+test "list_bash lists sessions, reports none and errors" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (some, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript { list_sessions: [.Ok("copilot-s1 123 456\n")] }, "remote_list_bash", "{}")
+        assert !some.is_error && result_text(some).contains("copilot-s1")
+        let (none, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_list_bash", "{}")
+        assert !none.is_error && result_text(none) == "No active sessions."
+        let (failed, _) = run_test_tool(
+            gh_copilot_codespace.remote.FakeScript { list_sessions: [.Err(fake_failed("list sessions failed with exit code 2"))] },
+            "remote_list_bash",
+            "{}",
+        )
+        assert failed.is_error && result_text(failed).contains("list sessions failed")
+    }
+}
+
+// --- remote_cd / remote_cwd ---
+
+test "cd validates and changes the default directory" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (missing, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript {}, "remote_cd", "{}")
+        assert missing.is_error && result_text(missing).contains("missing required parameter")
+
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("/workspaces/myproject/src\n", 0)] })
+        let cs = gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("test", "test-cs", ""), fake)
+        let seq = std.sync.Shared.new_atomic<u64>(0u64)
+        let r = provide { std.sys.Clock.Test } { run_remote_tool(cs, "remote_cd", j(r#"{"path":"/workspaces/myproject/src"}"#), seq) }
+        let dir = cs.current_dir()
+        let cwd = provide { std.sys.Clock.Test } { run_remote_tool(cs, "remote_cwd", j("{}"), seq) }
+        seq.release_atomic()
+        cs.release()
+        fake.release()
+        let .Some(r) = r else {
+            assert false
+            return
+        }
+        assert !r.is_error && result_text(r).contains("Changed working directory")
+        assert dir == "/workspaces/myproject/src"
+        let .Some(cwd) = cwd else {
+            assert false
+            return
+        }
+        assert result_text(cwd) == "/workspaces/myproject/src"
+    }
+}
+
+test "cd reports missing directories and remote failures" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let (absent, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("", 1)] }, "remote_cd", r#"{"path":"/nonexistent"}"#)
+        assert absent.is_error && result_text(absent).contains("directory does not exist")
+        let (failed, _) = run_test_tool(gh_copilot_codespace.remote.FakeScript { run_bash: [.Err(fake_failed("connection failed"))] }, "remote_cd", r#"{"path":"/workspaces"}"#)
+        assert failed.is_error && result_text(failed).contains("failed to change directory")
+    }
+}
+
+test "cd validates a relative path against the current default directory" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript { run_bash: [bash_out("/workspaces/repo/src\n", 0)] })
+        let cs = gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("test", "test-cs", "/workspaces/repo"), fake)
+        let seq = std.sync.Shared.new_atomic<u64>(0u64)
+        let r = provide { std.sys.Clock.Test } { run_remote_tool(cs, "remote_cd", j(r#"{"path":"src"}"#), seq) }
+        let dir = cs.current_dir()
+        seq.release_atomic()
+        cs.release()
+        let calls = fake.calls()
+        fake.release()
+        assert !(r ?? tool_error("none")).is_error
+        assert calls == [gh_copilot_codespace.remote.FakeCall.RunBash { command: "cd 'src' && pwd", cwd: "/workspaces/repo" }]
+        assert dir == "/workspaces/repo/src"
+    }
+}
+
+test "cwd reports the workdir or the default" {
+    provide { std.os.Libc, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null, std.sys.Clock.Test } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        let with_workdir = run_tool(test_info("test", "test-cs", "/workspaces/myproject"), fake, "remote_cwd", "{}")
+        let default = run_tool(test_info("test", "test-cs", ""), fake, "remote_cwd", "{}")
+        fake.release()
+        assert !with_workdir.is_error && result_text(with_workdir) == "/workspaces/myproject"
+        assert result_text(default) == "/workspaces"
+    }
+}
+
+// --- list_codespaces and codespace resolution ---
+
+test "list_codespaces shows connected codespaces" {
+    provide { std.sys.Process.Test } {
+        let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        let cs = gh_copilot_codespace.registry.ManagedCodespace.fake(
+            gh_copilot_codespace.registry.CodespaceInfo { alias: "github", name: "cs-abc", repository: "github/github", branch: "main", workdir: "/workspaces/github" },
+            fake,
+        )
+        fake.release()
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let registered = (try reg.register(move cs)) is .Ok(_)
+        let r = list_codespaces_handler(reg)
+        reg.release()
+        assert registered
+        let text = result_text(r)
+        assert text.contains("github") && text.contains("github/github")
+        assert text.contains("main") && text.contains("/workspaces/github")
+    }
+}
+
+test "list_codespaces reports an empty registry" {
+    provide { std.sys.Process.Test } {
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        let r = list_codespaces_handler(reg)
+        reg.release()
+        assert result_text(r).contains("No codespaces")
+    }
+}
+
+priv fn two_codespace_view(alias: str) -> RuntimeCallResult needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+    std.Log,
+} {
+    let a = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+    let b = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript { view: [.Ok(gh_copilot_codespace.remote.ViewResult { content: "hello from b" })] })
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    let first = try reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("a", "cs-a", ""), a))
+    let second = try reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(test_info("b", "cs-b", ""), b))
+    let rt = ToolRuntime.new(reg, LifecycleConfig {})
+    let args = if alias.is_empty() { r#"{"path":"/tmp/f.txt"}"# } else { "{\"path\":\"/tmp/f.txt\",\"codespace\":\"$alias\"}" }
+    let r = no_rt_services_call(rt, "remote_view", args)
+    rt.release()
+    reg.release()
+    a.release()
+    b.release()
+    if !(first is .Ok(_) && second is .Ok(_)) {
+        return RuntimeCallResult { text_result_for_llm: "registering fake codespaces failed", result_type: "protocol" }
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => RuntimeCallResult { text_result_for_llm: e.message(), result_type: "protocol" },
+    }
+}
+
+test "multiple codespaces without an alias need disambiguation" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let r = two_codespace_view("")
+        assert r.result_type == "failure"
+        assert r.text_result_for_llm.contains("multiple codespaces")
+    }
+}
+
+test "multiple codespaces with an alias route to that codespace" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.Log.Null } {
+        let r = two_codespace_view("b")
+        assert r.result_type == "success"
+        assert r.text_result_for_llm.contains("hello from b")
+    }
+}

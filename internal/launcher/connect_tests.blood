@@ -1,0 +1,183 @@
+namespace gh_copilot_codespace.launcher
+
+// Ports of TestRepoBaseName, TestChooseWorkdir and TestDetectWorkdirUsesConfiguredClient
+// (main_test.go), plus the start, branch and connect steps of `connectSelectedCodespace`.
+
+test "repo_base_name takes the part after the last slash" {
+    let cases: Vec<(str, str)> = [("github/github", "github"), ("owner/repo", "repo"), ("repo-only", "repo-only"), ("org/sub/repo", "repo"), ("", "")]
+    for (input, want) in cases {
+        std.test.assert_eq(input, repo_base_name(input), want)
+    }
+}
+
+test "choose_workdir prefers the only directory, then the repository-named one" {
+    let cases: Vec<(Vec<str>, str, str)> = [
+        (["/workspaces/github"], "github", "/workspaces/github"),
+        (["/workspaces/other"], "github", "/workspaces/other"),
+        (["/workspaces/github-ui", "/workspaces/github"], "github", "/workspaces/github"),
+        (["/workspaces/foo", "/workspaces/bar"], "github", ""),
+        (["/workspaces/foo", "/workspaces/bar"], "", ""),
+    ]
+    for (dirs, repo, want) in cases {
+        std.test.assert_eq("choose_workdir($dirs, $repo)", choose_workdir(dirs, repo), want)
+    }
+}
+
+priv fn reply(stdout: str) -> gh_copilot_codespace.ssh.ExecReply {
+    gh_copilot_codespace.ssh.ExecReply { stdout: stdout.clone() }
+}
+
+priv fn failing_reply() -> gh_copilot_codespace.ssh.ExecReply {
+    gh_copilot_codespace.ssh.ExecReply { stderr: "boom", exit_code: 1 }
+}
+
+test "detect_workdir lists /workspaces through the configured client" {
+    provide { std.sys.Process.Test, Gum.Fixed(GumOutcome.Missing), std.sys.Stdio.Capture } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("demo", [reply("/workspaces/github/\n")])
+        assert detect_workdir(client, "owner/repo") == "/workspaces/github"
+        let argvs = client.exec_argvs()
+        assert argvs.len() == 1
+        assert std.text.join(argvs[0], " ").contains("ls -d /workspaces/*/ 2>/dev/null")
+        client.release()
+    }
+}
+
+test "detect_workdir picks the repository directory among several" {
+    provide { std.sys.Process.Test, Gum.Fixed(GumOutcome.Missing), std.sys.Stdio.Capture } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("demo", [reply("/workspaces/github-ui/\n/workspaces/github/\n")])
+        assert detect_workdir(client, "github/github") == "/workspaces/github"
+        client.release()
+    }
+}
+
+test "detect_workdir falls back to /workspaces when listing fails" {
+    provide { std.sys.Process.Test, Gum.Fixed(GumOutcome.Missing), std.sys.Stdio.Capture } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("demo", [failing_reply()])
+        assert detect_workdir(client, "owner/repo") == "/workspaces"
+        client.release()
+    }
+}
+
+test "detect_workdir asks the user when no directory matches the repository" {
+    provide { std.sys.Process.Test, Gum.Fixed(GumOutcome.Missing), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("2\n")
+        let client = gh_copilot_codespace.ssh.Client.scripted("demo", [reply("/workspaces/foo/\n/workspaces/bar/\n")])
+        defer client.release()
+        assert detect_workdir(client, "owner/repo") == "/workspaces/bar"
+        let shown = captured_stdout()
+        assert shown.contains("Multiple workspace directories found:\n   1) /workspaces/foo\n   2) /workspaces/bar\n")
+        assert shown.contains("Select [1-2]: ")
+    }
+}
+
+test "select_workdir takes the gum filter choice" {
+    let chosen = GumOutcome.Selected { stdout: "/workspaces/bar\n" }
+    provide { Gum.Fixed(chosen), std.sys.Stdio.Capture } {
+        assert select_workdir(["/workspaces/foo", "/workspaces/bar"])? == "/workspaces/bar"
+        assert select_workdir([])? == "/workspaces"
+    }
+}
+
+test "select_workdir rejects an invalid numbered choice" {
+    provide { Gum.Fixed(GumOutcome.Exited { code: 1 }), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("3\n")
+        let result = try select_workdir(["/workspaces/foo", "/workspaces/bar"])
+        match move result {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "invalid selection",
+        }
+    }
+}
+
+test "detect_remote_branch reports the checked-out branch or nothing" {
+    provide { std.sys.Process.Test } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("demo", [reply("topic\n"), failing_reply()])
+        assert detect_remote_branch(client, "/workspaces/my repo") == "topic"
+        assert detect_remote_branch(client, "/workspaces/repo") == ""
+        let argvs = client.exec_argvs()
+        assert std.text.join(argvs[0], " ").contains("git -C '/workspaces/my repo' rev-parse --abbrev-ref HEAD 2>/dev/null")
+        client.release()
+    }
+}
+
+test "start_codespace waits until SSH answers" {
+    let gh = LauncherGh.new([("codespace ssh -c cs-1 -- echo ready", ok("ready\n"))])
+    defer gh.release()
+    provide { gh_copilot_codespace.gh.Gh.Launcher(gh), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        start_codespace("cs-1")?
+        assert captured_stdout() == "Starting codespace (this may take a moment)...\nCodespace is ready!\n"
+    }
+    assert gh.calls() == ["codespace ssh -c cs-1 -- echo ready"]
+}
+
+test "start_codespace gives up after thirty probes" {
+    let gh = LauncherGh.new([])
+    defer gh.release()
+    provide { gh_copilot_codespace.gh.Gh.Launcher(gh), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let result = try start_codespace("cs-1")
+        match move result {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "timed out waiting for codespace SSH",
+        }
+    }
+    assert gh.calls().len() == 30
+}
+
+/// Hands out shares of one scripted client.
+pub layer ClientFactory.Scripted(client: view gh_copilot_codespace.ssh.Client): ClientFactory {
+    fn new_client(name: str) -> gh_copilot_codespace.ssh.Client { client.share() }
+}
+
+test "connect_selected_codespace registers the detected workdir and branch" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, Gum.Fixed(GumOutcome.Missing) } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let gh = LauncherGh.new([])
+        defer gh.release()
+        // Multiplexing and helper deployment fail (warnings only); workdir and branch succeed.
+        let client = gh_copilot_codespace.ssh.Client.scripted("cs-1", [failing_reply(), failing_reply(), reply("/workspaces/repo/\n"), reply("topic\n")])
+        defer client.release()
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        defer reg.release()
+        let selected = Codespace { name: "cs-1", display_name: "One", repository: "owner/repo", state: "Available" }
+        let handle = provide { gh_copilot_codespace.gh.Gh.Launcher(gh), ClientFactory.Scripted(client) } {
+            try connect_selected_codespace(reg, selected, [])
+        }
+        match move handle {
+            .Ok(h) => h.release(),
+            .Err(_) => assert false,
+        }
+        assert client.remaining_replies() == 0
+        assert gh.calls().is_empty()
+        assert captured_stdout() == "Selected: One (owner/repo)\n  Workspace: /workspaces/repo\n"
+        let warnings = captured_stderr()
+        assert warnings.contains("Warning: SSH multiplexing failed for cs-1: ")
+        assert warnings.contains("Warning: could not deploy exec agent for cs-1: ")
+        assert reg.entries_json() == r#"[{"alias":"repo","name":"cs-1","repository":"owner/repo","branch":"topic","workdir":"/workspaces/repo"}]"#
+    }
+}
+
+test "connect_selected_codespace starts a stopped Codespace first" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, Gum.Fixed(GumOutcome.Missing) } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let gh = LauncherGh.new([])
+        defer gh.release()
+        let client = gh_copilot_codespace.ssh.Client.scripted("cs-1", [])
+        defer client.release()
+        let reg = gh_copilot_codespace.registry.Registry.new()
+        defer reg.release()
+        let selected = Codespace { name: "cs-1", display_name: "One", repository: "owner/repo", state: "Shutdown" }
+        let handle = provide { gh_copilot_codespace.gh.Gh.Launcher(gh), ClientFactory.Scripted(client) } {
+            try connect_selected_codespace(reg, selected, [])
+        }
+        match move handle {
+            .Ok(h) => {
+                h.release()
+                assert false
+            },
+            .Err(e) => assert e.message == "timed out waiting for codespace SSH",
+        }
+        assert client.exec_argvs().is_empty()
+        assert reg.len() == 0
+        assert captured_stdout().starts_with("Selected: One (owner/repo)\nStarting codespace")
+    }
+}

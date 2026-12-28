@@ -1,0 +1,7 @@
+namespace gh_copilot_codespace.helperinfo
+
+/// Build identity of this binary. Blood has no Go build info, so the release workflow
+/// rewrites this line before `blood build`: tag builds set the tag (`vX.Y.Z`) and pushes to
+/// `main` set `dev-<first 12 hex of the commit>`. Local builds keep `devel`, which has no
+/// exact release tag.
+pub const version: str = "devel"

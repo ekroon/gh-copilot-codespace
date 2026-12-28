@@ -1,0 +1,65 @@
+namespace gh_copilot_codespace.daemontransport
+
+// Go: internal/daemontransport/ssh_test.go. The multiplexed `ssh -F` argv depends on SSH client
+// state the SSH port sets up during multiplexing, so only the `gh codespace ssh` form is covered.
+
+test "ssh daemon argv falls back to gh codespace ssh without multiplexing" {
+    let client = gh_copilot_codespace.ssh.Client.new("codespace-two")
+    defer client.release()
+    let argv = ssh_daemon_argv(client, "/remote/bin")
+    assert argv == ["gh", "codespace", "ssh", "-c", "codespace-two", "--", "'/remote/bin' daemon"]
+}
+
+priv fn failing_replies() -> Vec<gh_copilot_codespace.ssh.ExecReply> {
+    let out: Vec<gh_copilot_codespace.ssh.ExecReply> = []
+    for _ in 0..8 {
+        out.push(gh_copilot_codespace.ssh.ExecReply { stderr: "boom", exit_code: 1 })
+    }
+    out
+}
+
+test "ssh transport delegates deploy and recover to the ssh client" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("COPILOT_CODESPACE_LINUX_HELPER", "/missing/helper")
+        let direct = gh_copilot_codespace.ssh.Client.scripted("codespace-three", failing_replies())
+        defer direct.release()
+        let want_deploy = try { direct.deploy_helper()? } catch { gh_copilot_codespace.ssh.SshError { message } => message.clone() }
+        let want_recover = try {
+            direct.refresh_multiplexing()?
+            ""
+        } catch {
+            gh_copilot_codespace.ssh.SshError { message } => message.clone(),
+        }
+
+        let client = gh_copilot_codespace.ssh.Client.scripted("codespace-three", failing_replies())
+        defer client.release()
+        provide { Transport.Ssh(client) } {
+            assert Transport.name() == "ssh"
+            let deployed = try { Transport.deploy()? } catch { TransportError { message } => message.clone() }
+            assert !want_deploy.is_empty()
+            assert deployed == want_deploy
+            let recovered = try {
+                Transport.recover()?
+                ""
+            } catch {
+                TransportError { message } => message.clone(),
+            }
+            assert !want_recover.is_empty()
+            assert recovered == want_recover
+        }
+        assert client.exec_argvs() == direct.exec_argvs()
+    }
+}
+
+test "ssh transport reuses the helper the client already verified" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let client = gh_copilot_codespace.ssh.Client.scripted("codespace-four", [])
+        defer client.release()
+        client.select_filesystem_helper("/home/dev/.cache/helper", gh_copilot_codespace.helperinfo.current())?
+        provide { Transport.Ssh(client) } {
+            assert Transport.deploy()? == "/home/dev/.cache/helper"
+        }
+        assert client.exec_argvs().is_empty()
+    }
+}

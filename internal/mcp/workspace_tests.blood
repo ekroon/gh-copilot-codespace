@@ -1,0 +1,610 @@
+namespace gh_copilot_codespace.mcp
+
+// Ports internal/mcp/workspace_test.go: the remote-native `WorkspaceRuntime` over fake-backed
+// Codespaces. Ordinary tools must stay pinned to the primary workdir, artifacts to ArtifactDir,
+// and skills to the explicitly configured remote roots.
+
+/// Go `workspaceFixture`: alias "primary" (name "primary-cs", workdir /workspaces/project)
+/// backed by `fake`, with a workspace pinned to it.
+priv struct WorkspaceFixture {
+    pub fake: gh_copilot_codespace.remote.Fake,
+    pub reg: gh_copilot_codespace.registry.Registry,
+    pub w: WorkspaceRuntime,
+}
+
+priv fn WorkspaceFixture.new(script: gh_copilot_codespace.remote.FakeScript, artifacts: str, roots: Vec<str>) -> WorkspaceFixture needs {
+    std.os.Libc,
+    std.sys.FsSys,
+    std.test.Asserts,
+    std.sys.Process,
+} fails { WorkspaceError } {
+    let fake = gh_copilot_codespace.remote.Fake.new(script)
+    let reg = gh_copilot_codespace.registry.Registry.new()
+    register_fake(reg, test_info("primary", "primary-cs", "/workspaces/project"), fake)
+    let created: Result<WorkspaceRuntime, WorkspaceError> = try {
+        .Ok(WorkspaceRuntime.new(reg, LifecycleConfig {}, WorkspaceConfig { alias: "primary", artifact_dir: artifacts.clone(), skill_roots: roots.clone() })?)
+    } catch {
+        e => .Err(e),
+    }
+    match created {
+        .Ok(w) => WorkspaceFixture { fake, reg, w },
+        .Err(e) => {
+            reg.release()
+            fake.release()
+            fail e.clone()
+        },
+    }
+}
+
+priv fn WorkspaceFixture.release(move f: WorkspaceFixture) needs { std.sys.Process } {
+    let WorkspaceFixture { fake, reg, w } = move f
+    w.release()
+    reg.release()
+    fake.release()
+}
+
+priv fn WorkspaceFixture.call(f: view WorkspaceFixture, name: str, args: str) -> RuntimeCallResult needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    workspace_call(f.w, name, args)
+}
+
+priv fn WorkspaceFixture.ok(f: view WorkspaceFixture, name: str, args: str) -> bool needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    f.call(name, args).result_type == "success"
+}
+
+priv fn WorkspaceFixture.text(f: view WorkspaceFixture, name: str, args: str) -> str needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    f.call(name, args).text_result_for_llm
+}
+
+priv fn workspace_call(w: view WorkspaceRuntime, name: str, args: str) -> RuntimeCallResult needs {
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Fs,
+    std.Log,
+} {
+    match call_workspace(w, name, j(args)) {
+        .Ok(r) => r,
+        .Err(e) => RuntimeCallResult { text_result_for_llm: "protocol error: ${e.message()}", result_type: "protocol" },
+    }
+}
+
+priv fn register_fake(reg: view gh_copilot_codespace.registry.Registry, info: gh_copilot_codespace.registry.CodespaceInfo, fake: view gh_copilot_codespace.remote.Fake) needs { std.test.Asserts, std.sys.Process } {
+    let registered = try reg.register(move gh_copilot_codespace.registry.ManagedCodespace.fake(info, fake))
+    std.test.assert_msg(registered is .Ok(_), "register fake codespace")
+}
+
+priv fn deregister(reg: view gh_copilot_codespace.registry.Registry, alias: str) needs { std.sys.Process } {
+    if reg.deregister(alias) is .Some(cs) {
+        cs.release()
+    }
+}
+
+priv fn set_cwd(reg: view gh_copilot_codespace.registry.Registry, alias: str, dir: str) needs { std.test.Asserts, std.sys.Process } {
+    match try reg.resolve(alias) {
+        .Ok(cs) => {
+            cs.set_current_dir(dir)
+            cs.release()
+        },
+        .Err(e) => std.test.fail_msg("resolve $alias: ${e.message}"),
+    }
+}
+
+/// The recorded calls of kind `kind` (see `fake_call_kind`), oldest first.
+priv fn calls_of(fake: view gh_copilot_codespace.remote.Fake, kind: str) -> Vec<gh_copilot_codespace.remote.FakeCall> {
+    let out: Vec<gh_copilot_codespace.remote.FakeCall> = []
+    for c in fake.calls() {
+        if fake_call_kind(c) == kind {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn last_view_path(fake: view gh_copilot_codespace.remote.Fake) -> str {
+    let views = calls_of(fake, "view")
+    if views.is_empty() { return "" }
+    match views[views.len() - 1].clone() {
+        gh_copilot_codespace.remote.FakeCall.View { req } => req.path.clone(),
+        _ => "",
+    }
+}
+
+priv fn workspace_definitions(f: view WorkspaceFixture) -> Map<str, ToolDefinition> {
+    let defs = Map.new<str, ToolDefinition>()
+    for d in f.w.definitions() {
+        defs.insert(d.name.clone(), d.clone())
+    }
+    defs
+}
+
+priv fn schema_property(d: view ToolDefinition, key: str) -> Option<std.json.Value> {
+    let .Some(props) = d.parameters.get_view("properties") else { return .None }
+    props.get_view(key).map { move v => v.to_owned() }
+}
+
+priv fn definition_json(d: view ToolDefinition) -> str {
+    let defs: Vec<ToolDefinition> = [d.to_owned()]
+    definitions_json(defs).encode()
+}
+
+priv fn read_reply(text: str) -> Result<str, gh_copilot_codespace.remote.RemoteError> {
+    .Ok(text.clone())
+}
+
+test "workspace definitions match the Go runtime byte for byte" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Process.Test } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", ["/workspaces/project/.skills", "/opt/skills"])?
+        let defs = f.w.definitions()
+        f.release()
+        let want: Vec<str> = []
+        for n in codespace_tool_names {
+            want.push(n.clone())
+        }
+        for n in [
+            "list_available_codespaces", "get_codespace_options", "create_codespace", "connect_codespace", "delete_codespace",
+            "view", "edit", "create", "apply_patch", "bash", "rg", "glob", "write_bash", "read_bash", "stop_bash", "list_bash",
+            "artifact_view", "artifact_write", "artifact_import", "artifact_export", "workspace_skill",
+        ] {
+            want.push(n.clone())
+        }
+        std.test.assert_eq("names", definition_names(defs), want)
+        std.test.assert_eq("digest", definitions_digest(defs), "7cd0be63c6abe5e1dadb8a138eb34f6e5c3ca8817a1914fe3f8e907a28337ec7")
+    }
+}
+
+test "ordinary tools are pinned to the primary workdir and explicit tools keep their targets" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        let defs = workspace_definitions(f)
+        for d in defs.values_view() {
+            assert schema_property(d, "skipPermission").is_none()
+        }
+        for name in ["view", "edit", "create", "apply_patch", "bash", "rg", "glob", "read_bash", "write_bash", "stop_bash", "list_bash"] {
+            let .Some(d) = defs.get_view_str(name) else { std.test.fail_msg("missing ordinary $name"); continue }
+            assert d.overrides_built_in_tool
+            assert schema_property(d, "codespace").is_none()
+        }
+        for name in ["remote_view", "remote_apply_patch", "remote_copy", "connect_codespace", "workspace_skill", "artifact_view", "artifact_write", "artifact_import", "artifact_export"] {
+            let .Some(d) = defs.get_view_str(name) else { std.test.fail_msg("missing explicit $name"); continue }
+            assert !d.overrides_built_in_tool
+        }
+
+        let secondary = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        register_fake(f.reg, test_info("secondary", "secondary-cs", "/workspaces/other"), secondary)
+        assert f.ok("view", "{\"path\":\"README.md\"}")
+        std.test.assert_eq_str("view path", last_view_path(f.fake), "/workspaces/project/README.md")
+        assert f.ok("glob", "{\"pattern\":\"*.go\"}")
+        let globs = calls_of(f.fake, "glob")
+        assert globs.len() == 1
+        if globs[0].clone() is gh_copilot_codespace.remote.FakeCall.Glob { req } {
+            std.test.assert_eq_str("glob cwd", req.cwd, "/workspaces/project")
+        }
+
+        // remote_cd's sticky cwd is never inherited by ordinary tools.
+        set_cwd(f.reg, "primary", "/workspaces/other")
+        assert f.ok("view", "{\"path\":\"README.md\"}")
+        assert f.ok("rg", "{\"pattern\":\"test\"}")
+        std.test.assert_eq_str("view path after remote_cd", last_view_path(f.fake), "/workspaces/project/README.md")
+        let greps = calls_of(f.fake, "grep")
+        assert greps.len() == 1
+        if greps[0].clone() is gh_copilot_codespace.remote.FakeCall.Grep { req } {
+            std.test.assert_eq_str("grep cwd", req.cwd, "/workspaces/project")
+        }
+
+        for args in [
+            "{\"path\":\"/Users/me/local/README.md\"}",
+            "{\"path\":\"../other/README.md\"}",
+            "{\"path\":\"cs://secondary/README.md\"}",
+            "{\"path\":\"README.md\",\"codespace\":\"secondary\"}",
+            "{\"path\":\"README.md\",\"codespace\":1}",
+        ] {
+            assert f.call("view", args).result_type == "failure"
+        }
+        for args in [
+            "{\"pattern\":\"x\",\"cwd\":\"/Users/me/local\"}",
+            "{\"pattern\":\"x\",\"paths\":[\".\",\"../other\"]}",
+            "{\"pattern\":\"x\",\"paths\":null}",
+        ] {
+            assert f.call("rg", args).result_type == "failure"
+        }
+        assert calls_of(f.fake, "view").len() == 2 && calls_of(f.fake, "grep").len() == 1
+
+        assert f.ok("remote_create", "{\"codespace\":\"secondary\",\"path\":\"explicit.txt\",\"file_text\":\"ok\"}")
+        let creates = calls_of(secondary, "create_file")
+        assert creates.len() == 1
+        if creates[0].clone() is gh_copilot_codespace.remote.FakeCall.CreateFile { path, .. } {
+            std.test.assert_eq_str("explicit create", path, "/workspaces/other/explicit.txt")
+        }
+
+        // A removed or replaced primary fails closed.
+        deregister(f.reg, "primary")
+        assert f.call("view", "{\"path\":\"README.md\"}").result_type == "failure"
+        register_fake(f.reg, test_info("primary", "replacement", "/workspaces/project"), secondary)
+        let replaced = f.call("view", "{\"path\":\"README.md\"}")
+        assert replaced.result_type == "failure" && replaced.text_result_for_llm.contains("was replaced")
+        assert calls_of(secondary, "view").is_empty()
+        f.release()
+        secondary.release()
+    }
+}
+
+priv fn workspace_rejected(reg: view gh_copilot_codespace.registry.Registry, cfg: LifecycleConfig, workspace: WorkspaceConfig) -> bool needs {
+    std.os.Libc,
+    std.sys.FsSys,
+    std.sys.Process,
+} {
+    match try WorkspaceRuntime.new(reg, cfg, workspace) {
+        .Ok(w) => {
+            w.release()
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+test "workspace configuration fails closed" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Process.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let local = dir.path()
+        std.sys.Fs.make_dir_all("$local/artifacts")?
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        for cfg in [
+            WorkspaceConfig {},
+            WorkspaceConfig { alias: "missing" },
+            WorkspaceConfig { alias: "primary", artifact_dir: "relative" },
+            WorkspaceConfig { alias: "primary", artifact_dir: "/" },
+            WorkspaceConfig { alias: "primary", skill_roots: ["relative"] },
+            WorkspaceConfig { alias: "primary", skill_roots: ["/skills/../ambient"] },
+        ] {
+            assert workspace_rejected(f.reg, LifecycleConfig {}, cfg)
+        }
+        assert workspace_rejected(f.reg, LifecycleConfig { local_workdir: local.clone() }, WorkspaceConfig { alias: "primary", artifact_dir: "$local/artifacts" })
+
+        let other = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        register_fake(f.reg, test_info("other", "other-cs", "/remote"), other)
+        assert workspace_rejected(f.reg, LifecycleConfig {}, WorkspaceConfig {})
+        f.release()
+        other.release()
+    }
+}
+
+test "generated aliases are accepted as workspace targets" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.Log.Null } {
+        for repo in ["org/.github", "org/_project", "org/-project", "org/${std.text.repeat("a", 128)}"] {
+            let reg = gh_copilot_codespace.registry.Registry.new()
+            for name in ["first", "second"] {
+                let fake = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+                let alias = gh_copilot_codespace.registry.default_alias(repo, reg.aliases())
+                let info = gh_copilot_codespace.registry.CodespaceInfo { alias: alias.clone(), name: name.clone(), repository: repo.clone(), workdir: "/workspaces/project" }
+                register_fake(reg, info, fake)
+                let created: Option<WorkspaceRuntime> = try WorkspaceRuntime.new(reg, LifecycleConfig {}, WorkspaceConfig { alias: alias.clone() })
+                match created {
+                    .Some(w) => {
+                        assert workspace_call(w, "view", "{\"path\":\"README.md\"}").result_type == "success"
+                        w.release()
+                    },
+                    .None => std.test.fail_msg("generated alias $alias rejected"),
+                }
+                std.test.assert_eq_str("routed $alias", last_view_path(fake), "/workspaces/project/README.md")
+                fake.release()
+            }
+            reg.release()
+        }
+    }
+}
+
+test "ordinary patches and bash sessions stay on the primary" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        let patch = "*** Begin Patch\n*** Add File: file.txt\n+hello\n*** End Patch\n"
+        assert f.ok("apply_patch", json_object([("patch", json_str(patch))]).encode())
+        let patches = calls_of(f.fake, "apply_patch")
+        assert patches.len() == 1
+        if patches[0].clone() is gh_copilot_codespace.remote.FakeCall.ApplyPatch { req } {
+            assert req.patch == patch && req.cwd == "/workspaces/project"
+        }
+        for bad in [
+            std.text.replace(patch, "file.txt", "../outside"),
+            std.text.replace(patch, "file.txt", "/Users/local"),
+            "*** Begin Patch\n*** Update File: file.txt\n*** Move to: ../outside\n*** End Patch\n",
+        ] {
+            assert f.call("apply_patch", json_object([("patch", json_str(bad))]).encode()).result_type == "failure"
+        }
+        assert calls_of(f.fake, "apply_patch").len() == 1
+
+        assert f.call("bash", "{\"command\":\"true\",\"cwd\":\"/Users/local\"}").result_type == "failure"
+        assert f.call("bash", "{\"command\":\"true\",\"shellId\":\"../escape\"}").result_type == "failure"
+        assert f.call("read_bash", "{\"shellId\":\"secondary-session\",\"delay\":0.0}").result_type == "failure"
+        assert f.ok("bash", "{\"command\":\"cat\",\"mode\":\"async\",\"shellId\":\"owned\"}")
+        let starts = calls_of(f.fake, "start_session")
+        assert starts.len() == 1
+        if starts[0].clone() is gh_copilot_codespace.remote.FakeCall.StartSession { session_id, cwd, .. } {
+            assert cwd == "/workspaces/project" && session_id == "owned"
+        }
+
+        let secondary = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript { read_session: [read_reply("secondary session output")] })
+        register_fake(f.reg, test_info("secondary", "secondary-cs", "/workspaces/other"), secondary)
+        f.fake.set_script(gh_copilot_codespace.remote.FakeScript { read_session: [read_reply("pinned primary output")] })
+        std.test.assert_eq_str("read_bash", f.text("read_bash", "{\"shellId\":\"owned\",\"delay\":0.0}"), "pinned primary output")
+        assert calls_of(secondary, "read_session").is_empty()
+        assert f.ok("write_bash", "{\"shellId\":\"owned\",\"input\":\"hello\",\"delay\":0.0}")
+        assert f.ok("stop_bash", "{\"shellId\":\"owned\"}")
+        assert f.call("read_bash", "{\"shellId\":\"owned\",\"delay\":0.0}").result_type == "failure"
+
+        f.fake.set_script(gh_copilot_codespace.remote.FakeScript { view: [.Err(fake_failed("disconnected"))] })
+        let failed = f.call("view", "{\"path\":\"README.md\"}")
+        assert failed.result_type == "failure" && failed.text_result_for_llm.contains("disconnected")
+        f.release()
+        secondary.release()
+    }
+}
+
+test "only the ordinary bash continuation hint is rewritten" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let stdout = "stdout mentions remote_read_bash and remote_write_bash unchanged"
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript { read_session: [read_reply(stdout)] }, "", [])?
+        std.test.assert_eq_str(
+            "ordinary continuation",
+            f.text("bash", "{\"command\":\"long-running-command\",\"shellId\":\"hint-proof\",\"initial_wait\":0.0}"),
+            "$stdout\n\n[shellId: hint-proof — use read_bash to check for more output]",
+        )
+        let secondary = gh_copilot_codespace.remote.Fake.new(gh_copilot_codespace.remote.FakeScript {})
+        register_fake(f.reg, test_info("secondary", "secondary-cs", "/workspaces/other"), secondary)
+        assert f.ok("read_bash", "{\"shellId\":\"hint-proof\",\"delay\":0.0}")
+        std.test.assert_eq_str(
+            "explicit continuation",
+            f.text("remote_bash", "{\"codespace\":\"primary\",\"command\":\"long-running-command\",\"shellId\":\"explicit-proof\",\"initial_wait\":0.0}"),
+            "$stdout\n\n[shellId: explicit-proof — use remote_read_bash to check for more output]",
+        )
+
+        // A completed command's output and a viewed source file are not metadata.
+        f.fake.set_script(gh_copilot_codespace.remote.FakeScript {
+            read_session: [read_reply("$stdout\n[session exited]")],
+            view: [.Ok(gh_copilot_codespace.remote.ViewResult { content: stdout.clone() })],
+        })
+        std.test.assert_eq_str("completed", f.text("bash", "{\"command\":\"completed-command\",\"shellId\":\"completed-proof\",\"initial_wait\":0.0}"), stdout)
+        std.test.assert_eq_str("viewed", f.text("view", "{\"path\":\"source.txt\"}"), stdout)
+
+        // Async mode has no handler-generated suffix; exact-looking output is command content.
+        let async_stdout = "\n\n[shellId: async-proof — use remote_read_bash to check for more output]"
+        f.fake.set_script(gh_copilot_codespace.remote.FakeScript { read_session: [read_reply(async_stdout)] })
+        std.test.assert_eq_str(
+            "async",
+            f.text("bash", "{\"command\":\"interactive-command\",\"shellId\":\"async-proof\",\"mode\":\"async\"}"),
+            "Started async session: async-proof\n\n$async_stdout",
+        )
+        f.release()
+        secondary.release()
+    }
+}
+
+test "ordinary bash metadata never directs to explicit remote tools" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Process.Test } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        let defs = workspace_definitions(f)
+        f.release()
+        for name in ["bash", "read_bash", "write_bash", "stop_bash", "list_bash"] {
+            let .Some(d) = defs.get_view_str(name) else { std.test.fail_msg("missing $name"); continue }
+            let data = definition_json(d)
+            for explicit in ["remote_bash", "remote_read_bash", "remote_write_bash", "remote_stop_bash", "remote_list_bash"] {
+                std.test.assert_msg(!data.contains(explicit), "ordinary $name mentions $explicit")
+            }
+        }
+        for name in ["remote_bash", "remote_read_bash", "remote_write_bash"] {
+            let .Some(d) = defs.get_view_str(name) else { std.test.fail_msg("missing $name"); continue }
+            let data = definition_json(d)
+            assert data.contains("remote_bash")
+            if name == "remote_bash" {
+                assert data.contains("remote_read_bash")
+            }
+        }
+    }
+}
+
+test "ordinary bash describes the pinned remote target and its authority" {
+    provide { std.sys.FsSys, std.os.Libc, std.sys.Process.Test } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        let defs = workspace_definitions(f)
+        let base = f.w.runtime.definitions()
+        f.release()
+        let .Some(bash) = defs.get_view_str("bash") else { std.test.fail_msg("missing bash"); return }
+        for clause in [
+            "Ordinary model-facing bash shell tool implemented by this extension",
+            "alias \"primary\", target \"primary-cs\"",
+            "not on the local host",
+            "Default cwd is /workspaces/project",
+            "an explicit cwd must remain within that remote workspace",
+            "no explicit remote-tool substitution is required",
+            "arbitrary shell commands",
+            "read, write, or delete remote files",
+            "run Git",
+            "access the network",
+            "remote process environment and credentials available on the target",
+            "Normal permission, trust, and sandbox controls remain unchanged",
+            "host filesystem sandbox restrictions do not automatically enforce remote shell restrictions",
+            "sync mode",
+            "non-PTY process",
+            "retains the same process under a shellId",
+            "initial_wait",
+            "mode 'async'",
+            "stdin, PTY",
+            "always returns a shellId",
+            "read_bash/write_bash",
+            "stop_bash",
+            "list_bash",
+        ] {
+            std.test.assert_msg(bash.description.contains(clause), "bash description missing: $clause")
+        }
+        for misleading in ["Replaces the local", "read-only", "safe"] {
+            std.test.assert_msg(!bash.description.contains(misleading), "bash description contains: $misleading")
+        }
+        assert bash.overrides_built_in_tool
+        assert schema_property(bash, "skipPermission").is_none() && schema_property(bash, "codespace").is_none()
+        let cwd = schema_property(bash, "cwd") ?? std.json.Value.Null
+        let cwd_description = cwd.get_view("description").and_then { move v => v.as_str() } ?? ""
+        for clause in ["within /workspaces/project", "alias \"primary\" (target \"primary-cs\")", "defaults to /workspaces/project", "never the local host cwd"] {
+            std.test.assert_msg(cwd_description.contains(clause), "cwd description missing: $clause")
+        }
+        let .Some(explicit) = defs.get_view_str("remote_bash") else { std.test.fail_msg("missing remote_bash"); return }
+        for d in base {
+            if d.name == "remote_bash" {
+                std.test.assert_eq_str("remote_bash", definition_json(explicit), definition_json(d))
+            }
+        }
+    }
+}
+
+test "ordinary bash routes its cwd to the pinned workdir in every mode" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let command = "printf 'remote cwd routing\\n'"
+        for (cwd, want) in [("", "/workspaces/project"), ("nested", "/workspaces/project/nested"), ("/workspaces/project/nested", "/workspaces/project/nested")] {
+            for mode in ["", "sync", "async"] {
+                let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript { read_session: [read_reply("remote output\n[session exited]")] }, "", [])?
+                set_cwd(f.reg, "primary", "/workspaces/other")
+                let pairs: Vec<(str, std.json.Value)> = [
+                    ("command", json_str(command)),
+                    ("shellId", json_str("routing-proof")),
+                    ("initial_wait", json_int(0)),
+                ]
+                if !cwd.is_empty() {
+                    pairs.push(("cwd", json_str(cwd)))
+                }
+                if !mode.is_empty() {
+                    pairs.push(("mode", json_str(mode)))
+                }
+                assert f.ok("bash", json_object(pairs).encode())
+                let starts = calls_of(f.fake, "start_session")
+                std.test.assert_msg(starts.len() == 1, "cwd '$cwd' mode '$mode': ${starts.len()} sessions")
+                if starts.len() == 1 {
+                    if starts[0].clone() is gh_copilot_codespace.remote.FakeCall.StartSession { session_id, command: got, cwd: got_cwd, .. } {
+                        std.test.assert_eq_str("command", got, command)
+                        std.test.assert_eq_str("cwd '$cwd' mode '$mode'", got_cwd, want)
+                        std.test.assert_eq_str("shellId", session_id, "routing-proof")
+                    }
+                }
+                f.release()
+            }
+        }
+    }
+}
+
+test "artifacts are confined to ArtifactDir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside_dir)
+        let root = dir.path()
+        let outside = outside_dir.path()
+        let script = gh_copilot_codespace.remote.FakeScript {
+            read_file_rooted: [.Ok(std.bytes.of_str("remote artifact"))],
+            run_bash: [bash_out("", 1)],
+        }
+        let f = WorkspaceFixture.new(script, root, [])?
+        assert f.ok("artifact_write", "{\"path\":\"result.txt\",\"content\":\"first\"}")
+        std.test.assert_eq_str("artifact", f.text("artifact_view", "{\"path\":\"result.txt\"}"), "first")
+        assert f.call("artifact_write", "{\"path\":\"result.txt\",\"content\":\"second\"}").result_type == "failure"
+        assert f.ok("artifact_write", "{\"path\":\"result.txt\",\"content\":\"second\",\"overwrite\":true}")
+        assert write_text("$outside/secret", "secret", 0o600u32)
+        assert make_symlink(outside, "$root/link")
+        for path in ["../secret", "$outside/secret", "link/secret"] {
+            let p = json_str(path)
+            assert f.call("artifact_view", json_object([("path", p.clone())]).encode()).result_type == "failure"
+            assert f.call("artifact_write", json_object([("path", p.clone()), ("content", json_str("bad")), ("overwrite", std.json.Value.Bool { value: true })]).encode()).result_type == "failure"
+            assert f.call("remote_copy", json_object([("source", p.clone()), ("destination", json_str("cs://primary/file"))]).encode()).result_type == "failure"
+        }
+        std.test.assert_eq_str("secret untouched", read_file_text("$outside/secret"), "secret")
+
+        assert f.ok("artifact_import", "{\"remote_path\":\"build/out.txt\",\"path\":\"download.txt\"}")
+        let reads = rooted_reads(f.fake.calls())
+        assert reads.len() == 1 && reads[0].root == "/workspaces/project" && reads[0].path == "/workspaces/project/build/out.txt"
+        std.test.assert_eq_str("imported", read_file_text("$root/download.txt"), "remote artifact")
+        assert f.ok("artifact_export", "{\"path\":\"download.txt\",\"remote_path\":\"upload.txt\"}")
+        let writes = rooted_writes(f.fake.calls())
+        assert writes.len() == 1 && writes[0].root == "/workspaces/project" && writes[0].data == b64(std.bytes.of_str("remote artifact"))
+        assert f.call("artifact_write", "{\"path\":\"bad\",\"content\":\"x\",\"overwrite\":\"yes\"}").result_type == "failure"
+        f.release()
+    }
+}
+
+test "workspace skills come only from explicit remote roots" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Random.Live, std.sys.Process.Test, std.sys.Clock.Test, std.Log.Null } {
+        let f = WorkspaceFixture.new(gh_copilot_codespace.remote.FakeScript {}, "", [])?
+        assert f.ok("workspace_skill", "{}")
+        assert f.call("workspace_skill", "{\"name\":\"../ambient\"}").result_type == "failure"
+        assert f.call("workspace_skill", "{\"path\":\"/ambient/SKILL.md\"}").result_type == "failure"
+        assert f.fake.calls().is_empty()
+        f.release()
+
+        // Two collection entries in /skills, then a single-skill root, all named "example".
+        let listing: Vec<Result<gh_copilot_codespace.remote.GlobResult, gh_copilot_codespace.remote.RemoteError>> = []
+        for _ in 0..2 {
+            listing.push(.Ok(gh_copilot_codespace.remote.GlobResult { output: "alpha/SKILL.md\nbeta/SKILL.md\n" }))
+            listing.push(.Ok(gh_copilot_codespace.remote.GlobResult { output: "SKILL.md\n" }))
+        }
+        let skill = "---\nname: example\ndescription: Explicit remote instructions\n---\nUse companion.txt beside this skill.\n"
+        let script = gh_copilot_codespace.remote.FakeScript { glob: listing, read_file_rooted: [.Ok(std.bytes.of_str(skill))] }
+        let s = WorkspaceFixture.new(script, "", ["/skills", "/single"])?
+        let list = s.call("workspace_skill", "{}")
+        assert list.result_type == "success"
+        assert list.text_result_for_llm.contains("example") && list.text_result_for_llm.contains("Explicit remote instructions")
+        assert list.text_result_for_llm.contains("Ignored duplicate (first configured root / lexical path wins): example at /skills/beta/SKILL.md")
+        let loaded = s.call("workspace_skill", "{\"name\":\"example\"}")
+        assert loaded.result_type == "success"
+        assert loaded.text_result_for_llm.contains("/skills/alpha") && !loaded.text_result_for_llm.contains("/single")
+        assert loaded.text_result_for_llm.contains("Use companion.txt beside this skill.")
+        for c in calls_of(s.fake, "glob") {
+            if c is gh_copilot_codespace.remote.FakeCall.Glob { req } {
+                assert req.pattern == "SKILL.md" && (req.cwd == "/skills" || req.cwd == "/single")
+            }
+        }
+        let reads = rooted_reads(s.fake.calls())
+        assert reads.len() == 6
+        for req in reads {
+            assert req.root == "/skills" || req.root == "/single"
+        }
+        assert s.call("workspace_skill", "{\"name\":\"../example\"}").result_type == "failure"
+        s.release()
+    }
+}
+
+test "a skill without safe frontmatter is rejected" {
+    for (text, want) in [
+        ("name: example\n", "requires YAML frontmatter"),
+        ("---\nname: example\ndescription: x\n", "unterminated YAML frontmatter"),
+        ("---\nname: ../escape\ndescription: x\n---\n", "requires a safe name"),
+        ("---\nname: example\ndescription: \"  \"\n---\n", "requires a safe name"),
+    ] {
+        let message = try {
+            let _ = parse_workspace_skill(std.bytes.of_str(text), "/skills/SKILL.md")?
+            ""
+        } catch {
+            e => e.message,
+        }
+        std.test.assert_msg(message.contains(want), "$text: $message")
+    }
+    let parsed = try { parse_workspace_skill(std.bytes.of_str("---\r\nname: ok\r\ndescription: d\r\n---\r\nbody\r\n"), "/skills/a/SKILL.md")? } catch { e => {
+        std.test.fail_msg(e.message)
+        return
+    } }
+    assert parsed.name == "ok" && parsed.description == "d" && parsed.base == "/skills/a" && parsed.content == "---\nname: ok\ndescription: d\n---\nbody\n"
+}

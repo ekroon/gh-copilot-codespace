@@ -1,0 +1,305 @@
+namespace gh_copilot_codespace.daemon
+
+// Shared daemon state. Go keeps it in package globals (`daemonSessions`, `daemonSessionIDs`,
+// `daemonProcessSessions`, the in-flight map of `runDaemonIO`); here one `DaemonState` per
+// served stream lives behind a `Shared<Mutex<..>>`. Go's `context.Context` cancellation becomes
+// a `Ctx` that names a cancellation flag in that state, polled by the blocking operations.
+
+/// Poll interval for cancellation, completion and deadline checks.
+pub const poll_ns: u64 = 20_000_000
+pub const ms_ns: u64 = 1_000_000
+pub const second_ns: u64 = 1_000_000_000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CancelRef {
+    /// `context.Background()`.
+    Never,
+    /// A client request; cancelled by a cancel frame or shutdown.
+    Request { id: u64 },
+    /// A daemon-internal operation (a tmux completion waiter); cancelled when its session state
+    /// is removed.
+    Internal { key: u64 },
+}
+
+/// Go's `context.Context`: a cancellation source plus an optional monotonic deadline.
+@derive(Copy, std.Eq, std.Show)
+pub struct Ctx {
+    pub cancel: CancelRef
+    pub deadline_ns: Option<u64>
+}
+
+pub fn Ctx.background() -> Ctx {
+    Ctx { cancel: CancelRef.Never, deadline_ns: .None }
+}
+
+pub fn Ctx.request(id: u64) -> Ctx {
+    Ctx { cancel: CancelRef.Request { id }, deadline_ns: .None }
+}
+
+pub fn Ctx.internal(key: u64) -> Ctx {
+    Ctx { cancel: CancelRef.Internal { key }, deadline_ns: .None }
+}
+
+/// `context.WithTimeout(ctx, timeout)`.
+pub fn Ctx.with_timeout(ctx: Ctx, timeout_ns: u64) -> Ctx needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let effective = match ctx.deadline_ns {
+        .Some(existing) => if existing < deadline { existing } else { deadline },
+        .None => deadline,
+    }
+    Ctx { cancel: ctx.cancel, deadline_ns: .Some(effective) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CtxStatus {
+    Active,
+    Canceled,
+    DeadlineExceeded,
+}
+
+pub struct DaemonConfig {
+    /// Codespaces secrets file re-read before every request.
+    pub secrets_path: str
+    /// Delegated cgroup v2 root for process sessions; empty disables cgroup isolation.
+    pub cgroup_root: str
+    /// Reported by `ping` and used in cgroup names.
+    pub pid: u32
+    /// RFC 3339 UTC start time reported by `ping`.
+    pub started_at: str
+    /// The daemon's own environment, inherited by every child it spawns.
+    pub env: ProcessEnv
+}
+
+/// The production configuration: real secrets path and cgroup root, this process's pid,
+/// environment and start time.
+pub fn DaemonConfig.live() -> DaemonConfig needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    DaemonConfig {
+        secrets_path: gh_copilot_codespace.codespaceenv.secrets_path,
+        cgroup_root: process_cgroup_root,
+        pid: std.sys.Process.pid(),
+        started_at: rfc3339_now(),
+        env: ProcessEnv.current(),
+    }
+}
+
+/// `time.Now().UTC().Format(time.RFC3339)`.
+pub fn rfc3339_now() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    std.time.format_rfc3339(std.time.Timestamp { ns: (wall.ns / 1_000_000_000) * 1_000_000_000 })
+}
+
+/// `daemonSessionState`: the tmux completion state of one tracked session.
+@derive(Copy)
+pub struct TmuxSession {
+    pub done: bool
+    /// Internal cancellation key of the running `tmux wait-for` completion waiter.
+    pub waiter: Option<u64>
+}
+
+/// `daemonProcessSession` (without the child handle, which its monitor task owns).
+pub struct ProcessSession {
+    /// Identifies this incarnation of the session id; the monitor and stopper match on it.
+    pub serial: u64
+    pub pid: u32
+    pub cgroup: Option<str>
+    pub output: Vec<u8>
+    pub completed: bool
+    pub exit_code: i64
+    pub wait_err: Option<str>
+    pub stop_err: Option<str>
+    pub stop_begun: bool
+    pub force_stop: bool
+}
+
+/// Outcome of a process session start reported by its monitor task.
+pub enum StartState {
+    Pending,
+    Started,
+    Failed { error: DaemonError },
+    /// Started, but releasing the start gate failed: the requester stops the session.
+    GateFailed { message: str },
+}
+
+pub struct DaemonState {
+    pub config: DaemonConfig
+    /// Whether delegated cgroup v2 process isolation is available (`daemonProcessSessionsSupported`).
+    pub cgroups: bool
+    /// The environment after the most recent Codespaces bootstrap.
+    pub env: ProcessEnv
+    /// In-flight requests; `true` once cancelled.
+    pub inflight: Map<u64, bool>
+    /// Internal cancellation flags; `true` once cancelled.
+    pub internal: Map<u64, bool>
+    pub next_key: u64
+    /// `daemonSessionIDs`: session id → backend.
+    pub session_ids: Map<str, str>
+    pub tmux: Map<str, TmuxSession>
+    pub processes: Map<str, ProcessSession>
+    pub starts: Map<u64, StartState>
+    /// Stop results by session serial: `""` when the stop succeeded.
+    pub stop_results: Map<u64, str>
+    /// `daemonTmuxStartMu`.
+    pub tmux_start_busy: bool
+    pub idle_workers: u64
+}
+
+pub fn DaemonState.new(move config: DaemonConfig, cgroups: bool) -> DaemonState {
+    DaemonState {
+        env: config.env.clone(),
+        config,
+        cgroups,
+        inflight: Map.new<u64, bool>(),
+        internal: Map.new<u64, bool>(),
+        next_key: 1,
+        session_ids: Map.new<str, str>(),
+        tmux: Map.new<str, TmuxSession>(),
+        processes: Map.new<str, ProcessSession>(),
+        starts: Map.new<u64, StartState>(),
+        stop_results: Map.new<u64, str>(),
+        tmux_start_busy: false,
+        idle_workers: 0,
+    }
+}
+
+pub fn DaemonState.new_key(mut st: DaemonState) -> u64 {
+    let key = st.next_key
+    st.next_key += 1
+    key
+}
+
+/// Registers a new internal cancellation flag.
+pub fn DaemonState.new_internal(mut st: DaemonState) -> u64 {
+    let key = st.new_key()
+    st.internal.insert(key, false)
+    key
+}
+
+pub fn DaemonState.cancel_internal(mut st: DaemonState, key: u64) {
+    let _ = st.internal.replace(key, true)
+}
+
+pub fn DaemonState.status(st: DaemonState, ctx: Ctx, now: u64) -> CtxStatus {
+    let cancelled = match ctx.cancel {
+        .Never => false,
+        .Request { id } => st.inflight.get_cloned(id) ?? true,
+        .Internal { key } => st.internal.get_cloned(key) ?? true,
+    }
+    if cancelled {
+        return .Canceled
+    }
+    if ctx.deadline_ns is .Some(deadline) {
+        if now >= deadline {
+            return .DeadlineExceeded
+        }
+    }
+    .Active
+}
+
+pub fn ctx_status(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx) -> CtxStatus needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    state.with_mutex { st => st.status(ctx, now) }
+}
+
+pub fn ctx_active(state: std.sync.Shared<std.sync.Mutex<DaemonState>>, ctx: Ctx) -> bool needs { std.sys.Clock } {
+    ctx_status(state, ctx) == .Active
+}
+
+/// `daemonReserveSessionID`.
+pub fn DaemonState.reserve_session_id(mut st: DaemonState, session_id: str, backend: str) fails { DaemonError } {
+    if session_id.is_empty() {
+        fail failed("session id is required")
+    }
+    if st.session_ids.get_view(session_id) is .Some(existing) {
+        fail failed("session ${gh_copilot_codespace.gotext.quote(session_id)} already exists with backend $existing")
+    }
+    st.session_ids.insert(session_id.clone(), backend.clone())
+}
+
+pub fn DaemonState.release_session_id(mut st: DaemonState, session_id: str) {
+    let _ = st.session_ids.remove(session_id)
+}
+
+/// `daemonRemoveSessionState`: cancels the completion waiter, marks the session complete for
+/// current waiters and releases the id.
+pub fn DaemonState.remove_tmux_session(mut st: DaemonState, session_id: str) {
+    if st.tmux.remove(session_id) is .Some(session) {
+        if session.waiter is .Some(key) {
+            st.cancel_internal(key)
+        }
+    }
+    st.release_session_id(session_id)
+}
+
+/// `daemonCancelAllSessionWaiters`.
+pub fn DaemonState.remove_all_tmux_sessions(mut st: DaemonState) {
+    for session_id in st.tmux.keys() {
+        st.remove_tmux_session(session_id)
+    }
+}
+
+/// Re-applies the Codespaces bootstrap (`codespaceenv.ApplyProcessBootstrap`) before a request.
+/// The secrets file is read outside the lock.
+pub fn refresh_env(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs { std.sys.Fs } {
+    let path = state.with_mutex { st => st.config.secrets_path.clone() }
+    let secrets = gh_copilot_codespace.codespaceenv.load_secrets(path)
+    state.with_mutex { st => st.env.apply_bootstrap(secrets) }
+}
+
+pub fn env_entries(state: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> Vec<str> {
+    state.with_mutex { st => st.env.entries() }
+}
+
+/// Sleeps one poll interval; scope cancellation just ends the nap early.
+pub fn nap(ns: u64) needs { std.tasks.Tasks } {
+    // A cancelled sleep just ends early; callers re-check their context.
+    let _ = (try std.tasks.sleep(std.time.Duration { ns: ns.to_i64() })).is_ok()
+}
+
+/// Messages to the dispatcher: decoded frames from the reader, end of input, and background
+/// jobs started by handlers.
+pub enum Ctl {
+    Frame { frame: gh_copilot_codespace.daemonproto.Frame },
+    Eof,
+    DecodeError { message: str },
+    Spawn { job: Job },
+    /// A request job finished and left the in-flight set.
+    RequestDone,
+    /// The shutdown job stopped every session.
+    ShutdownDone,
+}
+
+/// Work run on a worker task.
+pub enum Job {
+    Request { frame: gh_copilot_codespace.daemonproto.Frame },
+    /// `daemonStartSessionCompletionWaiter`.
+    TmuxWaiter { session_id: str, channel: str, key: u64 },
+    /// The process session monitor (`cmd.Start` + the `cmd.Wait` goroutine).
+    ProcessMonitor { start: ProcessStart },
+    /// `beginStop`.
+    ProcessStop { session_id: str, serial: u64 },
+    /// The deferred cleanup of `runDaemonIO`: stop process sessions, then cancel tmux waiters.
+    Shutdown,
+}
+
+pub struct ProcessStart {
+    pub key: u64
+    pub serial: u64
+    pub session_id: str
+    pub command: str
+    pub cwd: str
+    pub cgroup: Option<str>
+}
+
+/// Output lines for the single writer task.
+pub enum OutLine {
+    Response { id: u64, line: str },
+    DuplicateId { line: str },
+}
+
+/// Submits a background job to the dispatcher. Fails when the dispatcher is gone.
+pub fn spawn_job(ctl: std.sync.Channel<Ctl>, move job: Job) fails { DaemonError } {
+    match ctl.send(Ctl.Spawn { job }) {
+        .Ok { .. } => {},
+        .Err { .. } => fail failed("daemon is shutting down"),
+    }
+}

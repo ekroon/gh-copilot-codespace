@@ -1,0 +1,306 @@
+namespace gh_copilot_codespace.daemonclient
+
+// Caller-driven stream pumping. Go: connection.go readLoop and writeFrame.
+
+/// Takes the generation's stream if it is alive and nobody else is pumping it.
+priv fn take_stream(mut s: ClientState, gen: u64) -> Option<gh_copilot_codespace.daemontransport.Stream> {
+    let .Some(i) = gen_index(s, gen) else { return .None }
+    if s.gens[i].dead || s.gens[i].pumping || s.gens[i].stream.is_none() {
+        return .None
+    }
+    s.gens[i].pumping = true
+    std.mem.replace(mut s.gens[i].stream, .None)
+}
+
+/// Takes the generation's stream for finalization if it died and nobody is pumping it.
+priv fn take_dead_stream(mut s: ClientState, gen: u64) -> Option<gh_copilot_codespace.daemontransport.Stream> {
+    let .Some(i) = gen_index(s, gen) else { return .None }
+    if !s.gens[i].dead || s.gens[i].pumping || s.gens[i].finalized {
+        return .None
+    }
+    if s.gens[i].stream.is_none() {
+        s.gens[i].finalized = true
+        return .None
+    }
+    s.gens[i].pumping = true
+    std.mem.replace(mut s.gens[i].stream, .None)
+}
+
+/// Pumps generation `gen` once: writes queued frames, reads for up to `wait_ns`, and routes what
+/// arrived. Returns false without waiting when the generation is dead or another caller is
+/// pumping it.
+priv fn pump_step(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, wait_ns: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let taken = h.with_mutex { mut s => take_stream(mut s, gen) }
+    match move taken {
+        .None => false,
+        .Some(st) => {
+            pump_with(h, gen, mut st, wait_ns)
+            settle_stream(h, gen, move st)
+            true
+        },
+    }
+}
+
+priv fn pump_with(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, mut st: gh_copilot_codespace.daemontransport.Stream, wait_ns: u64) needs { std.Log, std.sys.Clock } {
+    loop {
+        let head = h.with_mutex { mut s => pop_outbound(mut s, gen) }
+        let .Some(frame) = head else { break }
+        let outcome = st.write_some(frame.data.view_range(frame.written, frame.data.len()))
+        match outcome {
+            gh_copilot_codespace.daemontransport.WriteOutcome.Wrote { n } => {
+                let more = h.with_mutex { mut s => note_written(mut s, gen, frame, n) }
+                if !more {
+                    break
+                }
+            },
+            gh_copilot_codespace.daemontransport.WriteOutcome.Failed { message } => {
+                // A daemon that exited breaks the pipe; let the read side record the EOF first so the
+                // cause names the exit (Go's reader usually wins this race).
+                absorb(h, gen, st.read_within(0u64))
+                let text = if frame.is_cancel {
+                    "daemonclient: deliver cancel for request ${frame.id}: $message"
+                } else if frame.written > 0u64 {
+                    message.clone()
+                } else {
+                    "daemonclient: write ${frame.verb} request: $message"
+                }
+                h.with_mutex { mut s => write_failed(mut s, gen, text) }
+                return
+            },
+        }
+    }
+    absorb(h, gen, st.read_within(wait_ns))
+}
+
+priv fn pop_outbound(mut s: ClientState, gen: u64) -> Option<OutFrame> {
+    let .Some(i) = gen_index(s, gen) else { return .None }
+    s.gens[i].outbound.try_remove(0u64)
+}
+
+/// Accounts `n` freshly written bytes of `frame`; returns whether to keep writing.
+priv fn note_written(mut s: ClientState, gen: u64, frame: OutFrame, n: u64) -> bool {
+    let .Some(i) = gen_index(s, gen) else { return false }
+    let f = frame.clone()
+    f.written = f.written + n
+    let done = f.written >= f.data.len()
+    let id = f.id
+    let is_cancel = f.is_cancel
+    let written = f.written
+    let _ = s.pending.modify(id, { slot =>
+        if is_cancel {
+            slot.cancel_complete = done
+        } else {
+            slot.sent = written
+            slot.complete = done
+        }
+    })
+    if !done {
+        // Index 0 always exists for insert, so this cannot fail.
+        s.gens[i].outbound.insert(0u64, f) ?? {}
+        return false
+    }
+    true
+}
+
+priv fn write_failed(mut s: ClientState, gen: u64, text: str) {
+    let .Some(i) = gen_index(s, gen) else { return }
+    kill_at(mut s, i, text, is_closed_stream_symptom(text))
+}
+
+/// Records one read outcome on the generation and logs what the routing ignored.
+priv fn absorb(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, outcome: gh_copilot_codespace.daemontransport.ReadOutcome) needs { std.Log, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let logs = h.with_mutex { mut s => absorb_outcome(mut s, gen, outcome, now) }
+    for line in logs {
+        std.Log.warn(line)
+    }
+}
+
+priv fn absorb_outcome(mut s: ClientState, gen: u64, outcome: gh_copilot_codespace.daemontransport.ReadOutcome, now: u64) -> Vec<str> {
+    let logs = Vec.new<str>()
+    let .Some(i) = gen_index(s, gen) else { return logs }
+    match outcome {
+        gh_copilot_codespace.daemontransport.ReadOutcome.Data { bytes } => {
+            if bytes.len() > 0u64 {
+                s.gens[i].read_bytes = s.gens[i].read_bytes + bytes.len()
+                s.gens[i].activity_ns = now
+                s.gens[i].buffer.push_bytes(bytes.view_of())
+                route_buffer(mut s, i, mut logs)
+            }
+        },
+        gh_copilot_codespace.daemontransport.ReadOutcome.Timeout => {},
+        gh_copilot_codespace.daemontransport.ReadOutcome.Interrupted => {},
+        gh_copilot_codespace.daemontransport.ReadOutcome.Eof => {
+            let text = if has_partial_frame(s.gens[i].buffer) { "daemonproto: decode frame: unexpected EOF" } else { "EOF" }
+            record_error(mut s, i, text, true)
+            s.gens[i].dead = true
+        },
+        gh_copilot_codespace.daemontransport.ReadOutcome.Failed { message } => {
+            let text = "daemonproto: decode frame: $message"
+            record_error(mut s, i, text, is_closed_stream_symptom(text))
+            s.gens[i].dead = true
+        },
+    }
+    logs
+}
+
+priv fn has_partial_frame(buffer: std.bytes.Bytes) -> bool {
+    let i = 0u64
+    while i < buffer.len() {
+        let b = buffer.byte(i)
+        if b != 32u8 && b != 10u8 && b != 13u8 && b != 9u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Decodes every complete line in the generation's buffer and routes it. Go: readLoop.
+priv fn route_buffer(mut s: ClientState, i: u64, mut logs: Vec<str>) {
+    loop {
+        if s.gens[i].dead {
+            return
+        }
+        let .Some(nl) = std.bytes.find_byte_opt(s.gens[i].buffer.view_of(), 10u8) else { return }
+        let decoded: Option<gh_copilot_codespace.daemonproto.Frame> = try {
+            let line = s.gens[i].buffer.to_str_range(0u64, nl)?
+            if line.trim().is_empty() {
+                .None
+            } else {
+                .Some(std.json.decode<gh_copilot_codespace.daemonproto.Frame>(line)?)
+            }
+        } catch {
+            std.Malformed => {
+                kill_decode(mut s, i, "invalid UTF-8 in frame")
+                return
+            },
+            bad => {
+                kill_decode(mut s, i, bad.format())
+                return
+            },
+        }
+        s.gens[i].buffer.consume(nl + 1u64)
+        match move decoded {
+            .Some(frame) => route_frame(mut s, i, move frame, mut logs),
+            .None => {},
+        }
+    }
+}
+
+priv fn kill_decode(mut s: ClientState, i: u64, detail: str) {
+    record_error(mut s, i, "daemonproto: decode frame: $detail", false)
+    s.gens[i].dead = true
+}
+
+priv fn route_frame(mut s: ClientState, i: u64, move frame: gh_copilot_codespace.daemonproto.Frame, mut logs: Vec<str>) {
+    let kind = frame.frame_type.clone()
+    if kind == gh_copilot_codespace.daemonproto.type_response {
+        let .Some(id) = frame.id else { return }
+        let gen = s.gens[i].id
+        let deliver = match s.pending.get_view(id) {
+            .Some(slot) => slot.gen == gen && slot.reply.is_none(),
+            .None => false,
+        }
+        if deliver {
+            let .Some(slot) = s.pending.remove(id) else { return }
+            slot.reply = .Some(move frame)
+            s.pending.insert(id, move slot)
+        }
+    } else if kind == gh_copilot_codespace.daemonproto.type_hello {
+        logs.push("daemonclient: ignoring late hello frame")
+    } else if kind == gh_copilot_codespace.daemonproto.type_request || kind == gh_copilot_codespace.daemonproto.type_cancel {
+        logs.push("daemonclient: ignoring unexpected $kind frame for id ${frame.id ?? 0u64}")
+    } else {
+        logs.push("daemonclient: ignoring unknown frame type ${std.json.encode(kind)}")
+    }
+}
+
+/// Puts a pumped stream back, or closes it and records the transport's explanation when the
+/// generation died meanwhile.
+priv fn settle_stream(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, move st: gh_copilot_codespace.daemontransport.Stream) needs { std.sys.Process, std.Log } {
+    let dead = h.with_mutex { s => gen_dead(s, gen) }
+    if dead {
+        finalize_stream(h, gen, move st)
+        return
+    }
+    let old = h.with_mutex { mut s => put_back(mut s, gen, move st) }
+    match move old {
+        .Some(x) => x.close(),
+        .None => {},
+    }
+}
+
+priv fn put_back(mut s: ClientState, gen: u64, move st: gh_copilot_codespace.daemontransport.Stream) -> Option<gh_copilot_codespace.daemontransport.Stream> {
+    let .Some(i) = gen_index(s, gen) else { return .Some(move st) }
+    s.gens[i].pumping = false
+    std.mem.replace(mut s.gens[i].stream, .Some(move st))
+}
+
+priv fn finalize_stream(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, move st: gh_copilot_codespace.daemontransport.Stream) needs { std.sys.Process, std.Log } {
+    let intentional = h.with_mutex { s => match gen_index(s, gen) { .Some(i) => s.gens[i].intentional, .None => true } }
+    let terminal = st.close_with_cause(intentional, terminal_cause_grace_ns)
+    h.with_mutex { mut s => mark_finalized(mut s, gen, terminal) }
+}
+
+priv fn mark_finalized(mut s: ClientState, gen: u64, terminal: Option<gh_copilot_codespace.daemontransport.TerminalProcessError>) {
+    let .Some(i) = gen_index(s, gen) else { return }
+    s.gens[i].terminal = terminal.clone()
+    s.gens[i].finalized = true
+    s.gens[i].pumping = false
+    s.gens[i].buffer.clear()
+    s.gens[i].outbound.clear()
+}
+
+/// Finalizes a dead generation unless someone else holds its stream. Returns whether the
+/// generation is finalized now.
+priv fn finalize_if_possible(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64) -> bool needs { std.sys.Process, std.Log } {
+    let taken = h.with_mutex { mut s => take_dead_stream(mut s, gen) }
+    match move taken {
+        .Some(st) => finalize_stream(h, gen, move st),
+        .None => {},
+    }
+    h.with_mutex { s => match gen_index(s, gen) { .Some(i) => s.gens[i].finalized, .None => true } }
+}
+
+/// Waits until a dead generation's stream is closed and its cause known.
+priv fn wait_finalized(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    while !finalize_if_possible(h, gen) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+    }
+}
+
+/// Go: connection.fail. Records `message`, kills the generation and closes its stream.
+priv fn fail_generation(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64, message: str) needs { std.sys.Process, std.Log } {
+    h.with_mutex { mut s => kill_gen(mut s, gen, message, is_closed_stream_symptom(message)) }
+    let _ = finalize_if_possible(h, gen)
+}
+
+priv fn kill_gen(mut s: ClientState, gen: u64, message: str, symptom: bool) {
+    let .Some(i) = gen_index(s, gen) else { return }
+    kill_at(mut s, i, message, symptom)
+}
+
+/// Go: connection.dispose. Closes the stream and waits until its death is settled; a generation
+/// that was still alive records the closed-read error its reader would have seen.
+priv fn dispose_generation(h: view std.sync.Shared<std.sync.Mutex<ClientState>>, gen: u64) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    h.with_mutex { mut s => dispose_mark(mut s, gen) }
+    wait_finalized(h, gen)
+}
+
+priv fn dispose_mark(mut s: ClientState, gen: u64) {
+    let .Some(i) = gen_index(s, gen) else { return }
+    if !s.gens[i].dead {
+        let text = "daemonproto: decode frame: ${s.gens[i].closed_read_text}"
+        kill_at(mut s, i, text, true)
+    }
+}
+
+/// Lets the current generation notice a death that happened between calls (Go's background
+/// reader would already have seen it).
+priv fn poll_current(h: view std.sync.Shared<std.sync.Mutex<ClientState>>) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let gen = h.with_mutex { s => s.current }
+    if gen != 0u64 {
+        let _ = pump_step(h, gen, 0u64)
+    }
+}

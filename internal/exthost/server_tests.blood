@@ -1,0 +1,365 @@
+namespace gh_copilot_codespace.exthost
+
+// In-process server tests (`extension_host_test.go`): the host serves `HostIo.Channels`, so a
+// test writes raw request bytes and reads response lines (capacity 0 is unbounded). Go's
+// failing writer becomes an `output` the test closes; its blocking writer a full one-slot one.
+
+priv const test_wait_ns: u64 = 10000000000
+
+/// Go `selectiveBlockRuntime`: tools named `slow*` or `blocked` wait for `gate` to close (or
+/// for cancellation); every call reports its name on `started` first.
+priv layer HostRuntime.Gated(gate: std.sync.Channel<u8>, started: std.sync.Channel<str>): HostRuntime {
+    fn definitions() -> Vec<gh_copilot_codespace.mcp.ToolDefinition> {
+        [gh_copilot_codespace.mcp.ToolDefinition { name: "list_codespaces", description: "list", parameters: std.json.Value.Null }]
+    }
+    fn call(name: str, args: std.json.Value) -> gh_copilot_codespace.mcp.RuntimeCallResult fails { HostCallError } {
+        let _ = started.try_send(name.clone())
+        if name.starts_with("slow") || name == "blocked" {
+            let _ = try {
+                gate.recv()?
+            } catch {
+                std.sync.ChannelClosed {} => 0,
+            }
+        }
+        if name == "broken" {
+            fail HostCallError { message: "tool broke" }
+        }
+        gh_copilot_codespace.mcp.RuntimeCallResult { text_result_for_llm: "ok:$name", result_type: "success" }
+    }
+}
+
+priv fn serve_outcome(bootstrap: Option<Bootstrap>, parent: view std.sync.WaitFlag) -> str needs { std.tasks.Tasks, HostIo, HostRuntime } {
+    try {
+        serve(bootstrap, parent)?
+        ""
+    } catch {
+        ServeError { message } => message,
+    }
+}
+
+priv fn call_request(id: u64, tool: str) -> str {
+    "{\"id\":$id,\"method\":\"call_tool\",\"tool\":\"$tool\",\"args\":{}}\n"
+}
+
+priv fn ok_line(id: u64, tool: str) -> str {
+    "{\"id\":$id,\"result\":{\"textResultForLlm\":\"ok:$tool\",\"resultType\":\"success\"}}\n"
+}
+
+priv fn send_text(input: std.sync.Channel<Vec<u8>>, text: str) {
+    let _ = input.send(std.bytes.of_str(text))
+}
+
+priv fn next_line(output: std.sync.Channel<str>) -> str {
+    output.recv_timeout(test_wait_ns).unwrap_or("<timeout>")
+}
+
+/// Reads response lines until the output channel is closed by the server's shutdown.
+priv fn drain_lines(output: std.sync.Channel<str>) -> Vec<str> {
+    let lines = Vec.new<str>()
+    loop {
+        let next = try {
+            Option.Some(output.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None<str>,
+        }
+        let .Some(line) = next else { break }
+        lines.push(line)
+    }
+    lines
+}
+
+test "fast response arrives before a slow one" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, call_request(1, "slow_tool"))
+            send_text(input, call_request(2, "fast"))
+            assert next_line(output) == ok_line(2, "fast")
+            gate.close()
+            assert next_line(output) == ok_line(1, "slow_tool")
+            input.close()
+            assert server.join_ok() == ""
+        }
+    }
+}
+
+test "every call answers with its own id, even split across chunks" {
+    let input = std.sync.Channel.new<Vec<u8>>(64)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(64)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(64)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            let stream = ""
+            for i in 0..20u64 {
+                stream.push(call_request(i, "fast"))
+            }
+            // Requests straddle chunk boundaries like a pipe read.
+            let bytes = std.bytes.of_str(stream)
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = if at + 37 < bytes.len() { at + 37 } else { bytes.len() }
+                let _ = input.send(bytes.slice(at, end))
+                at = end
+            }
+            input.close()
+            let lines = drain_lines(output)
+            assert server.join_ok() == ""
+            // End of input cancels calls still in flight (Go asserts only one response per id).
+            assert lines.len() == 20
+            for i in 0..20u64 {
+                assert lines.contains(ok_line(i, "fast")) || lines.contains("{\"id\":$i,\"error\":\"context canceled\"}\n")
+            }
+        }
+    }
+}
+
+test "list_tools answers inline with the bootstrap payload" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(16)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let bootstrap = Bootstrap {
+                system_message: .Some(gh_copilot_codespace.extension.SystemMessageWire { mode: "append", content: "PREAMBLE" }),
+                custom_agents: [],
+                workspace: .None,
+            }
+            let server = fork { serve_outcome(.Some(bootstrap.clone()), parent) }
+            send_text(input, "{\"id\":\"a\",\"method\":\"list_tools\"}")
+            input.close()
+            assert next_line(output) == "{\"id\":\"a\",\"result\":{\"tools\":[{\"name\":\"list_codespaces\",\"description\":\"list\",\"parameters\":null}],\"systemMessage\":{\"mode\":\"append\",\"content\":\"PREAMBLE\"}}}\n"
+            assert server.join_ok() == ""
+        }
+    }
+}
+
+test "protocol errors answer with Go's messages" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(16)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, "{\"id\":1,\"method\":\"call_tool\"}\n")
+            assert next_line(output) == "{\"id\":1,\"error\":\"missing tool\"}\n"
+            send_text(input, "{\"id\":2,\"method\":\"bogus\\n\"}\n")
+            assert next_line(output) == "{\"id\":2,\"error\":\"unknown method \\\"bogus\\\\n\\\"\"}\n"
+            send_text(input, "{\"id\":3,\"method\":\"call_tool\",\"tool\":\"broken\"}\n")
+            assert next_line(output) == "{\"id\":3,\"error\":\"tool broke\"}\n"
+            send_text(input, "{\"method\":\"call_tool\",\"tool\":\"fast\"}\n")
+            assert next_line(output) == "{\"result\":{\"textResultForLlm\":\"ok:fast\",\"resultType\":\"success\"}}\n"
+            input.close()
+            assert server.join_ok() == ""
+        }
+    }
+}
+
+test "malformed input ends the server with a decode error" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(16)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, "{\"id\":1,\"method\":\"call_tool\",\"tool\":\"fast\"}\n")
+            assert next_line(output) == ok_line(1, "fast")
+            send_text(input, "[1]\n")
+            assert server.join_ok() == "decode request: json: cannot unmarshal array into Go value of type main.extensionHostRequest"
+        }
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, "{\"id\":1,")
+            input.close()
+            assert server.join_ok() == "decode request: unexpected EOF"
+        }
+    }
+}
+
+test "end of input cancels in-flight calls and waits for them" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(16)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, call_request(1, "slow"))
+            assert started.recv_timeout(test_wait_ns).unwrap_or("") == "slow"
+            input.close()
+            assert server.join_ok() == ""
+            assert next_line(output) == "{\"id\":1,\"error\":\"context canceled\"}\n"
+        }
+    }
+}
+
+test "parent cancellation stops the server cleanly with input still open" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(16)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, call_request(1, "fast"))
+            send_text(input, call_request(2, "slow"))
+            assert started.recv_timeout(test_wait_ns).unwrap_or("") != ""
+            assert started.recv_timeout(test_wait_ns).unwrap_or("") != ""
+            parent.notify_all()
+            assert server.join_ok() == ""
+            let lines = drain_lines(output)
+            assert lines.contains(ok_line(1, "fast"))
+            assert lines.contains("{\"id\":2,\"error\":\"context canceled\"}\n")
+        }
+    }
+}
+
+test "a writer failure cancels calls and reports encode response" {
+    let input = std.sync.Channel.new<Vec<u8>>(16)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(16)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            send_text(input, call_request(1, "blocked"))
+            assert started.recv_timeout(test_wait_ns).unwrap_or("") == "blocked"
+            send_text(input, call_request(2, "fast"))
+            assert next_line(output) == ok_line(2, "fast")
+            // Go's failAfterNWriter: every later write fails.
+            output.close()
+            send_text(input, call_request(3, "fast"))
+            assert server.join_ok() == "encode response: io: read/write on closed pipe"
+        }
+    }
+}
+
+test "more than 64 responses behind a broken writer do not deadlock" {
+    let input = std.sync.Channel.new<Vec<u8>>(128)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(0)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(128)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            for i in 0..100u64 {
+                send_text(input, call_request(i, "fast"))
+            }
+            for _ in 0..5u64 {
+                assert next_line(output) != "<timeout>"
+            }
+            output.close()
+            assert server.join_ok() == "encode response: io: read/write on closed pipe"
+        }
+    }
+}
+
+test "parent cancellation unblocks workers stuck behind a blocked writer" {
+    let input = std.sync.Channel.new<Vec<u8>>(128)
+    defer input.release()
+    let output = std.sync.Channel.new<str>(1)
+    defer output.release()
+    let logs = std.sync.Channel.new<str>(16)
+    defer logs.release()
+    let started = std.sync.Channel.new<str>(128)
+    defer started.release()
+    let gate = std.sync.Channel.new<u8>(0)
+    defer gate.release()
+    let parent = std.sync.WaitFlag.new()
+    defer parent.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, HostIo.Channels(input, output, logs), HostRuntime.Gated(gate, started) } {
+        scope {
+            let server = fork { serve_outcome(.None, parent) }
+            // Nobody reads the one-slot `output`: the writer blocks and the response buffer fills.
+            for i in 0..100u64 {
+                send_text(input, call_request(i, "fast"))
+            }
+            for _ in 0..100u64 {
+                assert started.recv_timeout(test_wait_ns).unwrap_or("") == "fast"
+            }
+            parent.notify_all()
+            // Shutdown closes the output, which fails the blocked write like Go's blockingWriter.
+            assert server.join_ok() == "encode response: io: read/write on closed pipe"
+        }
+    }
+}

@@ -1,0 +1,240 @@
+namespace gh_copilot_codespace.remote
+
+/// One call recorded by a `Remote.Fake` layer, in call order.
+@derive(std.Eq, std.Show)
+pub enum FakeCall {
+    View { req: ViewRequest },
+    Grep { req: GrepRequest },
+    Glob { req: GlobRequest },
+    ApplyPatch { req: ApplyPatchRequest },
+    EditFile { path: str, old_str: str, new_str: str },
+    CreateFile { path: str, content: str, allow_overwrite: bool },
+    ReadFileRooted { req: RootedReadRequest },
+    WriteFileRooted { req: RootedWriteRequest },
+    RunBash { command: str, cwd: str },
+    StartSession { session_id: str, command: str, cwd: str, kind: SessionKind },
+    WriteSession { session_id: str, input: str },
+    ReadSession { session_id: str },
+    WaitSession { session_id: str, timeout_ms: i64 },
+    StopSession { session_id: str },
+    ListSessions,
+}
+
+/// Scripted replies for a `Remote.Fake` layer. Each op takes its replies in order and repeats the
+/// last one; an op without replies returns its default (an empty result, a zero exit code, or the
+/// file named in `files` for `read_file_rooted`).
+pub struct FakeScript {
+    pub view: Vec<Result<ViewResult, RemoteError>> = []
+    pub grep: Vec<Result<GrepResult, RemoteError>> = []
+    pub glob: Vec<Result<GlobResult, RemoteError>> = []
+    pub apply_patch: Vec<Result<ApplyPatchResult, RemoteError>> = []
+    pub edit_file: Vec<Result<u64, RemoteError>> = []
+    pub create_file: Vec<Result<u64, RemoteError>> = []
+    pub read_file_rooted: Vec<Result<Vec<u8>, RemoteError>> = []
+    pub write_file_rooted: Vec<Result<u64, RemoteError>> = []
+    pub run_bash: Vec<Result<BashOutput, RemoteError>> = []
+    pub start_session: Vec<Result<(), RemoteError>> = []
+    pub write_session: Vec<Result<(), RemoteError>> = []
+    pub read_session: Vec<Result<str, RemoteError>> = []
+    pub wait_session: Vec<Result<SessionWait, RemoteError>> = []
+    pub stop_session: Vec<Result<(), RemoteError>> = []
+    pub list_sessions: Vec<Result<str, RemoteError>> = []
+    /// Remote file contents keyed by path, served by `read_file_rooted` when it has no replies.
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub process_sessions: bool = false
+    pub wait_sessions: bool = false
+}
+
+priv struct FakeState {
+    script: FakeScript,
+    calls: Vec<FakeCall>,
+}
+
+/// Shared handle to a scripted, recording fake Codespace. Linear: `share()` for each holder and
+/// `release()` every handle.
+pub struct Fake {
+    state: std.sync.Shared<std.sync.Mutex<FakeState>>,
+}
+
+pub fn Fake.share(f: view Fake) -> Fake {
+    Fake { state: f.state.share() }
+}
+
+pub fn Fake.release(move f: Fake) {
+    let Fake { state } = move f
+    state.release_mutex()
+}
+
+/// Serves every `Remote` op from `fake`'s script and records the call.
+pub layer gh_copilot_codespace.remote.Remote.Fake(fake: view Fake): gh_copilot_codespace.remote.Remote {
+    fn view(req: ViewRequest) -> ViewResult fails { RemoteError } { fake_view(fake, req)? }
+    fn grep(req: GrepRequest) -> GrepResult fails { RemoteError } { fake_grep(fake, req)? }
+    fn glob(req: GlobRequest) -> GlobResult fails { RemoteError } { fake_glob(fake, req)? }
+    fn apply_patch(req: ApplyPatchRequest) -> ApplyPatchResult fails { RemoteError } { fake_apply_patch(fake, req)? }
+    fn edit_file(path: str, old_str: str, new_str: str) -> u64 fails { RemoteError } { fake_edit_file(fake, path, old_str, new_str)? }
+    fn create_file(path: str, content: str, allow_overwrite: bool) -> u64 fails { RemoteError } { fake_create_file(fake, path, content, allow_overwrite)? }
+    fn read_file_rooted(req: RootedReadRequest) -> std.bytes.Bytes fails { RemoteError } { fake_read_file_rooted(fake, req)? }
+    fn write_file_rooted(req: RootedWriteRequest) -> u64 fails { RemoteError } { fake_write_file_rooted(fake, req)? }
+    fn run_bash(command: str, cwd: str) -> BashOutput fails { RemoteError } { fake_run_bash(fake, command, cwd)? }
+    fn start_session(session_id: str, command: str, cwd: str, kind: SessionKind) fails { RemoteError } { fake_start_session(fake, session_id, command, cwd, kind)? }
+    fn write_session(session_id: str, input: str) fails { RemoteError } { fake_write_session(fake, session_id, input)? }
+    fn read_session(session_id: str) -> str fails { RemoteError } { fake_read_session(fake, session_id)? }
+    fn wait_session(session_id: str, timeout_ms: i64) -> SessionWait fails { RemoteError } { fake_wait_session(fake, session_id, timeout_ms)? }
+    fn stop_session(session_id: str) fails { RemoteError } { fake_stop_session(fake, session_id)? }
+    fn list_sessions() -> str fails { RemoteError } { fake_list_sessions(fake)? }
+    fn supports_process_sessions() -> bool { fake_supports_process_sessions(fake) }
+    fn supports_wait_session() -> bool { fake.state.with_mutex { s => s.script.wait_sessions } }
+}
+
+priv fn next_reply<T: std.Clone>(mut replies: Vec<Result<T, RemoteError>>) -> Option<Result<T, RemoteError>> {
+    if replies.len() > 1 {
+        return .Some(replies.remove(0) ?? replies[0].clone())
+    }
+    if replies.len() == 1 {
+        return .Some(replies[0].clone())
+    }
+    .None
+}
+
+priv fn settle<T: std.Clone>(reply: Option<Result<T, RemoteError>>, default: T) -> T fails { RemoteError } {
+    match reply {
+        .None => default,
+        .Some(.Ok(v)) => v.clone(),
+        .Some(.Err(e)) => fail e.clone(),
+    }
+}
+
+priv fn fake_view(f: view Fake, req: ViewRequest) -> ViewResult fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.View { req: req.clone() })
+        next_reply(mut s.script.view)
+    }
+    settle(reply, ViewResult {})?
+}
+
+priv fn fake_grep(f: view Fake, req: GrepRequest) -> GrepResult fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.Grep { req: req.clone() })
+        next_reply(mut s.script.grep)
+    }
+    settle(reply, GrepResult {})?
+}
+
+priv fn fake_glob(f: view Fake, req: GlobRequest) -> GlobResult fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.Glob { req: req.clone() })
+        next_reply(mut s.script.glob)
+    }
+    settle(reply, GlobResult {})?
+}
+
+priv fn fake_apply_patch(f: view Fake, req: ApplyPatchRequest) -> ApplyPatchResult fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.ApplyPatch { req: req.clone() })
+        next_reply(mut s.script.apply_patch)
+    }
+    settle(reply, ApplyPatchResult {})?
+}
+
+priv fn fake_edit_file(f: view Fake, path: str, old_str: str, new_str: str) -> u64 fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.EditFile { path: path.clone(), old_str: old_str.clone(), new_str: new_str.clone() })
+        next_reply(mut s.script.edit_file)
+    }
+    settle(reply, 1u64)?
+}
+
+priv fn fake_create_file(f: view Fake, path: str, content: str, allow_overwrite: bool) -> u64 fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.CreateFile { path: path.clone(), content: content.clone(), allow_overwrite })
+        next_reply(mut s.script.create_file)
+    }
+    settle(reply, content.len())?
+}
+
+priv fn fake_read_file_rooted(f: view Fake, req: RootedReadRequest) -> std.bytes.Bytes fails { RemoteError } {
+    let found: (Option<Result<Vec<u8>, RemoteError>>, Option<str>) = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.ReadFileRooted { req: req.clone() })
+        let file: Option<str> = if s.script.files.contains(req.path) { .Some(s.script.files.get(req.path) ?? "") } else { .None }
+        (next_reply(mut s.script.read_file_rooted), file)
+    }
+    let (reply, file) = found
+    if reply.is_some() {
+        let data: Vec<u8> = settle(reply, [])?
+        return std.bytes.Bytes.from_vec(move data)
+    }
+    if file is .Some(content) {
+        let out = std.bytes.Bytes.new()
+        out.push_str(content)
+        return out
+    }
+    fail RemoteError.Failed { code: "", message: "open ${req.path}: no such file or directory" }
+}
+
+priv fn fake_write_file_rooted(f: view Fake, req: RootedWriteRequest) -> u64 fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.WriteFileRooted { req: req.clone() })
+        next_reply(mut s.script.write_file_rooted)
+    }
+    settle(reply, 0u64)?
+}
+
+priv fn fake_run_bash(f: view Fake, command: str, cwd: str) -> BashOutput fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.RunBash { command: command.clone(), cwd: cwd.clone() })
+        next_reply(mut s.script.run_bash)
+    }
+    settle(reply, BashOutput {})?
+}
+
+priv fn fake_start_session(f: view Fake, session_id: str, command: str, cwd: str, kind: SessionKind) fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.StartSession { session_id: session_id.clone(), command: command.clone(), cwd: cwd.clone(), kind })
+        next_reply(mut s.script.start_session)
+    }
+    settle(reply, ())?
+}
+
+priv fn fake_write_session(f: view Fake, session_id: str, input: str) fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.WriteSession { session_id: session_id.clone(), input: input.clone() })
+        next_reply(mut s.script.write_session)
+    }
+    settle(reply, ())?
+}
+
+priv fn fake_read_session(f: view Fake, session_id: str) -> str fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.ReadSession { session_id: session_id.clone() })
+        next_reply(mut s.script.read_session)
+    }
+    settle(reply, "")?
+}
+
+priv fn fake_wait_session(f: view Fake, session_id: str, timeout_ms: i64) -> SessionWait fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.WaitSession { session_id: session_id.clone(), timeout_ms })
+        next_reply(mut s.script.wait_session)
+    }
+    settle(reply, SessionWait {})?
+}
+
+priv fn fake_stop_session(f: view Fake, session_id: str) fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.StopSession { session_id: session_id.clone() })
+        next_reply(mut s.script.stop_session)
+    }
+    settle(reply, ())?
+}
+
+priv fn fake_list_sessions(f: view Fake) -> str fails { RemoteError } {
+    let reply = f.state.with_mutex { s =>
+        s.calls.push(FakeCall.ListSessions)
+        next_reply(mut s.script.list_sessions)
+    }
+    settle(reply, "")?
+}
+
+priv fn fake_supports_process_sessions(f: view Fake) -> bool {
+    f.state.with_mutex { s => s.script.process_sessions }
+}

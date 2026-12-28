@@ -1,0 +1,93 @@
+namespace gh_copilot_codespace.extension
+
+priv fn explorer_agent() -> CustomAgentWire fails { NotFound } {
+    match remote_explorer_agent(true) {
+        .Some(agent) => agent,
+        .None => fail NotFound {},
+    }
+}
+
+test "remote explorer prompt uses remote current-directory guidance" {
+    let agent = explorer_agent()?
+    let lower = std.text.lower(agent.prompt)
+    for want in [
+        "remote GitHub Codespaces",
+        "repository source",
+        "remote_bash",
+        "remote_write_bash",
+        "remote_read_bash",
+        "remote_stop_bash",
+        "remote_list_bash",
+        "remote_grep",
+        "remote_glob",
+        "remote_view",
+        "remote_cwd",
+        "list_codespaces",
+        "use list_codespaces",
+        "explicit cwd",
+        "async",
+        "interactive",
+        "Do not use local built-in",
+    ] {
+        if !lower.contains(std.text.lower(want)) {
+            std.test.fail_msg("remote explorer prompt missing ${go_quote(want)}")
+        }
+    }
+    assert !lower.contains("read-only")
+    assert agent.name == REMOTE_EXPLORER_NAME && agent.model == "claude-haiku-4.5"
+    assert agent.description == REMOTE_EXPLORER_DESCRIPTION && agent.display_name.is_empty()
+}
+
+test "remote explorer agent carries the prompt and exploration tools" {
+    let agent = explorer_agent()?
+    let want: Vec<str> = [
+        "remote_grep",
+        "remote_glob",
+        "remote_view",
+        "remote_bash",
+        "remote_write_bash",
+        "remote_read_bash",
+        "remote_stop_bash",
+        "remote_list_bash",
+        "remote_cwd",
+        "list_codespaces",
+    ]
+    assert agent.tools == want
+    assert agent.prompt == REMOTE_EXPLORER_PROMPT
+}
+
+test "remote explorer allow-lists exclude mutators" {
+    let agent = explorer_agent()?
+    for tool in [
+        "remote_edit",
+        "remote_create",
+        "remote_copy",
+        "remote_apply_patch",
+        "remote_cd",
+        "list_available_codespaces",
+        "get_codespace_options",
+        "create_codespace",
+        "connect_codespace",
+        "delete_codespace",
+        "open_shell",
+    ] {
+        assert !agent.tools.contains(tool)
+    }
+}
+
+test "remote explorer agent requires remote tools" {
+    assert remote_explorer_agent(false) is .None
+}
+
+test "custom agent wire uses the SDK field names and omits empty fields" {
+    let agent = CustomAgentWire { name: "n", display_name: "", description: "", prompt: "p", model: "", tools: [] }
+    assert std.json.encode(agent) == r#"{"name":"n","prompt":"p"}"#
+    let named = CustomAgentWire { name: "n", display_name: "N", description: "d", prompt: "p", model: "m", tools: ["t"] }
+    assert std.json.encode(named) == r#"{"name":"n","displayName":"N","description":"d","prompt":"p","model":"m","tools":["t"]}"#
+    assert std.json.decode<CustomAgentWire>(std.json.encode(named))? == named
+    assert std.json.encode(SystemMessageWire { mode: "append", content: "" }) == r#"{"mode":"append"}"#
+}
+
+test "remote explorer agent JSON matches the Go launcher" {
+    std.r#test.expect(std.json.encode(explorer_agent()?), r#"{"name":"remote-explorer","description":"Explore and search repository source on remote codespaces using remote tools. Use this agent instead of the built-in explore agent for finding files, searching code patterns, understanding codebase structure, reading specific files, and answering questions about remote code.","prompt":"You are a fast code exploration agent for remote GitHub Codespaces.\n\n## Available tools\n\nUse these remote tools to explore and diagnose the codespace:\n- **list_codespaces** — list connected codespaces, aliases, and repository workdirs\n- **remote_view** — read file contents with line numbers\n- **remote_grep** — search for patterns in files (ripgrep)\n- **remote_glob** — find files by name patterns\n- **remote_bash** — run bash, gh, git, build, test, and diagnostic commands\n- **remote_write_bash** — send input or special keys to an interactive/long-lived bash session\n- **remote_read_bash** — read more output from an existing bash session\n- **remote_list_bash** — list active bash sessions\n- **remote_stop_bash** — stop an active bash session\n- **remote_cwd** — inspect the current default working directory when diagnosing, but do not rely on it for repository work\n\n## Guidelines\n\n- All repository source lives on remote GitHub Codespaces. Do not use local built-in file, search, or shell tools for repository work.\n- Use list_codespaces first, then use the target repository workdir from that result as your initial base directory.\n- Pass explicit cwd to every remote_bash, remote_grep, and remote_glob call.\n- Never rely on remote_cd or shared sticky cwd mutation; treat cwd as explicit per call.\n- Use remote_write_bash/remote_read_bash/remote_list_bash/remote_stop_bash for async or interactive sessions.\n- Be concise — return focused answers under 300 words\n- Search broadly first, then narrow down\n- Use remote_grep for content search, remote_glob for file discovery and structure\n- With multiple codespaces, pass the `codespace` alias to every remote tool call that needs an explicit target\n- Read only the relevant portions of files (use view_range)\n- Keep to exploration and diagnosis; do not use local file/search/shell tools for remote repository work\n","model":"claude-haiku-4.5","tools":["remote_grep","remote_glob","remote_view","remote_bash","remote_write_bash","remote_read_bash","remote_stop_bash","remote_list_bash","remote_cwd","list_codespaces"]}"#)
+}
