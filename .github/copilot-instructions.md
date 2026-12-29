@@ -27,7 +27,7 @@ The single binary (`cmd/gh-copilot-codespace/main.blood`, entry `gh_copilot_code
    - Selects zero or more Codespaces, starts them when needed, detects their repository working directories, and establishes multiplexed SSH connections.
    - Deploys the helper binary and runs provisioners for initially connected Codespaces.
    - By default, keeps Copilot in the caller's current checkout with local context and built-in tools.
-   - `--remote-native` instead uses a non-repository local host directory, pins ordinary source tools to one initial Codespace, and disables host Git context and ambient native skills.
+   - `--remote-native` instead uses a non-repository local host directory, pins ordinary source tools to one initial Codespace, and excludes host Git context and ambient native skills (profile `ignoredSkillsLocations` plus the excluded `skill` tool).
    - Native launches scope UI settings with a private `COPILOT_HOME` profile, hide local Git/cwd/navigation indicators, and retain host MCP, model/context/usage and permission preferences without rewriting global settings.
    - Installs the stable user-scoped extension, creates a token-protected per-session manifest, and execs Copilot.
    - Default mode forwards unconsumed arguments, including Copilot's `--resume`; remote-native mode rejects context-changing arguments it cannot safely support and forwards only `--model`, `--reasoning-effort`, and the user's explicit valueless Copilot permission flags (`--allow-all`, `--yolo`, `--allow-all-tools|paths|urls`).
@@ -56,7 +56,7 @@ The single binary (`cmd/gh-copilot-codespace/main.blood`, entry `gh_copilot_code
 ## Context and tool routing
 
 - In default mode, Copilot stays in the current local checkout. In `--remote-native` mode, it runs in a separate non-repository local host directory, and ordinary source/command tool names route to the pinned remote workspace.
-- After remote-native extension readiness, use only `workspace_skill` from explicit remote `--skill-root` directories; native `/skills` is not that catalog. The stock CLI may enumerate ambient skill metadata before the extension disables native skills, so do not claim zero ambient startup reads.
+- After remote-native extension readiness, use only `workspace_skill` from explicit remote `--skill-root` directories; native `/skills` is not that catalog. The stock CLI may still enumerate ambient skill metadata, so do not claim zero ambient reads. Extension connections may not set skill, instruction, Git, hook, or tool-filter session options; put such restrictions in launcher flags.
 - Remote-native local output uses scoped artifact tools and explicit import/export. Its `remote_copy` local root is the artifact directory, not the source checkout.
 - Stock CLI `!`, `/cwd`, `/diff`, worktree UI, and `@` attachments are not a remote filesystem API. Do not represent them as remote; consult the README for supported host controls and limitations.
 - Native `footer`, `tabs`, and `statusLine` configuration is supported independently of `session.ui`. Hiding the local navigation bar does not disable its commands or the local `!` shell. Keep ordinary-mode UI unchanged.

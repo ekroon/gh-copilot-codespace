@@ -185,6 +185,9 @@ test "remote-native profile preserves host configuration" {
     "autoConnect": false,
     "custom": "keep"
   },
+  "ignoredSkillsLocations": [
+    "/"
+  ],
   "model": "keep",
   "modelEffort": "high",
   "permissions": {

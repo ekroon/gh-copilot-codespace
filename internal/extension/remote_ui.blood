@@ -1,7 +1,7 @@
 namespace gh_copilot_codespace.extension
 
 // The private Copilot profile (`COPILOT_HOME`) of a `--remote-native` launch. It snapshots the
-// host settings and overlays the native UI, footer, tabs and status line; every other host entry
+// host settings and overlays the native UI, footer, tabs, status line and skill exclusion; every other host entry
 // (MCP, plugins, credentials and state, instructions, hooks, skills) stays linked. It is a UI
 // settings snapshot, not a clean-room profile.
 
@@ -23,7 +23,7 @@ pub struct NativeProfile {
 ///
 /// - `settings.json` is a private copy of the host settings, canonicalized by the Copilot CLI
 ///   (which accepts JSONC) and overlaid with the native footer, tabs, IDE and status line
-///   settings; the status line runs `<self_binary> native-status <status_path>`, and the CLI runs
+///   settings and `ignoredSkillsLocations: ["/"]`; the status line runs `<self_binary> native-status <status_path>`, and the CLI runs
 ///   from `host_dir`.
 /// - Every other host entry is linked by absolute path, except the MCP writer binding and lock:
 ///   they are bound to the profile directory's identity, so the private profile creates its own.
@@ -186,6 +186,9 @@ priv fn overlay_settings(settings_path: str, self_binary: str, status_path: str)
     overlay_group(mut root, "tabs", [("enabled", "false")])?
     overlay_group(mut root, "ide", [("autoConnect", "false")])?
     let command = "${std.os.shell_quote(self_binary)} native-status ${std.os.shell_quote(status_path)}"
+    // Extension connections may not disable skills; exclude every discovered skill location
+    // (personal, ancestor-project, custom and plugin) through settings instead.
+    root.insert("ignoredSkillsLocations", "[\"/\"]")
     root.insert("statusLine", "{\"type\":\"command\",\"command\":${go_quote(command)},\"refreshInterval\":1,\"padding\":0}")
     let settings = go_indent(go_object(root))
     settings.push("\n")

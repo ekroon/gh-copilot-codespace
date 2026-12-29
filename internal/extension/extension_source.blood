@@ -242,19 +242,6 @@ function normalizeToolResult(result) {
   return result;
 }
 
-function nativeSessionOptions() {
-  // Inherit the CLI session's launch cwd/profile and live plugin/MCP snapshot.
-  // Repeating context/discovery fields on resume can rebuild that snapshot.
-  return {
-    enableSkills: false,
-    skipCustomInstructions: true,
-    enableHostGitOperations: false,
-    enableOnDemandInstructionDiscovery: false,
-    enableFileHooks: false,
-    availableTools: ["custom:*", "mcp:*", "builtin:task", "builtin:ask_user", "builtin:task_complete"],
-  };
-}
-
 function normalizeToolArgs(name, args) {
   // The SDK unwraps the built-in apply_patch string schema before invocation.
   return name === "apply_patch" && typeof args === "string" ? { patch: args } : args;
@@ -273,7 +260,6 @@ async function reportNativeFailure(error) {
   if (!session) {
     session = await joinSession({
       tools: [],
-      ...nativeSessionOptions(),
       systemMessage: { mode: "append", content: message },
     });
   }
@@ -400,7 +386,11 @@ if (!manifest) {
     },
   }));
 
-  const sessionConfig = { tools, ...(remoteNative ? nativeSessionOptions() : {}) };
+  // Remote-native restrictions come from launcher flags (--available-tools,
+  // --no-custom-instructions) and the non-repository host directory. Extension
+  // connections may not set skills/instructions/git/hooks/tool-filter session
+  // options; the CLI refuses the whole join when any is present.
+  const sessionConfig = { tools };
   if (systemMessage && typeof systemMessage.content === "string" && systemMessage.content.length > 0) {
     sessionConfig.systemMessage = systemMessage;
   }
@@ -416,7 +406,7 @@ if (!manifest) {
       "; remote alias: " + workspace.alias + "; repository: " + workspace.repository +
       "; branch: " + workspace.branch + "; remote workdir: " + workspace.workdir +
       "; LOCAL artifact root: " + workspace.artifactDir +
-      ". Skills: native discovery disabled (/skills is empty); workspace_skill reads explicit remote roots only.",
+      ". Skills: discovered host skills are excluded and the skill tool is unavailable; workspace_skill reads explicit remote roots only.",
       { level: "info" },
     );
     await session.log(

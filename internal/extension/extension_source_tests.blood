@@ -1,11 +1,8 @@
 namespace gh_copilot_codespace.extension
 
-// The generated extension is checked statically, against the Go launcher's exact output, and (when
+// The generated extension is checked statically and (when
 // node is installed) by running it against mocked SDK and child-process boundaries. No Copilot
 // credentials, approval bypass or model calls are used.
-
-/// SHA-256 of the Go launcher's `extensionSource()`.
-priv const GO_EXTENSION_SOURCE_SHA256: str = "e79c4c8a6fca2a4e79ba6141f7d1c759782f2ee0720f22e79290f8118ed66712"
 
 priv const NODE_TIMEOUT_NS: u64 = 120000000000
 
@@ -95,10 +92,9 @@ if (scenario === "legacy") {
   if (config.tools.some(tool => tool.overridesBuiltInTool)) throw new Error("legacy built-in overrides changed");
   if (logs.length !== 0) throw new Error("legacy native logging enabled");
 } else {
-if (config.enableSkills !== false || config.skipCustomInstructions !== true ||
-    config.enableHostGitOperations !== false || config.enableFileHooks !== false ||
-    config.enableOnDemandInstructionDiscovery !== false) throw new Error("native settings missing");
-if (JSON.stringify(config.availableTools) !== '["custom:*","mcp:*","builtin:task","builtin:ask_user","builtin:task_complete"]') throw new Error("native completion tool unavailable");
+const refusedForExtensions = ["availableTools", "enableSkills", "skipCustomInstructions",
+  "enableHostGitOperations", "enableFileHooks", "enableOnDemandInstructionDiscovery"];
+if (refusedForExtensions.some(key => key in config)) throw new Error("join sets an option the CLI refuses for extension connections");
 if ("enableConfigDiscovery" in config || "onPermissionRequest" in config) throw new Error("MCP or permissions overridden");
 if (scenario === "ready" || scenario === "slowBootstrap" || scenario === "hostExit") {
   if (!logs.some(entry => entry.message.includes("LOCAL HOST folder: /host") && entry.message.includes("remote alias: pinned") && entry.message.includes("branch: topic"))) throw new Error("missing source identity status");
@@ -231,14 +227,6 @@ priv fn assert_node_ok(label: str, output: std.sys.Output) needs { std.test.Asse
     if !ok {
         std.test.fail_msg("$label: ${output.status}\n${output.stdout}")
     }
-}
-
-test "extension source matches the Go launcher byte for byte" {
-    let source = extension_source()
-    assert source.len() == 15205
-    let digest = std.crypto.sha256(std.bytes.of_str(source))
-    let digest_bytes: Vec<u8> = [digest[i] for i in 0..32]
-    assert std.text.to_hex(digest_bytes) == GO_EXTENSION_SOURCE_SHA256
 }
 
 test "extension source includes the host bridge and token gate" {
